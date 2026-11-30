@@ -340,7 +340,7 @@ def _selected_reference(root: Path, reference: dict) -> Path:
 def _collect_single(row: dict, record: dict, workdir: Path) -> None:
     selection = record.get("patch_selection", record)
     publication = selection.get("publication")
-    if (selection.get("schema_version") != 1 or selection.get("kind") != "single-first-selection"
+    if (selection.get("schema_version") != 2 or selection.get("kind") != "single-first-selection"
             or selection.get("status") != "selected" or selection.get("selection") != "single"
             or not isinstance(publication, dict) or publication.get("kind") != "single-patch"
             or publication.get("status") != "published"):

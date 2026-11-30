@@ -536,7 +536,7 @@ def selected_single(root):
     (root / "patch-format").write_text("Single CWE-617")
     def reference(name):
         return {"path": name, "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
-    selected = {"schema_version": 1, "kind": "single-first-selection", "status": "selected",
+    selected = {"schema_version": 2, "kind": "single-first-selection", "status": "selected",
                 "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
                 "patch_location": "0x401000", "patch_destination": "0x401010",
                 "evaluation": reference("evaluation.json"), "verified": False,

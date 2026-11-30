@@ -851,11 +851,12 @@ For the Single-first workflow, publish a fresh sibling workdir, then consume it:
 ```sh
 uv run --project utils/taosc-llm taosc-llm-patch --subject SUBJECT --workdir X \
   --concrete-run X/out/br-gen-con-00000
-uv run --project utils/taosc-llm taosc-llm-run --subject SUBJECT --workdir X-patch
+uv run --project utils/taosc-llm taosc-llm-run --subject SUBJECT --workdir X-patch \
+  --mode provider --provider-env /path/to/provider.env
 ```
 
-The runner authenticates `patch-selection.json` and automatically reuses its new
-selected-site concrete run. A contradictory explicit `--concrete-run` is an error.
+The runner authenticates schema-2 `patch-selection.json` and automatically reuses
+its unchanged original-only concrete producer run. A contradictory explicit `--concrete-run` is an error.
 Selected ERM retains the normal dataset/cache/resident/synthesis path, but copies
 its authenticated inputs into an attempt-local workdir before generation setup
 can write cache artifacts or environments. The selection workdir remains immutable.
@@ -883,31 +884,42 @@ starting verification. Single cannot reuse ERM `--binradar-run`/`--replay-socket
 ### Single-first selector
 
 `taosc-llm-patch` is the installed `python -m taosc_llm.patch` equivalent. It
-consumes a completed **common** `taosc-prepare` workdir (no `patch-stage.json`
-required) plus an explicit completed original-only `br-gen-con` run, and
-publishes a fresh sibling `<WORKDIR>-patch`. `taosc-patch-stage` must resolve on
-PATH (the explicitly patched Loftix `taosc` package or `TAOSC_PATCH_STAGE`
-override); a missing tool is an operational error, not a rejected candidate or
-an exhausted search. The standalone Guix recipe attaches that preparation/staging
-patch to its private Taosc dependency. The source preparation and the
-corpus are never modified:
+consumes unmodified upstream `taosc-init` output plus an explicit completed
+original-only `br-gen-con` run, and publishes a fresh sibling `<WORKDIR>-patch`.
+Native inputs are `args`, `poc`, `input/poc/`, `<BINARY>.orig`, `weakness`,
+`patch-format`, `patch-location`, `destinations` and `trace/`; BinRadar separately
+supplies `generate-concrete.env` and the concrete producer identity. No local
+Taosc patch, synthetic producer marker, or extra source-identity file is required.
+`taosc-guard` must resolve on PATH (or through `TAOSC_GUARD`) with matching
+installed `libexec/taosc` helpers. Loftix pins corrected upstream commit
+`32c44a015a3636358b0c2494b79fa39f6ec47916`; the preceding `0.3.0-alpha.1` tag lacks
+the two-argument guard fix. The source workdir and corpus are never modified:
 
 ```sh
 uv run --project utils/taosc-llm taosc-llm-patch \
-  --subject SUBJECT --workdir workdir-0.2.2-prepare \
-  --concrete-run workdir-0.2.2-prepare/out/br-gen-con-00000
+  --subject SUBJECT --workdir workdir-0.3.0-alpha.1-init \
+  --concrete-run workdir-0.3.0-alpha.1-init/out/br-gen-con-00000
 # Output selection is explicit instead of the default sibling.
 uv run --project utils/taosc-llm taosc-llm-patch --workdir X --concrete-run RUN \
   --output X-patch --timeout 900 --setup-timeout 3600 --workers 4
 ```
 
-Candidate order is the initial site, then remaining captured `patch-candidates`
-sites in address order, retaining each site's own action order. `Single CWE-617`
-applies to SIGABRT; `Single CWE-369`/`823`/`805` require their applicable fault
-site. Exhaustion prepares clean `ERM generic`/`ERM CWE-805` at the initial site.
-Each Single trial is built by
-`taosc-patch-stage` in a private copy, filtered by ordinary `binradar-setup`, and
-then re-observed on every admitted concrete input. Acceptance requires:
+The upstream `patch-format` decides whether Single applies; its selected site and
+ordered `destinations` are authoritative. Other scout sites are not reconstructed:
+upstream init does not retain them. Each Single trial calls unchanged
+`taosc-guard TIMEOUT WORKDIR` with one destination in a private copy, then ordinary
+`binradar-setup` and independent observations of every admitted concrete input.
+Upstream emits `.patched`, `.brpatched` and `.brpatched.json`; it does not provide
+`.patched.json`, so the selectable artifact supplies the observed repair proof.
+
+When no Single applies or every trial is independently rejected, weakness
+`CWE-805` selects `ERM CWE-805`; other weaknesses select `ERM generic`. Upstream's
+`ERM CWE-823` grammar is not implemented by taosc-llm; generic fallback is not a
+claim of CWE-823 equivalence. ERM preparation calls installed upstream
+`measure_stack_size` and, for CWE-805, `trace_alloc`; it never calls upstream ERM
+guard/synthesis. The subsequent `taosc-llm-run` consumes the selection and performs
+taosc-llm synthesis (default no-LLM; use `--mode provider` for an LLM).
+Acceptance requires:
 
 - the original executable still reaches the initial collection site, and its
   saved crash/normal outcome and exact fault reproduce for every input; only
@@ -923,7 +935,9 @@ then re-observed on every admitted concrete input. Acceptance requires:
 
 Rejection of one candidate continues to the next destination/trial; exhausting
 Single trials publishes clean ERM preparation without inventing a predicate or
-Single success. `unavailable` observation, timeout, changed artifact or malformed
+Single success. Guard exit 1 alone is not rejection: complete outputs and
+independent rejection are required. Independent acceptance with nonzero guard
+status is an operational error. `unavailable` observation, timeout, changed artifact or malformed
 evidence is an **operational error** and publishes nothing; it is never treated
 as a successful Single or an exhausted search. `patch-selection.json` binds the
 source/workdir/corpus identities, trial verdicts and every published artifact by
@@ -939,19 +953,20 @@ concrete run, not a consumer-created
 hash or relabelled old evidence. Authentication rehashes the producer identity,
 source preparation, original, source corpus, and selected artifacts. Saved Single
 acceptance also revalidates every input's original/candidate proof, fired target
-repair and summary counts, whether or not the site moved; a checksum over an
-empty `accepted` record is insufficient. Older selections lacking `source_concrete`
-and complete `source.artifacts` must be regenerated; missing fields are not a
-compatibility fallback. Crashes without a proved nonzero fault are unavailable,
+repair and summary counts; a checksum over an empty `accepted` record is
+insufficient. Older selection schemas must be regenerated; local patched-Taosc
+workdirs and moved-site selections are not compatibility inputs. Crashes without a proved nonzero fault are unavailable,
 never preserved merely because two unknown addresses compare equal.
 
 All selection paths re-observe the original on every source input, including
-ERM when no Single applies. Moving sites writes fresh positive-hit original rows
-under `concrete/` with a separate `selected-site-original-reobservation` identity,
-binds the unchanged producer identity/corpus separately, and retains nonhit
-observations in the all-input evaluation. It never relabels producer rows. This does not expand old-site sampling coverage.
-Single CWE-805 also publishes and authenticates its allocator `.calls`/`.returns`
-pair, required by downstream ordinary setup. The observer discards stdout;
+ERM when no Single applies. Site and corpus identity stay unchanged throughout;
+producer rows are never relabelled. Single CWE-805 also publishes and authenticates
+its allocator `.calls`/`.returns` pair, required by downstream ordinary setup.
+CWE-805 refreshes only the private PoC QASAN log via upstream helpers before
+allocator tracing, checking the recorded signal/fault rather than rewriting the
+external executable's logged path. The pin includes upstream's CWE-805 helper
+initialization fix as well as the two-argument guard fix; no local workaround is
+installed. Native cohort acceptance remains separate from adapter contract tests. The observer discards stdout;
 selection uses acknowledged outcomes and repair branches, not output signatures.
 Output containment resolves parent-directory aliases before any staging writes.
 Stage/setup commands use the runner's descendant-owning supervisor: timeout,
@@ -1246,8 +1261,8 @@ provider acceptance and final BinRadar verification.
 Eight installed wrappers are `taosc-llm`, `taosc-llm-run`, `taosc-llm-patch`,
 `taosc-llm-no-llm`, `taosc-llm-setup`, `taosc-llm-evaluate`, `taosc-llm-fixture`, and
 `taosc-llm-collect-results`. The Guix selector wrapper resolves native
-`taosc-prepare`/`taosc-patch-stage` through the checkout's patched Loftix Taosc
-package, rather than an older ambient profile. Wrapped PATH includes `grep` and
+`taosc-init`/`taosc-guard` through the checkout's unpatched, exact-upstream Loftix
+Taosc package, rather than an older ambient profile. Wrapped PATH includes `grep` and
 `sed`, required by allocator tracing and stack measurement. The local BinRadar
 closure supplies the pinned QEMU and its sibling QASAN library; it does not carry
 a stdout-specific native patch. Source allowlists and the wheel

@@ -364,14 +364,14 @@ int main(int argc, char **argv) {
     (MEMORY_FIXTURE, '823'),
 ])
 def test_real_qasan_original_selectable_and_fixed_outcomes(tmp_path, fixture, family):
-    """Real prepare/stage/QASAN; only a newly compiled harmless fixture is run.
+    """Real upstream init/guard/QASAN on newly compiled harmless fixtures only.
 
-    Requires the current installed taosc-prepare/taosc-patch-stage toolchain,
+    Requires the current installed taosc-init/taosc-guard toolchain,
     QASAN plus sibling preload, gcc and explicit E9TOOL/E9COMPILE. No dataset,
     cached artifact, benchmark workdir, copied probe, or fabricated trace is used.
     """
     from binradar import paths
-    for name in ('gcc', 'taosc-prepare', 'taosc-patch-stage'):
+    for name in ('gcc', 'taosc-init', 'taosc-guard'):
         if shutil.which(name) is None:
             pytest.skip(f'real Single observation requires {name}')
     for name in ('E9TOOL', 'E9COMPILE'):
@@ -392,17 +392,13 @@ def test_real_qasan_original_selectable_and_fixed_outcomes(tmp_path, fixture, fa
     normal = tmp_path / 'normal'
     normal.write_bytes(b'1')
     work = tmp_path / 'prepared'
-    subprocess.run(['taosc-prepare', '5', str(work), str(poc), str(program), '@@'],
-                   check=True, capture_output=True, timeout=120)
+    subprocess.run(['taosc-init', '5', str(work), str(poc), str(program), '@@'],
+                   check=True, capture_output=True, timeout=30)
     location = int((work / 'trace/crash.address').read_text().strip(), 16)
-    candidates = [line.split() for line in (work / 'patch-candidates').read_text().splitlines()]
-    matching = [row for row in candidates if row and int(row[0], 16) == location]
-    assert matching and len(matching[0]) >= 2, 'real preparation must retain the fault-site action association'
-    # Scout rows are unvalidated candidates; the first address can loop or crash.
-    # This observation test needs the action already accepted by PoC preparation.
     assert int((work / 'patch-location').read_text().strip(), 16) == location
-    destination = (work / 'patch-destination').read_text().strip()
-    assert int(destination, 16) in {int(value, 16) for value in matching[0][1:]}
+    assert (work / 'patch-format').read_text().strip() == f'Single CWE-{family}'
+    destinations = {int(value, 16) for value in (work / 'destinations').read_text().split()}
+    assert destinations
     settings = {'BINARY': 'fixture', 'TEST_CMD': '@@', 'PATCH_LOC': f'0x{location:x}',
                 'BINRADAR_QEMU_EXEC_TIMEOUT': '5'}
     scratch = tmp_path / 'observations'
@@ -413,10 +409,11 @@ def test_real_qasan_original_selectable_and_fixed_outcomes(tmp_path, fixture, fa
     assert benign['outcome']['outcome'] == 'normal'
     assert crash['patch_hits'] == benign['patch_hits'] == 1
     assert crash['branches'] is benign['branches'] is None
-    subprocess.run(['taosc-patch-stage', '5', str(work), f'Single CWE-{family}',
-                    f'{location:x}', destination],
-                   check=True, capture_output=True, timeout=60)
-    for artifact in ('fixture.brpatched', 'fixture.patched'):
+    subprocess.run(['taosc-guard', '5', str(work)],
+                   check=True, capture_output=True, timeout=30)
+    assert int((work / 'patch-destination').read_text().strip(), 16) in destinations
+    # Native upstream supplies E9 metadata only for .brpatched.
+    for artifact in ('fixture.brpatched',):
         neutral = observation.observe(work, settings, malicious, artifact=artifact,
                                       directory=scratch, patch_id=0)
         repaired = observation.observe(work, settings, malicious, artifact=artifact,

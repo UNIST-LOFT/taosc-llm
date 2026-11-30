@@ -96,21 +96,6 @@ This package supplies SDK imports, not npm CLI executable shims.")
                  (string-prefix? "tests/" relative))
              (string-suffix? ".py" relative)))))
 
-;; The base Loftix package is the unpatched release. Attach this checkout's
-;; preparation/staging contract only to the selector's private dependency;
-;; leave the shared package, release source and pins unchanged.
-(define local-taosc
-  (package
-    (inherit taosc)
-    (source
-     (origin
-       (inherit (package-source taosc))
-       (patches
-        (append (origin-patches (package-source taosc))
-                (list (local-file
-                       (string-append package-directory
-                                      "/../loftix/patches/taosc-prepare.patch")))))))))
-
 (define local-stacktrace
   (package
     (inherit aflplusplus-for-binradar-stacktrace)
@@ -215,7 +200,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
                       `("PATH" = (,(string-append #$gcc-toolchain "/bin")
                                    ,(string-append #$binutils "/bin")
                                    ,(string-append #$e9patch "/bin")
-                                   ,(string-append #$local-taosc "/bin")
+                                   ,(string-append #$taosc "/bin")
                                    ,(string-append #$coreutils "/bin")
                                    ,(string-append #$grep "/bin")
                                    ,(string-append #$sed "/bin")
@@ -236,7 +221,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
                         (,(string-append #$output "/share/taosc-llm/pi-sdk")))))
                   '("taosc-llm" "taosc-llm-run" "taosc-llm-patch" "taosc-llm-no-llm"
                     "taosc-llm-setup" "taosc-llm-evaluate" "taosc-llm-fixture")))))))
-  (inputs (list local-taosc analysis-node pi-sdk rea-runtime ghidra-runtime
+  (inputs (list taosc analysis-node pi-sdk rea-runtime ghidra-runtime
                 `(,openjdk21 "jdk") gcc-toolchain binutils e9patch
                 coreutils grep sed bash-minimal))
   (native-inputs (list python-setuptools python-pytest gcc-toolchain e9patch))
