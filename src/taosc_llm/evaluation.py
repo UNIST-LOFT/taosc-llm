@@ -103,7 +103,8 @@ def _memo(dataset, namespace, key, factory):
 
 def _descriptor(dataset, descriptor):
     return _memo(dataset, 'descriptor', descriptor,
-                 lambda: parse_predicate_descriptor(descriptor))
+                 lambda: dataset.validate_descriptor(descriptor) if dataset is not None
+                 else parse_predicate_descriptor(descriptor))
 
 
 def _capture_metadata(dataset):
@@ -140,6 +141,8 @@ def _read_validated_snapshots(dataset, capture, metadata):
     from .dataset import _capture_selector
     if capture.get('complete') is not True:
         raise ValueError(capture.get('reason', 'incomplete-capture'))
+    if capture.get('observation') != dataset.observation_binding():
+        raise ValueError('capture-observation-plan-mismatch')
     expected_id = _capture_selector(capture)
     descriptor = capture.get('descriptor')
     if not isinstance(descriptor, str) or not descriptor:
@@ -173,7 +176,10 @@ def _read_validated_snapshots(dataset, capture, metadata):
                 sidecar_path = dataset.root / sidecar_path
             if sha256(sidecar_path) != sidecar['sha256']:
                 raise ValueError('capture-sidecar-hash-mismatch')
-        snapshots, error = parse_cached_snapshots(raw)
+        binding = dataset.observation_binding()
+        snapshots, error = parse_cached_snapshots(
+            raw, expected_observation_count=binding['count'],
+            expected_observation_plan_crc32=binding['plan_crc32'])
         if error:
             raise ValueError(error)
     if [s.branch for s in snapshots] != capture['branches']:
@@ -254,7 +260,8 @@ def _external_captures(dataset, case, producer, metadata):
             if header.get('binradar.env') != producer.environment_sha256:
                 continue
             context = header['context']
-            if (context.get('original_sha256') != producer.original_sha256
+            if (context.get('observation') != dataset.observation_binding()
+                    or context.get('original_sha256') != producer.original_sha256
                     or context.get('qemu_sha256') != producer.qemu_sha256):
                 continue
             matched = False
@@ -280,7 +287,8 @@ def _external_captures(dataset, case, producer, metadata):
                 yield {'path': str(path), 'sha256': row['state_sha256'],
                        'artifact_sha256': row['artifact'], 'descriptor': descriptor,
                        'branches': branches, 'outcome': row, 'complete': True,
-                       'capture_id': row.get('capture_id')}
+                       'capture_id': row.get('capture_id'),
+                       'observation': context['observation']}
         except (OSError, ValueError, KeyError, TypeError):
             # A missing/partial producer is not an empty execution.
             continue
@@ -540,9 +548,10 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         live_cases = [case for case in live_cases if case['id'] in retained_ids]
     use_replay = replay_socket is not None and bool(live_cases)
     cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
-    root = cache_base / 'evaluation-v2' / _digest(dataset.dataset_id)
+    root = cache_base / 'evaluation-v3' / _digest(dataset.dataset_id)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     base_identity = {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
+                     'observation': dataset.observation_binding(),
                      'environment': dataset.execution_environment(), 'family': dataset.patch_format,
                      'patch': dataset.manifest['patch'], 'oracles': dataset.manifest.get('oracles'),
                      'runtime': execution_identity(), 'evaluator': sha256(Path(__file__))}
@@ -607,7 +616,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     status = ('reject_predicate_trap' if trap_cases else
               'reject_same_crash' if counts['reject_same_crash'] else
               'unavailable' if not results else 'not_rejected')
-    result = {'dataset_id': dataset.dataset_id, 'candidate_id': _digest({'base': base_identity, 'descriptor': descriptor}),
+    result = {'dataset_id': dataset.dataset_id, 'observation': dataset.observation_binding(), 'candidate_id': _digest({'base': base_identity, 'descriptor': descriptor}),
               'predicate': candidate.expression if candidate is not None else None,
               'descriptor': descriptor, 'status': status, 'verified': False,
               'cases': results, 'summary': {'total': len(results), **counts},
@@ -642,7 +651,8 @@ def evaluate_dataset(dataset, predicate: str, *, case_ids: list[str] | None = No
     scope = (dataset.validation() if operation_check is None
              else dataset.validation(check=operation_check))
     with scope as validated:
-        candidate = parse_candidate(validated.patch_format, predicate)
+        candidate = parse_candidate(validated.patch_format, predicate,
+                                    observation_count=validated.observation_binding()["count"])
         return _evaluate(validated, candidate, candidate.descriptor, case_ids=case_ids,
                          workers=workers, execute=execute, cache_dir=cache_dir,
                          replay_socket=replay_socket, include_poc=include_poc,

@@ -23,7 +23,7 @@ def _family(patch_format: str) -> predicates.PredicateFamily:
     return predicates.PATCH_FORMAT_TO_FAMILY[patch_format]
 
 
-def parse_candidate(patch_format: str, expression: str) -> Candidate:
+def parse_candidate(patch_format: str, expression: str, *, observation_count: int | None = None) -> Candidate:
     """Lower a repair expression using BinRadar's existing family semantics."""
     family = _family(patch_format)
     if not isinstance(expression, str):
@@ -38,15 +38,19 @@ def parse_candidate(patch_format: str, expression: str) -> Candidate:
     else:
         source = normalized
         parsed = predicates.parse_CWE805_predicate(source)
+    if observation_count is not None:
+        predicates.validate_predicate_observations(parsed, observation_count)
     return Candidate(normalized, source, predicates.predicate_descriptor(parsed),
                      parsed, family, predicates.predicate_stack_bytes(parsed))
 
 
-def grammar_contract(patch_format: str) -> dict:
+def grammar_contract(patch_format: str, *, observation_count: int = 0) -> dict:
     """Describe the closed model grammar, not arbitrary compilable C."""
     family = _family(patch_format)
     common = {"patch_format": patch_format, "family": family.value,
               "registers": list(predicates.REGISTER_TO_VAR),
+              "observations": {"count": observation_count, "value": "oN", "validity": "valid(oN)",
+                               "availability": "Only bound slots 0 <= N < count; unavailable evaluated values trap (branch 2); validity never traps; guard values with valid(oN) && ..."},
               "limits": {"source_utf8_bytes": predicates.MAX_SOURCE_BYTES,
                          "descriptor_bytes_excluding_nul": predicates.MAX_DESCRIPTOR_BYTES,
                          "expression_depth": predicates.MAX_EXPR_DEPTH,
@@ -57,7 +61,7 @@ def grammar_contract(patch_format: str) -> dict:
         return {**common,
                 "semantics": "Repair when expression is nonzero; signed i64 BinRadar/Taosc arithmetic; traps are unavailable, never a repair.",
                 "constants": {key: str(value) for key, value in predicates.CONSTANTS.items()},
-                "operands": "lowercase registers, decimal integer literals, named constants only",
+                "operands": "lowercase registers, bound oN observations, valid(oN), decimal integer literals, named constants only",
                 "unary": ["+", "-", "~"],
                 "precedence_low_to_high": ["||", "&&", "|", "^", "&", "== !=", "< <= > >=", "<< >>", "+ -", "* / %"],
                 "boolean_result": "&& and || return exactly 0 or 1; bitwise & and | are unchanged",
@@ -65,9 +69,9 @@ def grammar_contract(patch_format: str) -> dict:
     return {**common,
             "semantics": "Evaluate the entire safe tree against the SAME tracked allocation clamp, in raw clamp index order 255..0. First true gives original flow (branch 0); all false repairs (branch 1); any visited size multiplication overflow immediately traps (branch 2), even if a later clamp could match.",
             "pointer": "CELL >= i->begin && CELL < i->end (identical CELL occurrences)",
-            "pointer_cells": ["s->REGISTER", "((uint64_t *)s->rsp)[INDEX]"],
+            "pointer_cells": ["s->REGISTER", "((uint64_t *)s->rsp)[INDEX]", "oN"],
             "size": "SCALE * CELL < i->end - i->begin",
-            "size_cells": ["s->REGISTER", "((uint8_t *)s->rsp)[INDEX]", "((uint16_t *)s->rsp)[INDEX]", "((uint32_t *)s->rsp)[INDEX]"],
+            "size_cells": ["s->REGISTER", "((uint8_t *)s->rsp)[INDEX]", "((uint16_t *)s->rsp)[INDEX]", "((uint32_t *)s->rsp)[INDEX]", "oN"],
             "scales": [1, 2, 4, 8],
             "index": "decimal integer 0..65535; captured stack must include every complete cell in the whole tree, including skipped leaves",
             "syntax": "Canonical pointer/size atoms as shown, combined with parentheses, && and || only; no logical !, arbitrary C or extra memory loads"}

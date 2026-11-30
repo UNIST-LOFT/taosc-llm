@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 
 import pytest
-from binradar import binradar_taosc_predicates as predicates
+from binradar import binradar_taosc_predicates as predicates, observation_plan
 from taosc_llm.context import canonical, digest, prepare_context
 from taosc_llm.dataset import load_dataset
 
@@ -20,6 +20,14 @@ def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None
                 "fixture.orig": b"harmless fixture identity",
                 "fixture.brcached": b"harmless cached identity", "patch-format": patch_format.encode(),
                 "patch-location": b"1000", "patch-destination": f"{destination:x}".encode()}
+    observation = {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}
+    payloads["brpatches.json"] = canonical({"version": 2,
+        "kind": "CWE805-erm" if patch_format == "ERM CWE-805" else "generic-erm",
+        "predicates": [], "observation": observation})
+    payloads["fixture.brcached.brobs.json"] = canonical({"schema_version": 1,
+        "artifact_sha256": digest(payloads["fixture.brcached"]),
+        "original_sha256": digest(payloads["fixture.orig"]),
+        "plan_sha256": observation["plan_sha256"], "plan_crc32": 0, "count": 0, "probe_pc": 0})
     cwe805 = patch_format == "ERM CWE-805"
     if cwe805:
         payloads["stack-size"] = f"{len(stack)}\n".encode()
@@ -28,6 +36,9 @@ def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None
         path = workdir / name
         path.write_bytes(data)
         artifacts[name] = {"path": "workdir/" + name, "sha256": digest(data)}
+    observation_plan.prepare_observation_plan(workdir, workdir / "fixture.orig", 4096)
+    for name in ("brobs_plan.inc", "br-observation.h"):
+        artifacts[name] = {"path": "workdir/" + name, "sha256": digest((workdir / name).read_bytes())}
     analysis_records = []
     procedure = {"address": "0x1000", "body": {"available": True,
                  "ranges": [{"start": "0x1000", "end": "0x11ff"}]}}
@@ -62,7 +73,7 @@ def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None
             analysis_records.append({**record, "sha256": digest(path.read_bytes())})
     capture = root / "state.brch"
     capture.write_bytes(predicates.CACHED_SNAPSHOT_HEADER.pack(
-        predicates.CACHED_SNAPSHOT_MAGIC, 2, 0, 0, len(stack), 2 if cwe805 else 0)
+        predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, len(stack), 2 if cwe805 else 0, 0, 0)
         + (b"\0" * predicates.CACHED_SNAPSHOT_CLAMPS.size if cwe805 else b"")
         + predicates.CACHED_SNAPSHOT_REGS.pack((1 << 64) - 3, *([0] * 15)) + stack)
     cases = []
@@ -72,10 +83,11 @@ def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None
                       "capture": {"path": "state.brch", "sha256": digest(capture.read_bytes()),
                                   "artifact_sha256": artifacts["fixture.brcached"]["sha256"], "branches": [0],
                                   "outcome": {}, "same_crash": None, "timeout_excluded": True,
-                                  "complete": True, "descriptor": "p0"}})
+                                  "complete": True, "descriptor": "p0", "observation": observation}})
     case_path = root / "cases.jsonl"
     case_path.write_text("".join(json.dumps(c) + "\n" for c in cases))
-    manifest = {"schema_version": 2, "binary": "fixture", "patch_format": patch_format,
+    manifest = {"schema_version": 3, "binary": "fixture", "patch_format": patch_format,
+                "observation": observation,
                 "patch": {"location": 4096, "destination": destination, "address_domain": "elf-va"},
                 "artifacts": artifacts, "sources": {"concrete_run": concrete_run,
                                                    "binradar_run": None if binradar_run is None else str(binradar_run)},

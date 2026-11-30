@@ -21,6 +21,7 @@ def session_identity(dataset: PreparedDataset, limits: SearchLimits, *, workers:
         "publication.py", "native.py", "collection_metrics.py")]
     return {"schema_version": 1, "engine": "taosc-llm-no-llm",
             "final_admission_policy": "reject-known-predicate-traps-v1",
+            "capture_protocol": "BRCHv3-schema3-observation-strict-trap",
             "dataset_id": dataset.dataset_id, "manifest": dataset.manifest,
             "environment": dataset.execution_environment(), "runtime": execution_identity(),
             "implementation": {str(path.relative_to(sources.parent)): sha256(path)
@@ -177,8 +178,10 @@ class Backend:
         from ..poc import poc_case
         descriptor = result["descriptor"]
         if (result["dataset_id"] != dataset.dataset_id
+                or result.get("observation") != dataset.observation_binding()
                 or (descriptor == "p0" and result["predicate"] is not None)
-                or (descriptor != "p0" and parse_candidate(dataset.patch_format, result["predicate"]).descriptor != descriptor)):
+                or (descriptor != "p0" and parse_candidate(dataset.patch_format, result["predicate"],
+                    observation_count=dataset.observation_binding()["count"]).descriptor != descriptor)):
             raise ValueError("journal evaluation identity mismatch")
         metadata = evaluation._capture_metadata(dataset)
         poc = poc_case(dataset)

@@ -420,3 +420,54 @@ def test_cooperative_validation_interrupts_and_does_not_retain_trust(dataset):
         with pytest.raises(Cancelled):
             with view.validation(check=lambda: (_ for _ in ()).throw(Cancelled())):
                 pytest.fail('cancelled nested operation yielded')
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_legacy_dataset_schema_cannot_be_reinterpreted(dataset, version):
+    manifest = deepcopy(dataset.manifest)
+    manifest["schema_version"] = version
+    manifest.pop("dataset_id")
+    manifest["dataset_id"] = hashlib.sha256(canonical(manifest)).hexdigest()
+    (dataset.root / "manifest.json").write_bytes(canonical(manifest))
+    with pytest.raises(ValueError, match="prepared v3"):
+        load_dataset(dataset.root)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("count", 1), ("plan_sha256", "f" * 64), ("plan_crc32", 17),
+])
+def test_capture_plan_binding_is_checked_before_record_parsing(dataset, field, value):
+    with dataset.validation() as view:
+        capture = deepcopy(view.case("function:2")["capture"])
+        capture["observation"][field] = value
+        with pytest.raises(ValueError, match="observation plan identity"):
+            view.snapshots(capture)
+
+
+def test_legacy_brch_v2_is_rejected_not_salvaged(dataset, tmp_path):
+    import struct
+    from taosc_llm import evaluation
+    with dataset.validation() as view:
+        capture = deepcopy(view.case("function:2")["capture"])
+        legacy = struct.pack("<IIIIQQ", 0x48435242, 2, 0, 0, 0, 0) + bytes(128)
+        path = tmp_path / "legacy.brch"
+        path.write_bytes(legacy)
+        capture.update(path=str(path), sha256=hashlib.sha256(legacy).hexdigest())
+        with pytest.raises(ValueError):
+            evaluation._snapshots(view, capture)
+
+
+def test_capture_without_full_plan_sha_never_inherits_dataset_identity(dataset):
+    with dataset.validation() as view:
+        capture = deepcopy(view.case("function:2")["capture"])
+        capture.pop("observation")
+        with pytest.raises(ValueError, match="observation plan identity"):
+            view.snapshots(capture)
+
+
+def test_frozen_runtime_sidecar_is_mandatory(dataset):
+    path = dataset.artifact("fixture.brcached.brobs.json")
+    path.unlink()
+    with pytest.raises(ValueError):
+        load_dataset(dataset.root)
+

@@ -136,7 +136,7 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                     replay_socket: Path | None = None,
                     cache_dir: Path | None = None, poc: dict | None = None,
                     references: dict[str, str] | None = None) -> SynthesisContext:
-    from .dataset import PreparedDataset, load_dataset
+    from .dataset import PreparedDataset, load_dataset, read_json
     from .family import grammar_contract
     from .analysis import analysis_inventory
     from .cases import case_records
@@ -178,7 +178,10 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                       "destination": hex(validated.manifest['patch']['destination']),
                       **({"action": {"kind": "exit", "status": 128}}
                          if validated.manifest['patch']['destination'] == 0 else {})},
-            "grammar_contract": grammar_contract(validated.patch_format),
+            "grammar_contract": grammar_contract(validated.patch_format,
+                observation_count=validated.observation_binding()["count"]),
+            "observation_slots": (read_json(validated.artifact("observation-plan.json"))["slots"]
+                if "observation-plan.json" in validated.manifest["artifacts"] else []),
             "analysis": analysis, "original_poc": original_poc,
             "examples": sample_cases(validated, case_records(validated)),
             "targets": {domain: {key: target[key] for key in ("address", "source", "image", "offset")

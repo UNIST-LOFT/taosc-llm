@@ -13,12 +13,14 @@ from .family import parse_candidate
 
 
 def _candidate_record(dataset, predicate, evaluation):
-    parsed = parse_candidate(dataset.patch_format, predicate)
+    parsed = parse_candidate(dataset.patch_format, predicate,
+                             observation_count=dataset.observation_binding()["count"])
     stack_size = str(dataset.execution_environment().get('BRCACHE_STACK_SIZE', '0'))
     if parsed.required_stack_bytes > int(stack_size):
         raise ValueError('candidate stack cell exceeds prepared stack-size')
     if (not isinstance(evaluation, dict)
             or evaluation.get('dataset_id') != dataset.dataset_id
+            or evaluation.get('observation') != dataset.observation_binding()
             or evaluation.get('descriptor') != parsed.descriptor
             or parse_candidate(dataset.patch_format, evaluation.get('predicate')).descriptor != parsed.descriptor):
         raise ValueError('publication evaluation identity mismatch')
@@ -35,7 +37,13 @@ def _candidate_record(dataset, predicate, evaluation):
         raise ValueError('publication requires a full candidate evaluation including original POC')
     name = dataset.binary + '.brcached'
     return {
-        'schema_version': 2,
+        'schema_version': 3,
+        'observation': dataset.observation_binding(),
+        'runtime_sidecar': dict(dataset.manifest['artifacts'][name + '.brobs.json']),
+        'observation_plan': (dict(dataset.manifest['artifacts']['observation-plan.json'])
+                             if 'observation-plan.json' in dataset.manifest['artifacts'] else None),
+        'runtime_sources': {source: dict(dataset.manifest['artifacts'][source])
+                            for source in ('brobs_plan.inc', 'br-observation.h')},
         'evaluation_sha256': hashlib.sha256(canonical(evaluation)).hexdigest(),
         'status': 'published',
         'kind': 'cached-predicate',

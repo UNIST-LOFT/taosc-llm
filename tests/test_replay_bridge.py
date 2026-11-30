@@ -109,7 +109,7 @@ class FakeServer:
         clamps = (100).to_bytes(8, "little") + (200).to_bytes(8, "little") + b"\0" * (predicates.CACHED_SNAPSHOT_CLAMPS.size - 16)
         def state(branch):
             return (predicates.CACHED_SNAPSHOT_HEADER.pack(
-                predicates.CACHED_SNAPSHOT_MAGIC, 2, 1, branch, 0, 2 if cwe else 0)
+                predicates.CACHED_SNAPSHOT_MAGIC, 3, 1, branch, 0, 2 if cwe else 0, 0, 0)
                 + (clamps if cwe else b"")
                 + registers)
         snapshots, error = predicates.parse_cached_snapshots(state(0))
@@ -124,7 +124,8 @@ class FakeServer:
         path.write_bytes(payload)
         return {"mutation": row["mutation"], "path": str(path),
                 "sha256": hashlib.sha256(payload).hexdigest(), "descriptor": descriptor,
-                "patch_id": 1, "reuse": "fresh" if row["source"] == "executed" else "exact-descriptor"}
+                "patch_id": 1, "reuse": "fresh" if row["source"] == "executed" else "exact-descriptor",
+                "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}}
 
     def close(self):
         listener = self._socket
@@ -650,7 +651,8 @@ def test_replay_socket_never_appears_in_the_model_projection(run_dir, dataset):
 def test_evaluation_keeps_concrete_cases_on_their_own_path(run_dir, dataset, tmp_path, monkeypatch):
     # Give the dataset a concrete case and a function case with no capture.
     manifest_path = dataset.workdir / "brpatches.json"
-    manifest_path.write_text('{"version":1,"kind":"generic-erm","predicates":[]}')
+    manifest_path.write_text(json.dumps({"version": 2, "kind": "generic-erm", "predicates": [],
+                                         "observation": dataset.observation_binding()}))
     from taosc_llm.context import digest
     base_manifest = {**dataset.manifest, "artifacts": {
         **dataset.manifest["artifacts"],
@@ -891,7 +893,7 @@ def capture_row(dataset, run_dir, *, branches=(1, 1), selector=1,
             "s->rbx >= i->begin && s->rbx < i->end" if cwe else "rax < 0").descriptor
     payload = b"".join(
         predicates.CACHED_SNAPSHOT_HEADER.pack(
-            predicates.CACHED_SNAPSHOT_MAGIC, 2, selector, branch, 0, 2 if cwe else 0)
+            predicates.CACHED_SNAPSHOT_MAGIC, 3, selector, branch, 0, 2 if cwe else 0, 0, 0)
         + ((100).to_bytes(8, "little") + (200).to_bytes(8, "little")
            + b"\0" * (predicates.CACHED_SNAPSHOT_CLAMPS.size - 16) if cwe else b"")
         + predicates.CACHED_SNAPSHOT_REGS.pack(150 if cwe else (1 << 64) - 3, *([0] * 15))
@@ -905,7 +907,8 @@ def capture_row(dataset, run_dir, *, branches=(1, 1), selector=1,
             "outcome": "normal", "reason": None,
             "capture": {"mutation": mutation, "path": str(path),
                         "sha256": hashlib.sha256(payload).hexdigest(),
-                        "descriptor": descriptor, "patch_id": selector, "reuse": reuse}}
+                        "descriptor": descriptor, "patch_id": selector, "reuse": reuse,
+                        "observation": dataset.observation_binding()}}
 
 
 @pytest.mark.parametrize("patch_format", ["ERM generic", "ERM CWE-805"])
@@ -927,6 +930,7 @@ def test_complete_replay_capture_is_available_to_standard_state_reader(
         with dataset.validation() as view:
             saved = backend._preserve({
                 "dataset_id": dataset.dataset_id,
+                "observation": dataset.observation_binding(),
                 "predicate": candidate.expression, "descriptor": candidate.descriptor,
                 "cases": [{**result, "report": project_case(
                     dataset, dataset.case(result["case_id"]), result, predicate=candidate.expression)}],
@@ -952,6 +956,7 @@ def test_vector_reuse_keeps_neutral_descriptor_and_original_selector(tmp_path, r
         with dataset.validation() as view:
             saved = backend._preserve({
                 "dataset_id": dataset.dataset_id,
+                "observation": dataset.observation_binding(),
                 "predicate": candidate.expression, "descriptor": candidate.descriptor,
                 "cases": [{**result, "report": project_case(
                     dataset, dataset.case(result["case_id"]), result, predicate=candidate.expression)}],

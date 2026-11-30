@@ -31,13 +31,14 @@ def prepared(root, *, family='ERM generic', matches=(), recorded=True, captured=
                'observation': ORIGINAL if recorded else None, 'capture': None}
         if captured is True or (isinstance(captured, tuple) and number in captured):
             raw = (predicates.CACHED_SNAPSHOT_HEADER.pack(
-                predicates.CACHED_SNAPSHOT_MAGIC, 2, 0, 0, 0, 2 if family == 'ERM CWE-805' else 0)
+                predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 2 if family == 'ERM CWE-805' else 0, 0, 0)
                 + (b'\0' * predicates.CACHED_SNAPSHOT_CLAMPS.size if family == 'ERM CWE-805' else b'')
                 + predicates.CACHED_SNAPSHOT_REGS.pack(17, *([0] * 15)))
             state = root / 'poc.brch'
             state.write_bytes(raw)
             row['capture'] = {'path': 'poc.brch', 'sha256': sha256(state), 'complete': True,
                               'artifact_sha256': manifest['artifacts']['fixture.brcached']['sha256'],
+                              'observation': dataset.observation_binding(),
                               'branches': [0], 'descriptor': 'p0', 'outcome': {
                                   'outcome': 'normal', 'oracle': 'qasan-main-v2', 'fault_valid': False}}
         rows.append(row)
@@ -164,7 +165,7 @@ def test_absent_poc_fresh_capture_is_reused_and_candidate_evaluated(tmp_path, mo
         assert (ds.root / case['input_path']).read_bytes() == ds.artifact('poc').read_bytes()
         branch = 0 if descriptor == 'p0' else 1
         raw = (predicates.CACHED_SNAPSHOT_HEADER.pack(
-            predicates.CACHED_SNAPSHOT_MAGIC, 2, 0, branch, 0, 2 if family == 'ERM CWE-805' else 0)
+            predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, branch, 0, 2 if family == 'ERM CWE-805' else 0, 0, 0)
             + (b'\0' * predicates.CACHED_SNAPSHOT_CLAMPS.size if family == 'ERM CWE-805' else b'')
             + predicates.CACHED_SNAPSHOT_REGS.pack(17, *([0] * 15)))
         directory.mkdir(parents=True, exist_ok=True)
@@ -173,6 +174,7 @@ def test_absent_poc_fresh_capture_is_reused_and_candidate_evaluated(tmp_path, mo
         return {'path': str(path), 'sha256': sha256(path), 'complete': True,
                 'artifact_sha256': ds.manifest['artifacts']['fixture.brcached']['sha256'],
                 'branches': [branch], 'descriptor': descriptor,
+                'observation': ds.observation_binding(),
                 'outcome': dict(ORIGINAL) if branch == 0 else {
                     'outcome': 'normal', 'oracle': 'qasan-main-v2', 'fault_valid': False}}
     monkeypatch.setattr(evaluation, 'execute_capture', collect)

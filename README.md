@@ -856,8 +856,10 @@ uv run --project utils/taosc-llm taosc-llm-run --subject SUBJECT --workdir X-pat
 
 The runner authenticates `patch-selection.json` and automatically reuses its new
 selected-site concrete run. A contradictory explicit `--concrete-run` is an error.
-Selected ERM retains the normal dataset/cache/resident/synthesis path. Selected
-Single instead retains its fixed publication and runs ordinary BinRadar setup
+Selected ERM retains the normal dataset/cache/resident/synthesis path, but copies
+its authenticated inputs into an attempt-local workdir before generation setup
+can write cache artifacts or environments. The selection workdir remains immutable.
+Selected Single instead retains its fixed publication and runs ordinary BinRadar setup
 and verification in fresh attempt-local scratch, copying only authenticated
 inputs, never source output/cache trees. It does not request model credentials,
 REA, a dataset, a neutral cache or a resident generation server, in any mode.
@@ -884,9 +886,10 @@ starting verification. Single cannot reuse ERM `--binradar-run`/`--replay-socket
 consumes a completed **common** `taosc-prepare` workdir (no `patch-stage.json`
 required) plus an explicit completed original-only `br-gen-con` run, and
 publishes a fresh sibling `<WORKDIR>-patch`. `taosc-patch-stage` must resolve on
-PATH (the Loftix `taosc` package or `TAOSC_PATCH_STAGE` override); a missing
-tool fails a candidate trial, and exhausting trials without an accepted Single
-publishes ERM only if its own stage succeeds. The source preparation and the
+PATH (the explicitly patched Loftix `taosc` package or `TAOSC_PATCH_STAGE`
+override); a missing tool is an operational error, not a rejected candidate or
+an exhausted search. The standalone Guix recipe attaches that preparation/staging
+patch to its private Taosc dependency. The source preparation and the
 corpus are never modified:
 
 ```sh
@@ -909,6 +912,9 @@ then re-observed on every admitted concrete input. Acceptance requires:
 - the original executable still reaches the initial collection site, and its
   saved crash/normal outcome and exact fault reproduce for every input; only
   the preparation's `trace/crash.address` defines a target crash;
+- at least one reproduced target crash is present before applicable Single
+  trials begin; a corpus containing only normal/unrelated-crash observations is
+  an evidence gap, not a vacuous Single acceptance;
 - a target-crashing input becomes candidate-normal with a fired repair branch,
   or a normal input stays normal (stdout and normal exit-code differences are
   not collected or compared, including intentional unconditional CWE-617 repair);
@@ -931,7 +937,10 @@ arguments or PoC bytes are not. The subject config checksum remains bound throug
 publication and later authentication. A missing producer identity requires a fresh
 concrete run, not a consumer-created
 hash or relabelled old evidence. Authentication rehashes the producer identity,
-source preparation, original, source corpus, and selected artifacts. Older selections lacking `source_concrete`
+source preparation, original, source corpus, and selected artifacts. Saved Single
+acceptance also revalidates every input's original/candidate proof, fired target
+repair and summary counts, whether or not the site moved; a checksum over an
+empty `accepted` record is insufficient. Older selections lacking `source_concrete`
 and complete `source.artifacts` must be regenerated; missing fields are not a
 compatibility fallback. Crashes without a proved nonzero fault are unavailable,
 never preserved merely because two unknown addresses compare equal.
@@ -944,6 +953,11 @@ observations in the all-input evaluation. It never relabels producer rows. This 
 Single CWE-805 also publishes and authenticates its allocator `.calls`/`.returns`
 pair, required by downstream ordinary setup. The observer discards stdout;
 selection uses acknowledged outcomes and repair branches, not output signatures.
+Output containment resolves parent-directory aliases before any staging writes.
+Stage/setup commands use the runner's descendant-owning supervisor: timeout,
+interruption and command completion drain children even if they start new sessions,
+before scratch cleanup. SIGINT/SIGTERM during those commands exit 130/143 without
+publication; bounded log tails retain failure diagnostics without pipe backpressure.
 CWE-823 receives a private owned `TAOSC_OUTPUT`. See the
 [native observation boundary](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md#private-concrete-runner-and-native-isolation).
 

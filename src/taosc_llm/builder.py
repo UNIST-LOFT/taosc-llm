@@ -16,7 +16,7 @@ from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
 import binradar.binradar_taosc_predicates as predicates
-from binradar import binradar_setup, paths
+from binradar import binradar_setup, paths, observation_plan
 
 from .family import parse_candidate
 
@@ -70,6 +70,7 @@ def _instrument(stage: Path, binary: str, suffix: str,
         allocator, f"0x{location:x}", action, plugin_name=plugin)
         if allocator is not None else
         predicates.InstrumentationSpec(((f"0x{location:x}", action),)))
+    spec = observation_plan.observation_instrumentation(stage, original, spec, plugin)
     run(predicates.e9tool_command(spec, metadata, original, fmt="json"), stage)
     run(predicates.e9tool_command(spec, output, original), stage)
     # Sidecars are extracted from this exact binary/JSON pair, never copied
@@ -77,6 +78,7 @@ def _instrument(stage: Path, binary: str, suffix: str,
     with redirect_stdout(sys.stderr):
         binradar_setup.extract_e9_runtime_metadata(
             output, metadata, original, location)
+    observation_plan.publish_artifact_observations(output, original)
 
 
 def generate_patch(config: Path, workdir: Path, predicate: str, *,
@@ -98,7 +100,8 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
     if not binary or Path(binary).name != binary or binary in (".", ".."):
         raise ValueError(f"{config}: BINARY must be a nonempty executable basename")
     patch_format = (workdir / "patch-format").read_text(encoding="utf-8").strip()
-    candidate = parse_candidate(patch_format, predicate)
+    binding = observation_plan.load_observation_binding(workdir)
+    candidate = parse_candidate(patch_format, predicate, observation_count=binding["count"])
     location = _address(workdir / "patch-location")
     destination = _address(workdir / "patch-destination", allow_zero=True)
     original = workdir / f"{binary}.orig"
@@ -127,15 +130,24 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
     names = [
         "patch-format", "predicates", "brpatches.json", "brpatches.inc", "brpatch.c",
         "taosc-llm-runtime.c", "taosc-llm-selector.c", "predicate.h",
+        "brobs_plan.inc", "br-observation.h",
+        *(["observation-plan.json"] if (workdir / "observation-plan.json").is_file() else []),
         *(f"{binary}.{suffix}{extension}"
           for suffix in ("patched", "brpatched")
-          for extension in ("", ".json", ".e9map.json")),
+          for extension in ("", ".json", ".e9map.json", ".brobs.json")),
     ]
     # Stage on the same filesystem. Validation/native failures do not replace
     # prior artifacts; publication is per-file, not a multi-file transaction.
     with TemporaryDirectory(prefix=".taosc-llm-", dir=workdir) as temporary:
         stage = Path(temporary)
         shutil.copy2(original, stage / original.name)
+        if (workdir / "stack-size").is_file():
+            shutil.copyfile(workdir / "stack-size", stage / "stack-size")
+        if (workdir / "observation-plan.json").is_file():
+            shutil.copyfile(workdir / "observation-plan.json", stage / "observation-plan.json")
+        staged_binding = observation_plan.prepare_observation_plan(stage, stage / original.name, location)
+        if staged_binding != binding:
+            raise ValueError("observation plan changed during candidate build")
         shutil.copyfile(paths.BRPATCH_SOURCE, stage / "brpatch.c")
         (stage / "patch-format").write_text(patch_format + "\n", encoding="utf-8")
         (stage / "predicates").write_text(safe_predicate + "\n", encoding="utf-8")
@@ -144,7 +156,7 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
         records = [predicates.PredicateRecord(1, 1, safe_predicate, candidate.parsed)]
         predicates._emit_brpatches_inc(stage / "brpatches.inc", records)
         predicates.write_runtime_predicates(
-            stage / "brpatches.json", candidate.family, records)
+            stage / "brpatches.json", candidate.family, records, observation=binding)
         # STATE.rip relocates nonzero ELF destinations for PIE. Zero instead
         # selects exit(128), independent of the image's runtime load address.
         destination_expression = ("0" if destination == 0 else
@@ -185,6 +197,7 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
         "patch_format": patch_format,
         "family": candidate.family.value,
         "required_stack_bytes": candidate.required_stack_bytes,
+        "observation": binding,
         "artifacts": {name: str(workdir / name) for name in names},
         "binradar_activation": {"PATCH_ID": "1"},
     }

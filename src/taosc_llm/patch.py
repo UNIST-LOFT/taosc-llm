@@ -34,12 +34,12 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 from typing import Any
 
 from .patch_execution import observe
+from .runner_process import RunnerInterrupted, RunnerTimeout, Supervisor
 
 
 SINGLE_FORMATS = ("Single CWE-617", "Single CWE-369", "Single CWE-823", "Single CWE-805")
@@ -473,19 +473,26 @@ def _stage_source(source: Path, metadata: dict, root: Path, subject: Path) -> No
 
 def _run(command: list[str], *, cwd: Path, timeout: float, environment: dict,
          stage: bool) -> None:
-    try:
-        completed = subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                                   capture_output=True, timeout=timeout, env=environment,
-                                   check=False)
-    except FileNotFoundError as error:
-        raise SelectionError(f"{command[0]} is unavailable; install the prepared Taosc/BinRadar backend") from error
-    except subprocess.TimeoutExpired as error:
-        raise SelectionError(f"{command[0]} exceeded its timeout") from error
-    if completed.returncode != 0:
-        text = (completed.stderr or completed.stdout)[-_DIAGNOSTIC_LIMIT:].decode(
-            "utf-8", errors="replace").strip()
-        kind = "taosc-patch-stage" if stage else "binradar-setup"
-        raise SelectionError(f"{kind} failed ({completed.returncode}): {text}")
+    kind = "taosc-patch-stage" if stage else "binradar-setup"
+    # Setup/native tools may start new sessions. The shared subreaper owns those
+    # descendants too, and drains them before a trial directory can be removed.
+    with tempfile.TemporaryDirectory(prefix=".command-", dir=cwd) as temporary:
+        stdout, stderr = Path(temporary) / "stdout", Path(temporary) / "stderr"
+        try:
+            with Supervisor(1) as supervisor:
+                job = supervisor.start(command, cwd=cwd, env=environment,
+                                       stdout=stdout, stderr=stderr, name=kind)
+                status = supervisor.wait(job, timeout=timeout)
+        except RunnerTimeout as error:
+            raise SelectionError(f"{kind} exceeded its timeout") from error
+        except (OSError, RuntimeError) as error:
+            raise SelectionError(f"{kind} could not complete: {error}") from error
+        if status != 0:
+            diagnostic = stderr if stderr.stat().st_size else stdout
+            with diagnostic.open("rb") as stream:
+                stream.seek(max(0, diagnostic.stat().st_size - _DIAGNOSTIC_LIMIT))
+                text = stream.read(_DIAGNOSTIC_LIMIT).decode("utf-8", errors="replace").strip()
+            raise SelectionError(f"{kind} failed ({status}): {text}")
 
 
 def _stage(workdir: Path, format_text: str, location: str, destination: str,
@@ -764,7 +771,7 @@ def _candidate_copy(staging: Path, trial: Path, metadata: dict) -> None:
 def select(args) -> int:
     source = args.workdir.resolve(strict=True)
     run = args.concrete_run.resolve(strict=True)
-    output = args.output
+    output = args.output.parent.resolve() / args.output.name
     if output.is_symlink() or os.path.lexists(output):
         raise SelectionError(f"output already exists: {output}")
     if output == source or output.is_relative_to(source):
@@ -802,6 +809,10 @@ def select(args) -> int:
             originals_by_site[metadata["location"]] = list(pool.map(
                 lambda row: _observe_original(staging, metadata, row,
                                               scratch / "original"), rows))
+        if applicable and not any(original["target_crash"]
+                                  for original in originals_by_site[metadata["location"]]):
+            raise SelectionError("concrete run has no reproduced target crash; "
+                                 "Single acceptance requires target repair evidence")
         _atomic_json(staging / "original-evidence.json", {
             "location": metadata["location_text"],
             "observations": _original_proof(rows, originals_by_site[metadata["location"]])})
@@ -1015,6 +1026,7 @@ def _authenticate_reobservation(value: dict, evaluation: dict, source_rows: list
     parser = sbsv.parser()
     parser.add_schema(binradar_verifier.PROBE_RESULT_SCHEMA_V4)
     hits = []
+    summary = {"repaired": 0, "preserved": 0}
     for row, original, candidate in zip(source_rows, originals, observations):
         if (original.get("id") != row["id"] or original.get("input_sha256") != row["sha256"]
                 or original.get("artifact_sha256") != value["concrete"]["original_sha256"]
@@ -1060,14 +1072,21 @@ def _authenticate_reobservation(value: dict, evaluation: dict, source_rows: list
             accepted = kind == "normal" and candidate["status"] == "preserved"
         if not accepted:
             raise SelectionError("selected-site candidate proof does not preserve or repair the input")
+        summary[candidate["status"]] += 1
         if original["patch_hits"] > 0:
             hits.append((row, data))
+    if not summary["repaired"] or evaluation.get("summary") != summary:
+        raise SelectionError("selected-site proof lacks a target repair or has inconsistent totals")
     if len(hits) != len(rows):
         raise SelectionError("selected concrete run must contain exactly observed original hits")
     for fresh, (source, data) in zip(rows, hits):
+        # Only a moved-site corpus is a serialization of this fresh probe. At
+        # the source site retain the producer's rows, not replay timing/counts.
+        expected = data if value["concrete"].get("relative_path") else {
+            key: item for key, item in source["original"].items() if key != "time"}
         if (fresh["id"] != source["id"] or fresh["sha256"] != source["sha256"]
-                or {key: item for key, item in fresh["original"].items() if key != "time"} != data):
-            raise SelectionError("selected concrete row is not the fresh original observation")
+                or {key: item for key, item in fresh["original"].items() if key != "time"} != expected):
+            raise SelectionError("selected concrete row is not the authenticated original observation")
 
 
 def load_patch_selection(workdir: Path) -> dict:
@@ -1182,8 +1201,8 @@ def load_patch_selection(workdir: Path) -> dict:
                               "source_identity_sha256": source_concrete["identity"]["sha256"],
                               "evaluated_cases": len(source_rows)}:
                 raise SelectionError("selected-site concrete provenance disagrees")
-            target_fault = _read_hex(Path(workdir) / "trace/crash.address")[0]
-            _authenticate_reobservation(value, _read_json(evaluation_path), source_rows, rows, target_fault)
+        _authenticate_reobservation(value, _read_json(evaluation_path), source_rows, rows,
+                                    source_metadata["crash"])
     elif format_text == "ERM CWE-805":
         stack = artifacts.get("stack-size")
         if stack is None:
@@ -1237,6 +1256,9 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     try:
         return select(args)
+    except RunnerInterrupted as error:
+        print(f"taosc-llm-patch: {error}", file=sys.stderr)
+        return 128 + error.signum
     except SelectionError as error:
         print(f"taosc-llm-patch: {error}", file=sys.stderr)
         return 1

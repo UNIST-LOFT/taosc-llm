@@ -9,7 +9,7 @@ import zlib
 
 import pytest
 from elftools.elf.elffile import ELFFile
-from binradar import binradar_verifier
+from binradar import binradar_verifier, observation_plan
 from binradar import binradar_taosc_predicates as predicates
 from taosc_llm import analysis
 from taosc_llm.dataset import canonical, load_dataset, sha256
@@ -43,10 +43,17 @@ def preparation_inputs(tmp_path, patch_format="ERM generic", *, stack_size=None)
     if stack_size is None:
         stack_size = 8 if patch_format == "ERM CWE-805" else 0
     (work / "stack-size").write_text(f"{stack_size}\n")
+    observation_plan.prepare_observation_plan(work, work / "fixture.orig", address)
     (work / "generate-binradar.env").write_text(
         config.read_text() + f"BRCACHE_STACK_SIZE={stack_size}\n")
     kind = "generic-erm" if patch_format == "ERM generic" else "CWE805-erm"
-    (work / "brpatches.json").write_text(json.dumps({"version": 1, "kind": kind, "predicates": []}))
+    observation = {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}
+    (work / "brpatches.json").write_text(json.dumps({"version": 2, "kind": kind, "predicates": [],
+                                                   "observation": observation}))
+    (work / "fixture.brcached.brobs.json").write_bytes(canonical({"schema_version": 1,
+        "artifact_sha256": sha256(work / "fixture.brcached"),
+        "original_sha256": sha256(work / "fixture.orig"),
+        "plan_sha256": observation["plan_sha256"], "plan_crc32": 0, "count": 0, "probe_pc": 0}))
     if patch_format == "ERM CWE-805":
         (work / "trace").mkdir()
         (work / "trace/malloc.calls").write_text(f"0 {address:x}\n")
@@ -176,7 +183,8 @@ def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
         "artifact": sha256(work / "fixture.brcached"), "artifact_name": "fixture.brcached",
         "brpatches.json": sha256(work / "brpatches.json"),
         "generate-binradar.env": sha256(work / "generate-binradar.env"),
-        "input_sha256": sha256(work / "poc")}))
+        "input_sha256": sha256(work / "poc"),
+        "observation": predicates.load_runtime_observation(work / "brpatches.json")}))
     def group(crash, missing=False):
         # One typed v4 patch0 group, member 0; a null vector stays distinct from empty.
         return struct.pack("<IBBHQII", 0, 2 if crash else 1, 1 if missing else 0, 1 if crash else 0,
@@ -191,7 +199,7 @@ def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
     cwe = (work / "patch-format").read_text().strip() == "ERM CWE-805"
     stack_size = int((work / "stack-size").read_text())
     payload = predicates.CACHED_SNAPSHOT_HEADER.pack(
-        predicates.CACHED_SNAPSHOT_MAGIC, 2, 0, 0, stack_size, 2 if cwe else 0)
+        predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, stack_size, 2 if cwe else 0, 0, 0)
     if cwe:
         payload += b"\0" * predicates.CACHED_SNAPSHOT_CLAMPS.size
     payload += b"\0" * predicates.CACHED_SNAPSHOT_REGS.size + bytes(range(stack_size))
@@ -1042,3 +1050,21 @@ def test_cfg_never_infers_blocks_across_body_gaps(tmp_path, monkeypatch, address
     with pytest.raises(ValueError, match="inside the frozen procedure body"):
         analysis.analysis_view(dataset, procedure_id, "function", facet="cfg", address=hex(patch + 4))
     assert calls == collected_calls
+
+
+@pytest.mark.parametrize("defect", ["legacy-manifest", "missing-runtime-sidecar", "plan-sha"])
+def test_preparation_never_relabels_legacy_or_mismatched_runtime(tmp_path, defect):
+    config, work, run = preparation_inputs(tmp_path)
+    if defect == "legacy-manifest":
+        (work / "brpatches.json").write_text('{"version":1,"kind":"generic-erm","predicates":[]}')
+    elif defect == "missing-runtime-sidecar":
+        (work / "fixture.brcached.brobs.json").unlink()
+    else:
+        path = work / "fixture.brcached.brobs.json"
+        sidecar = json.loads(path.read_text())
+        sidecar["plan_sha256"] = "f" * 64
+        path.write_text(json.dumps(sidecar))
+    with pytest.raises((ValueError, FileNotFoundError)):
+        prepare_dataset(config, work, run, None, output=tmp_path / "dataset")
+    assert not (tmp_path / "dataset").exists()
+

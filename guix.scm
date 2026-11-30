@@ -96,11 +96,20 @@ This package supplies SDK imports, not npm CLI executable shims.")
                  (string-prefix? "tests/" relative))
              (string-suffix? ".py" relative)))))
 
-;; The Loftix package in this checkout applies patches/taosc-prepare.patch,
-;; which supplies taosc-prepare and taosc-patch-stage. Do not substitute the
-;; older utils/taosc tree or an ambient profile: the selector requires the
-;; preparation/patch-stage contract from this same checkout.
-(define local-taosc taosc)
+;; The base Loftix package is the unpatched release. Attach this checkout's
+;; preparation/staging contract only to the selector's private dependency;
+;; leave the shared package, release source and pins unchanged.
+(define local-taosc
+  (package
+    (inherit taosc)
+    (source
+     (origin
+       (inherit (package-source taosc))
+       (patches
+        (append (origin-patches (package-source taosc))
+                (list (local-file
+                       (string-append package-directory
+                                      "/../loftix/patches/taosc-prepare.patch")))))))))
 
 (define local-stacktrace
   (package

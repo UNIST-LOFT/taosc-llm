@@ -362,6 +362,13 @@ def selected_contract(tmp_path, monkeypatch):
     (workdir / "config.env").write_bytes((directory / "config.env").read_bytes())
     (workdir / "fixture.orig").write_bytes(b"original fixture")
     (workdir / "fixture.brpatched").write_bytes(b"selected fixed fixture")
+    (workdir / "fixture.brcached").write_bytes(b"selected cached fixture")
+    (workdir / "brpatches.json").write_text("selected predicate manifest")
+    (workdir / "poc").mkdir()
+    (workdir / "poc/input").write_bytes(b"fixture")
+    (workdir / "trace").mkdir()
+    (workdir / "trace/malloc.calls").write_bytes(b"allocator call fixture")
+    (workdir / "trace/malloc.returns").write_bytes(b"allocator return fixture")
     (workdir / "evaluation.json").write_text('{"status":"accepted","cases":[]}')
     concrete = workdir / "out" / "br-gen-con"
     concrete.mkdir(parents=True)
@@ -372,7 +379,9 @@ def selected_contract(tmp_path, monkeypatch):
     def reference(path):
         return {"path": str(path.relative_to(workdir)),
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-    artifacts = {path.name: reference(path) for path in workdir.iterdir() if path.is_file()}
+    artifacts = {str(path.relative_to(workdir)): reference(path)
+                 for path in workdir.rglob("*") if path.is_file()
+                 and path.relative_to(workdir).parts[0] not in ("out", "trials")}
     selection = {"schema_version": 1, "kind": "single-first-selection", "status": "selected",
                  "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
                  "patch_location": "0x401000", "patch_destination": "0x401010",
@@ -410,11 +419,15 @@ def selected_contract(tmp_path, monkeypatch):
         private = Path(values[values.index("-w") + 1])
         assert not (private / "out").exists() and not (private / "trials").exists()
         assert (private / "fixture.orig").read_bytes() == b"original fixture"
+        assert (private / "poc/input").read_bytes() == b"fixture"
+        for suffix in ("calls", "returns"):
+            assert (private / "trace" / f"malloc.{suffix}").read_bytes() == (
+                workdir / "trace" / f"malloc.{suffix}").read_bytes()
         if module == "binradar.binradar_setup":
             total = 0 if contract["outcome"] == "setup-rejected" else 1
             passed = "false" if total == 0 else "true"
             text = ("from pathlib import Path; "
-                    f"p=Path({str(private)!r}); "
+                    f"p=Path({str(private)!r}); assert Path.cwd()==p; "
                     f"(p/'binradar.env').write_text('TOTAL_PATCHES={total}\\n'); "
                     f"(p/'filter.sbsv').write_text('[filter] [res] [id 1] [pass {passed}] [new-id {1 if total else -1}]\\n')")
             if contract["outcome"] == "changed-artifact":
@@ -432,7 +445,8 @@ def selected_contract(tmp_path, monkeypatch):
                      "[binradar_remaining_patches [1]]\n")
             if contract.get("incomplete_final"):
                 final = final.split("[final] [done]", 1)[0]
-            text = f"from pathlib import Path; p=Path({str(output)!r}); p.mkdir(); "
+            text = (f"from pathlib import Path; assert Path.cwd()==Path({str(private)!r}); "
+                    f"p=Path({str(output)!r}); p.mkdir(); ")
             if contract["outcome"] != "missing-final":
                 text += f"(p/'final.sbsv').write_text({final!r}); "
             if contract.get("hold_stage") != module:
@@ -557,8 +571,10 @@ def test_selected_concrete_handoff_refuses_explicit_other_source(
     assert not output.exists() and not contract["calls"]
 
 
-def test_selected_erm_automatically_reuses_fresh_concrete(
-        tmp_path, capsys, monkeypatch, selected_contract):
+@pytest.mark.parametrize("stop", ["generation", "dataset"])
+@pytest.mark.parametrize("reuse_mutation", [False, True])
+def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
+        tmp_path, capsys, monkeypatch, selected_contract, stop, reuse_mutation):
     contract = selected_contract
     workdir = contract["workdir"]
     selection = contract["selection"]
@@ -568,20 +584,81 @@ def test_selected_erm_automatically_reuses_fresh_concrete(
     selection["artifacts"]["patch-format"]["sha256"] = hashlib.sha256(b"ERM generic").hexdigest()
     selection.pop("publication")
     (workdir / "patch-selection.json").write_text(json.dumps(selection))
-    # Generation-only handoff needs no cached artifact, resident, REA, or model.
     from taosc_llm import runner
     monkeypatch.setattr(runner.Experiment, "prepare", contract["prepare"])
-    assert main(arguments(contract["subject"], workdir, tmp_path / "run") + [
-        "--concrete-only", "--stop-after", "generation"]) == 0
+    # Invoking outside the subject must not substitute cwd/config.env for the
+    # authenticated selection's configuration, PoC, or native preparation cwd.
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    monkeypatch.setattr(runner, "_python", lambda module, *args: [module, *map(str, args)])
+    monkeypatch.setattr(runner, "_cli", lambda entry, *args: [entry, *map(str, args)])
+    stages = []
+    def stage(experiment, name, command, **kwargs):
+        stages.append(name)
+        private = Path(experiment.record["preparation_workdir"])
+        assert private != workdir and private.is_relative_to(experiment.log)
+        assert kwargs["cwd"] == private
+        assert not (private / "out").exists() and not (private / "trials").exists()
+        assert (private / "config.env").read_bytes() == (workdir / "config.env").read_bytes()
+        assert (private / "poc/input").read_bytes() == b"fixture"
+        if name == "prepare-cached":
+            assert command == ["binradar.binradar_setup", "--generate-binradar",
+                               "-c", str(private), "-w", str(private)]
+            (private / "fixture.brcached").write_bytes(b"rebuilt cached fixture")
+            (private / "brpatches.json").write_text("rebuilt predicate manifest")
+        else:
+            assert name == "dataset" and command[0] == "setup_main"
+            assert command[command.index("--config") + 1] == str(private / "config.env")
+            assert command[command.index("--workdir") + 1] == str(private)
+            assert command[command.index("--concrete-run") + 1] == str(workdir / "out/br-gen-con")
+            if reuse_mutation:
+                assert command[command.index("--binradar-run") + 1] == str(mutation)
+                assert (private / "fixture.brcached").read_bytes() == b"selected cached fixture"
+            Path(command[command.index("--output") + 1]).mkdir()
+        return 0
+    monkeypatch.setattr(runner.Experiment, "stage", stage)
+    extra = ["--concrete-only"]
+    if reuse_mutation:
+        mutation = tmp_path / "mutation"
+        mutation.mkdir()
+        (mutation / "binradar.br").write_bytes(b"committed mutation fixture")
+        extra = ["--binradar-run", str(mutation)]
+    before = {str(path.relative_to(workdir)): path.read_bytes()
+              for path in workdir.rglob("*") if path.is_file()}
+    assert main(["--workdir", str(workdir), "--output", str(tmp_path / "run"),
+                 "--rea", sys.executable, "--stop-after", stop, *extra]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["sources"]["concrete_run"] == str(workdir / "out/br-gen-con")
     assert result["sources"]["owns_concrete"] is False
     assert result["patch_selection"]["selection"] == "erm"
+    assert stages == ([] if stop == "generation" else
+                      ["dataset"] if reuse_mutation else ["prepare-cached", "dataset"])
+    assert before == {str(path.relative_to(workdir)): path.read_bytes()
+                      for path in workdir.rglob("*") if path.is_file()}
     other = tmp_path / "other-run"
     assert main(arguments(contract["subject"], workdir, other) + [
         "--concrete-only", "--stop-after", "generation",
         "--concrete-run", str(tmp_path / "old-site")]) == 1
     assert "contradicts" in capsys.readouterr().err and not other.exists()
+
+
+def test_selected_single_copy_failure_keeps_publication_and_records_failed_verification(
+        tmp_path, capsys, monkeypatch, selected_contract):
+    from taosc_llm import runner
+
+    def fail_copy(*args):
+        raise OSError("private input copy failed")
+    monkeypatch.setattr(runner.Experiment, "_copy_selection", fail_copy)
+    contract = selected_contract
+    assert main(arguments(contract["subject"], contract["workdir"], tmp_path / "run")) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "failed" and "private input copy failed" in result["error"]
+    assert result["verified"] is False and result["binradar_verification"] == "failed"
+    assert result["verification"]["status"] == "failed"
+    assert result["verification"]["final_observed"] is False
+    assert result["publication"] == contract["selection"]["publication"]
+    assert result["publication_status"] == "published" and not contract["calls"]
 
 
 @pytest.mark.parametrize("extra", [

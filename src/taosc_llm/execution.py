@@ -9,10 +9,13 @@ import shutil
 import sys
 import tempfile
 
-from binradar import paths
+from binradar import paths, observation_plan
 from binradar import binradar_verifier as verifier
 from binradar.binradar_feedback_capture import concrete_result
-from binradar.binradar_taosc_predicates import parse_cached_snapshots
+from binradar.binradar_taosc_predicates import (
+    parse_cached_snapshots, parse_predicate_descriptor,
+    validate_predicate_observations,
+)
 
 from .native import _SYSTEM_READ, native_environment
 
@@ -111,6 +114,8 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                            AFL_PATH=str(Path(paths.QASAN_QEMU_BIN).resolve().parent),
                            AFL_USE_QASAN='1', PATCH_ID=patch_id, TAOSC_PRED=descriptor,
                            BRCACHE_STACK_SIZE=str(runner.brcache_stack_size))
+        environment.update(observation_plan.artifact_observation_environment(
+            binary, original=original_binary))
         ranges, _ = runner.e9_metadata_for_binary(str(binary))
         if ranges:
             environment['AFL_QEMU_INST_RANGES'] = ranges
@@ -144,7 +149,11 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         else:
             branches = patch.br_selection
         
-        snapshots, error = parse_cached_snapshots(raw) if raw is not None else ([], 'missing-brch')
+        binding = dataset.observation_binding()
+        snapshots, error = (parse_cached_snapshots(
+            raw, expected_observation_count=binding['count'],
+            expected_observation_plan_crc32=binding['plan_crc32'])
+            if raw is not None else ([], 'missing-brch'))
         complete = error is None and len(snapshots) == len(branches) and [s.branch for s in snapshots] == branches
         expected_cwe = dataset.patch_format == 'ERM CWE-805'
         if complete and any(s.patch_id != 0 or s.is_CWE805 != expected_cwe
@@ -167,12 +176,17 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                     os.unlink(part)
         return {'path': str(state), 'sha256': digest, 'artifact_sha256': artifact_hash,
                 'branches': branches, 'descriptor': descriptor, 'complete': complete,
+                'observation': binding,
                 'reason': error or ('none' if complete else 'capture-hit-mismatch'),
                 'outcome': concrete_result(probe)}
 
 
 def execute_capture(dataset, case: dict, descriptor: str, directory: Path) -> dict:
     """Collect explicit-descriptor cached states in an isolated owned worker."""
+    parsed = parse_predicate_descriptor(descriptor)
+    validate_predicate_observations(parsed, dataset.observation_binding()["count"])
+    if descriptor != "p0" and isinstance(parsed, str) == (dataset.patch_format == "ERM CWE-805"):
+        raise ValueError("capture descriptor family mismatch")
     return _execute(dataset, case, descriptor, directory)
 
 

@@ -118,6 +118,7 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
     checks = {"artifact": artifacts[binary + ".brcached"]["sha256"], "artifact_name": binary + ".brcached",
               "generate-binradar.env": artifacts["generate-binradar.env"]["sha256"],
               "input_sha256": artifacts["poc"]["sha256"]}
+    checks["observation"] = predicates.load_runtime_observation(root / "workdir/brpatches.json")
     if any(context.get(key) != value for key, value in checks.items()):
         raise ValueError("mutation capture context artifact/configuration/POC identity mismatch")
     evidence_record = _copy(run / "binradar.br", root, "sources/mutation-evidence.br")
@@ -157,7 +158,8 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
             (root / metadata["path"]).unlink()
             continue  # Unknown is not a complete zero-hit capture.
         binradar_feedback._validate_mutation_pair(reference,
-            (str(root / brch["path"]), str(root / metadata["path"])), iteration, group, parser)
+            (str(root / brch["path"]), str(root / metadata["path"])), iteration, group, parser,
+            checks["observation"])
         branches = [] if data["branches"] == "none" else [int(value) for value in data["branches"].split(",")]
         outcome = {"outcome": data["outcome"], "fault_valid": data["fault-valid"],
                    "fault_addr": data["fault-addr"], "fault_source": data["fault-source"],
@@ -166,6 +168,7 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
         capture = {**brch, "artifact_sha256": checks["artifact"], "branches": branches,
                    "outcome": outcome, "same_crash": same_crash, "timeout_excluded": True,
                    "complete": True, "descriptor": "p0",
+                   "observation": predicates.load_runtime_observation(root / "workdir/brpatches.json"),
                    "sidecar": metadata, "oracle": "selected-artifact-attempt1", "patch_id": 0}
         cases.append({"id": f"function:{iteration}", "domain": "function", "input_path": None,
                       "input_sha256": None, "source": {"kind": "committed-mutation", "run": str(run),
@@ -205,10 +208,11 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         artifacts = {"config.env": _copy(config, root, "workdir/config.env")}
         required = [f"{binary}.orig", f"{binary}.brcached", f"{binary}.brcached.json",
                     f"{binary}.brcached.e9map.json", "brpatches.json", "patch-format", "patch-location",
-                    "patch-destination", "generate-concrete.env"]
+                    "patch-destination", "generate-concrete.env", f"{binary}.brcached.brobs.json",
+                    "brobs_plan.inc", "br-observation.h"]
         if binradar_run is not None:
             required.append("generate-binradar.env")
-        optional = ["binradar.env", "generate-binradar.env", "stack-size", "predicates"]
+        optional = ["binradar.env", "generate-binradar.env", "stack-size", "predicates", "observation-plan.json"]
         for name in required + [name for name in optional if name not in required and (workdir / name).is_file()]:
             artifacts[name] = _copy(workdir / name, root, f"workdir/{name}")
         for name in ("binradar.env", "generate-concrete.env", "generate-binradar.env"):
@@ -249,6 +253,7 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
             probe = binradar_verifier.BinRadarProbeResult.from_sbsv(str(root / probe_record["path"]))
             if probe is not None and probe.patch_loc == location and probe.concrete_oracle == binradar_verifier.CONCRETE_ORACLE:
                 concrete_reference = probe.concrete_fault_addr
+        observation = predicates.load_runtime_observation(root / "workdir/brpatches.json")
         family, _ = predicates.load_runtime_predicates(root / "workdir/brpatches.json")
         if family != predicates.parse_patch_format(root / "workdir"):
             raise ValueError("runtime manifest family disagrees with patch-format")
@@ -270,7 +275,8 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         analysis = prepare_analysis(root, root / "workdir" / f"{binary}.orig",
                                     {"patch": location, "destination": destination}, rea=rea, provider=analysis_provider,
                                     timeout=analysis_timeout, query_timeout=analysis_query_timeout)
-        manifest = {"schema_version": 2, "binary": binary, "patch_format": patch_format,
+        manifest = {"schema_version": 3, "binary": binary, "patch_format": patch_format,
+                    "observation": observation,
                     "patch": {"location": location, "destination": destination, "address_domain": "elf-va"},
                     "artifacts": artifacts, "sources": {"concrete_run": str(concrete_run),
                     "binradar_run": str(binradar_run) if binradar_run else None}, "analysis": analysis,

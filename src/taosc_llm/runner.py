@@ -93,18 +93,18 @@ def _provider_preflight(args) -> None:
                 raise ValueError("Pi runtime preflight failed; check Node >=22.19 and the pinned SDK installation")
 
 
-def _subject_preflight(args, patch_format) -> None:
+def _subject_preflight(args, patch_format, subject: Path) -> None:
     from binradar import binradar_setup as setup
     from binradar.binradar_config import resolve_concrete_input_schedule, validate_original_baseline
     from .preparation import _address
 
     def metadata(name):
         path = args.workdir / name
-        return path if os.path.lexists(path) else args.subject / name
+        return path if os.path.lexists(path) else subject / name
 
     _address(metadata("patch-location"))
     if not (args.concrete_only and args.stop_after == "generation"):
-        destination = next((directory / name for directory in (args.workdir, args.subject)
+        destination = next((directory / name for directory in (args.workdir, subject)
                             for name in ("patch-destination", "destinations")
                             if os.path.lexists(directory / name)), metadata("patch-destination"))
         _address(destination, allow_zero=True)
@@ -114,7 +114,7 @@ def _subject_preflight(args, patch_format) -> None:
                 raise ValueError("stack-size must be in 0..1048576")
             if setup.parse_allocator_trace(metadata("trace")) is None:
                 raise ValueError("ERM CWE-805 requires a complete allocator trace")
-    environment = setup.load_env(args.subject / "config.env")
+    environment = setup.load_env(subject / "config.env")
     setup._validate_setup_timeouts(environment)
     for key in ("BINARY", "TEST_CMD", "POC_INPUT", "POC_DIR"):
         if key not in environment or (key != "TEST_CMD" and not environment[key].strip()):
@@ -122,9 +122,9 @@ def _subject_preflight(args, patch_format) -> None:
     binary = environment["BINARY"]
     if Path(binary).name != binary or binary in (".", ".."):
         raise ValueError("BINARY must be an executable basename")
-    if setup.resolve_poc(args.subject, args.workdir, environment["POC_INPUT"]) is None:
+    if setup.resolve_poc(subject, args.workdir, environment["POC_INPUT"]) is None:
         raise ValueError("config.env POC_INPUT does not resolve to an existing file")
-    if not any((directory / environment["POC_DIR"]).is_dir() for directory in (args.workdir, args.subject)):
+    if not any((directory / environment["POC_DIR"]).is_dir() for directory in (args.workdir, subject)):
         raise ValueError("config.env POC_DIR does not resolve to an existing directory")
     if args.concrete_run is None:
         validate_original_baseline(resolve_concrete_input_schedule(None, environment),
@@ -177,12 +177,13 @@ def _preflight(args) -> None:
             parse_candidate(dataset.patch_format, args.predicate)
     else:
         patch_format = None
-        if not args.subject.is_dir() or not args.workdir.is_dir():
+        subject = args.workdir if getattr(args, "_patch_selection", None) else args.subject
+        if not subject.is_dir() or not args.workdir.is_dir():
             raise ValueError("--subject and --workdir must identify an existing prepared subject")
         if not (args.concrete_only and args.stop_after == "generation"):
             format_path = args.workdir / "patch-format"
             if not os.path.lexists(format_path):
-                format_path = args.subject / "patch-format"
+                format_path = subject / "patch-format"
             patch_format = format_path.read_text().strip()
             if not patch_format:
                 raise ValueError(f"patch-format is empty: {format_path}")
@@ -191,8 +192,8 @@ def _preflight(args) -> None:
                                  "prepare an authenticated taosc-llm-patch selection")
         if not (args.workdir / "patch-location").is_file():
             raise ValueError(f"{args.workdir} has no patch-location; prepare Taosc artifacts first")
-        if not (args.subject / "config.env").is_file():
-            raise ValueError(f"subject config.env not found: {args.subject}")
+        if not (subject / "config.env").is_file():
+            raise ValueError(f"subject config.env not found: {subject}")
         if args.concrete_run is not None:
             manifest = args.concrete_run / "minimizer.sbsv"
             if not manifest.is_file() or not manifest.stat().st_size:
@@ -203,7 +204,7 @@ def _preflight(args) -> None:
             expected = args.binradar_run / "replay.sock"
             if args.replay_socket.resolve() != expected.resolve():
                 raise ValueError("--replay-socket must belong to --binradar-run")
-        _subject_preflight(args, patch_format)
+        _subject_preflight(args, patch_format, subject)
     if args.replay_socket is not None:
         from . import replay
         if args.dataset is not None:
@@ -371,8 +372,26 @@ class Experiment:
             raise ValueError(f"REA executable not found: {rea}")
         return os.path.abspath(executable)
 
+    def _copy_selection(self, selection: dict, name: str) -> Path:
+        """Give native setup owned bytes, never the immutable selected workdir."""
+        private = self.log / name
+        private.mkdir(mode=0o700)
+        for artifact in selection["artifacts"].values():
+            relative = Path(artifact["path"])
+            if relative.parts[0] in ("out", "trials", "concrete"):
+                continue
+            target = private / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.args.workdir / relative, target)
+        return private
+
     def prepare(self) -> Path | None:
         args = self.args
+        workdir, subject = args.workdir, args.subject
+        selection = getattr(args, "_patch_selection", None)
+        if selection is not None:
+            workdir = subject = self._copy_selection(selection, "preparation-workdir")
+            self.record["preparation_workdir"] = str(workdir)
         concrete = args.concrete_run or self.root / "concrete"
         mutation = None if args.concrete_only else args.binradar_run or self.root / "binradar"
         self.record["sources"] = {"concrete_run": str(concrete),
@@ -382,28 +401,28 @@ class Experiment:
         rea = self.resolve_rea() if args.stop_after != "generation" else None
         if args.concrete_run is None:
             self.stage("prepare-concrete", _python("binradar.binradar_setup", "--generate-concrete",
-                                                   "-c", args.subject, "-w", args.workdir), structured=False)
+                                                   "-c", subject, "-w", workdir), cwd=subject, structured=False)
         # A concrete-only search still needs .brcached. Never rewrite a supplied
         # mutation run's artifact/environment identity, nor concrete reuse metadata.
         if args.binradar_run is None and (mutation is not None or args.stop_after != "generation"):
             self.stage("prepare-cached", _python("binradar.binradar_setup", "--generate-binradar",
-                                                 "-c", args.subject, "-w", args.workdir), structured=False)
+                                                 "-c", subject, "-w", workdir), cwd=subject, structured=False)
         native_limits = ["--timeout", str(args.generation_timeout)]
         if args.forkserver_child_timeout is not None:
             native_limits.extend(("--forkserver-child-timeout", str(args.forkserver_child_timeout)))
         if args.concrete_run is None:
             self.concrete_started = time.monotonic()
             self.concrete_job = self._start("concrete", _python(
-                "binradar.cli", "-w", args.workdir, "--output", concrete,
-                "--generate-concrete", *native_limits), cwd=args.subject, structured=False)
+                "binradar.cli", "-w", workdir, "--output", concrete,
+                "--generate-concrete", *native_limits), cwd=subject, structured=False)
         if mutation is not None and args.binradar_run is None:
             mutation_limits = list(native_limits)
             if args.binradar_representative_budget is not None:
                 mutation_limits.extend(("--binradar-representative-budget", str(args.binradar_representative_budget)))
             self.resident_job = self._start("binradar", _python(
-                "binradar.cli", "-w", args.workdir, "--output", mutation,
+                "binradar.cli", "-w", workdir, "--output", mutation,
                 "--generate-binradar", "--replay-server", *mutation_limits),
-                cwd=args.subject, structured=False)
+                cwd=subject, structured=False)
             args.replay_socket = mutation / "replay.sock"
         self.record["replay_socket"] = str(args.replay_socket) if args.replay_socket else None
         self.persist()
@@ -427,13 +446,13 @@ class Experiment:
         if args.stop_after == "generation":
             return None
         dataset = self.root / "dataset"
-        command = _cli("setup_main", "--config", args.subject / "config.env", "--workdir", args.workdir,
+        command = _cli("setup_main", "--config", subject / "config.env", "--workdir", workdir,
                        "--concrete-run", concrete, "--output", dataset, "--rea", rea,
                        "--analysis-timeout", args.analysis_timeout,
                        "--analysis-query-timeout", args.analysis_query_timeout)
         if mutation is not None:
             command.extend(("--binradar-run", str(mutation)))
-        self.stage("dataset", command)
+        self.stage("dataset", command, cwd=subject)
         return dataset
 
     def synthesize(self, dataset: Path) -> int:
@@ -517,23 +536,15 @@ class Experiment:
         self.persist()
         if args.stop_after != "synthesis":
             return 0
-        private = self.log / "verification-workdir"
-        private.mkdir(mode=0o700)
-        # Copy only authenticated workdir inputs, never source run/cache/trial trees.
         # Every attempt gets fresh scratch, including resumed verification.
-        for artifact in selection["artifacts"].values():
-            relative = Path(artifact["path"])
-            if relative.parts[0] in ("out", "trials", "concrete"):
-                continue
-            target = private / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(args.workdir / relative, target)
+        private = self.log / "verification-workdir"
         output = self.log / "verification"
         verification = self.record["verification"]
         verification.update(status="preparing", workdir=str(private), run_directory=str(output))
         self.record["binradar_verification"] = "running"
         self.persist()
         try:
+            self._copy_selection(selection, "verification-workdir")
             self.stage("prepare-single-verification", _python(
                 "binradar.binradar_setup", "setup", "-c", private, "-w", private),
                 cwd=private, structured=False)

@@ -16,6 +16,7 @@ from test_context_tools import make_dataset
 def evaluated(dataset, predicate):
     parsed = parse_candidate(dataset.patch_format, predicate)
     return {'dataset_id': dataset.dataset_id, 'predicate': parsed.expression,
+            'observation': dataset.observation_binding(),
             'descriptor': parsed.descriptor, 'cases': [
                 {'case_id': case['id'], 'domain': case['domain'], 'descriptor': parsed.descriptor,
                  'report': {'case_id': case['id'], 'domain': case['domain'],

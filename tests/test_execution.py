@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+import json
 
 import pytest
 
@@ -18,6 +19,10 @@ class FixtureDataset:
         self.workdir.mkdir()
         for name in ('fixture.orig', 'fixture.brcached'):
             (self.workdir / name).write_bytes(b'harmless')
+        (self.workdir / 'fixture.brcached.brobs.json').write_text(json.dumps({
+            'schema_version': 1, 'artifact_sha256': execution.sha256(self.workdir / 'fixture.brcached'),
+            'original_sha256': execution.sha256(self.workdir / 'fixture.orig'),
+            'plan_sha256': '0' * 64, 'plan_crc32': 0, 'count': 0, 'probe_pc': 0}))
         (root / 'input').write_bytes(b'input')
         self.manifest = {'patch': {'location': 0x10, 'destination': 0x20},
                          'artifacts': {
@@ -26,6 +31,9 @@ class FixtureDataset:
 
     def artifact(self, name):
         return self.workdir / name
+
+    def observation_binding(self):
+        return {'schema_version': 1, 'count': 0, 'plan_sha256': '0' * 64, 'plan_crc32': 0}
 
     def execution_environment(self):
         return {'BINARY': self.binary, 'TEST_CMD': '@@', 'PATCH_LOC': '0x10'}
@@ -334,6 +342,18 @@ def test_pie_candidate_capability_is_explicit_not_false_execution(tmp_path, dest
     case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
     with pytest.raises(execution.ExecutionUnavailable, match='pie-descriptor-relocation-capability-unavailable'):
         execution.execute_capture(dataset, case, 'p1', tmp_path / 'owned')
+
+
+@pytest.mark.parametrize("expression", ["o0", "1 || o0", "0 && valid(o0)"])
+def test_execution_rejects_unbound_observation_before_creating_worker(tmp_path, expression):
+    from taosc_llm.family import parse_candidate
+    dataset = FixtureDataset(tmp_path)
+    descriptor = parse_candidate(dataset.patch_format, expression).descriptor
+    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    with pytest.raises(ValueError, match='observation'):
+        execution.execute_capture(dataset, case, descriptor, tmp_path / 'owned')
+    assert not (tmp_path / 'owned').exists()
+
 
 
 

@@ -352,6 +352,9 @@ class Space:
                     # Branch/id and generic stack bytes are evidence, not
                     # inputs to prediction, and do not reopen the frontier.
                     if (old.registers != new.registers or old.clamps != new.clamps
+                            or old.observation_values != new.observation_values
+                            or old.observation_status != new.observation_status
+                            or old.observation_plan_crc32 != new.observation_plan_crc32
                             or (cwe and old.stack != new.stack)):
                         same = False
                         break

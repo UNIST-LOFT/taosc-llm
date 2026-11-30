@@ -1,6 +1,8 @@
 """Single-first selector contracts; no native build or target execution."""
 import hashlib
 import json
+import os
+import sys
 from pathlib import Path
 import pytest
 
@@ -218,7 +220,19 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
     for path in sorted(root.iterdir()):
         if path.is_file() and path.name != "patch-selection.json":
             artifacts[path.name] = {"path": path.name, "sha256": _sha(path.read_bytes())}
-    evaluation = _write(root / "evaluation.json", '{"status":"accepted"}')
+    probe = "[version 4]" + _case(0, "0_first", b"malicious").split("[version 4]", 1)[1].rsplit(" [time", 1)[0]
+    original = {"id": 0, "input_sha256": _sha(b"malicious"),
+                "artifact_sha256": _sha(b"original"), "target_crash": True,
+                "outcome": {"outcome": "crash", "fault_addr": 0x401c30, "fault_valid": True},
+                "patch_hits": 1, "branches": None, "probe": probe}
+    proof = {"status": "accepted", "originals": [original],
+             "observations": [{"id": 0, "input_sha256": _sha(b"malicious"),
+                               "original": selector._compact(original),
+                               "candidate": {"outcome": "normal", "fault_addr": 0,
+                                             "fault_valid": False, "patch_hits": 1,
+                                             "branches": [1]}, "status": "repaired"}],
+             "summary": {"repaired": 1, "preserved": 0}}
+    evaluation = _write(root / "evaluation.json", json.dumps(proof))
     artifacts["evaluation.json"] = {"path": "evaluation.json",
                                     "sha256": _sha(evaluation.read_bytes())}
     trial = _write(root / "trials/000-cwe-617/evaluation.json",
@@ -803,7 +817,7 @@ def test_fresh_site_authentication_rejects_relabelled_or_incomplete_proof(
         saved["evaluation"] = selector._reference(output, path)
         saved["artifacts"]["evaluation.json"] = saved["evaluation"]
     _write(output / "patch-selection.json", json.dumps(saved))
-    with pytest.raises(SelectionError, match="selected-site|fresh original observation"):
+    with pytest.raises(SelectionError, match="selected-site|authenticated original observation"):
         selector.load_patch_selection(output)
 
 
@@ -946,6 +960,92 @@ def test_saved_selection_rejects_changed_producer_identity_or_configuration(
     _write(path, path.read_text() + (" " if change == "identity" else "# changed\n"))
     with pytest.raises(SelectionError, match="checksum mismatch|configuration identity changed"):
         selector.load_patch_selection(output)
+
+
+@pytest.mark.parametrize("target", ["source", "corpus"])
+def test_output_parent_alias_cannot_write_into_immutable_inputs(
+        tmp_path, monkeypatch, single_subject, target):
+    subject_dir, source, run = single_subject
+    alias = tmp_path / "alias"
+    alias.symlink_to(source if target == "source" else run, target_is_directory=True)
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    with pytest.raises(SelectionError, match="outside the immutable"):
+        selector.select(_select_args(subject_dir, source, run, alias / "nested" / "patch"))
+    assert not (alias / "nested").exists()
+    assert not backend.observations and not backend.stages
+
+
+def test_single_without_target_crash_is_evidence_gap_not_acceptance(
+        tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    path = run / "minimizer.sbsv"
+    _write(path, "\n".join(line for line in path.read_text().splitlines()
+                          if "[id 0]" not in line) + "\n")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    output = tmp_path / "patch"
+    with pytest.raises(SelectionError, match="no reproduced target crash"):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.exists() and not backend.stages
+    assert not list(tmp_path.glob(".patch.*"))
+
+
+@pytest.mark.parametrize("damage", ["empty", "drop-target", "not-fired", "summary"])
+def test_same_site_selection_authenticates_complete_repair_proof(
+        tmp_path, monkeypatch, single_subject, damage):
+    subject_dir, source, run = single_subject
+    _install(monkeypatch, FakeBackend(tmp_path))
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    evaluation = output / "evaluation.json"
+    proof = json.loads(evaluation.read_text())
+    if damage == "empty":
+        proof = {"status": "accepted"}
+    elif damage == "drop-target":
+        proof["originals"].pop(0)
+        proof["observations"].pop(0)
+    elif damage == "not-fired":
+        proof["observations"][0]["candidate"]["branches"] = [0]
+    else:
+        proof["summary"]["repaired"] = 0
+    _write(evaluation, json.dumps(proof))
+    saved["evaluation"] = saved["artifacts"]["evaluation.json"] = selector._reference(output, evaluation)
+    _write(output / "patch-selection.json", json.dumps(saved))
+    with pytest.raises(SelectionError, match="selected-site"):
+        selector.load_patch_selection(output)
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_stage_command_reaps_detached_descendants(tmp_path, timeout):
+    # Real harmless process tree: a child escapes the command's process group.
+    # Successful commands must drain it too, not only timeout paths.
+    code = (
+        "import pathlib, subprocess, sys, time; "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "start_new_session=True); "
+        "pathlib.Path('child.pid').write_text(str(child.pid)); "
+        + ("time.sleep(60)" if timeout else "sys.exit(0)")
+    )
+    if timeout:
+        with pytest.raises(SelectionError, match="exceeded its timeout"):
+            selector._run([sys.executable, "-c", code], cwd=tmp_path, timeout=0.5,
+                          environment=dict(os.environ), stage=False)
+    else:
+        selector._run([sys.executable, "-c", code], cwd=tmp_path, timeout=2,
+                      environment=dict(os.environ), stage=True)
+    pid = int((tmp_path / "child.pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    assert not list(tmp_path.glob(".command-*"))
+
+
+def test_stage_failure_retains_real_diagnostic(tmp_path):
+    with pytest.raises(SelectionError, match=r"binradar-setup failed \(7\): stage diagnostic"):
+        selector._run([sys.executable, "-c",
+                       "import sys; print('stage diagnostic', file=sys.stderr); sys.exit(7)"],
+                      cwd=tmp_path, timeout=2, environment=dict(os.environ), stage=False)
 
 
 def test_atomic_publication_never_replaces_concurrent_empty_directory(tmp_path):

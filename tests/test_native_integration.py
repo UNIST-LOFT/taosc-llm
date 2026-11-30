@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from binradar import binradar_setup, paths
+from binradar import binradar_setup, paths, observation_plan
 from binradar.binradar_taosc_predicates import (
     PredicateFamily, parse_allocator_trace, parse_cached_snapshots,
 )
@@ -359,7 +359,8 @@ def test_real_cached_zero_runs_through_execution_worker(tmp_path):
     dataset = SimpleNamespace(root=tmp_path, workdir=workdir, binary='fixture',
                               patch_format='ERM generic', manifest=manifest,
                               artifact=lambda name: workdir / name,
-                              execution_environment=lambda: dict(settings))
+                              execution_environment=lambda: dict(settings),
+                              observation_binding=lambda: observation_plan.load_observation_binding(workdir))
     input_file = tmp_path / 'input'
     input_file.write_bytes(b'harmless input')
     case = {'input_path': 'input', 'input_sha256': sha256(input_file)}
@@ -407,3 +408,96 @@ def test_manual_cli_publishes_evaluated_runtime_and_replays_held_out_inputs(tmp_
         'original', 'cached-neutral', 'cached-candidate'}
     assert binary.read_bytes() == original_bytes
     assert result['verified'] is False and result['binradar_verification'] == 'not_run'
+
+
+def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(tmp_path):
+    """Benign local ELF and actual captures, not a fabricated runtime observation."""
+    from copy import deepcopy
+    from binradar import observation_plan
+    from taosc_llm import evaluation, publication, replay
+    from taosc_llm.context import prepare_context
+    from taosc_llm.dataset import canonical
+    from taosc_llm.preparation import prepare_dataset
+    from taosc_llm.family import parse_candidate
+    from taosc_llm.presentation import sample_cases
+    from taosc_llm.cases import case_records
+    require_native_tools()
+    # Runtime evidence is real; static analysis deliberately uses the existing
+    # genuine-unavailable path instead of depending on an installed REA provider.
+    rea = str(tmp_path / 'not-installed' / 'rea')
+    prepared = prepare_fixture(tmp_path / 'caller', rea=rea)
+    work = prepared['workdir']
+    location = int((work / 'patch-location').read_text(), 16)
+    plan = {'schema_version': 1, 'analysis_status': 'ok',
+            'artifact_orig_sha256': hashlib.sha256((work / 'fixture.orig').read_bytes()).hexdigest(),
+            'patch_location': hex(location), 'alloc_hooks': [],
+            'slots': [{'id': 0, 'kind': 'reg', 'root': {'kind': 'reg', 'reg': 'rax'},
+                       'width': 8, 'signed': True, 'offsets': [], 'label': 'route input'}]}
+    (work / 'observation-plan.json').write_bytes(canonical(plan))
+    # Concrete generation is original-only. Rebuild the neutral capture runtime
+    # and its manifest/sidecar through the actual runtime-generation entrypoint,
+    # retaining minimizer outcomes from the unchanged original invocation.
+    binradar_setup._generate_binradar(prepared['config'].parent, work)
+    dataset = prepare_dataset(prepared['config'], work, prepared['concrete_run'], None,
+                              output=tmp_path / 'observed-dataset', rea=rea)
+    assert all(record['availability'] == 'unavailable' for record in dataset.manifest['analysis'])
+    binding = observation_plan.load_observation_binding(work)
+    assert dataset.observation_binding() == binding
+    assert binding['count'] == 1 and binding['plan_sha256'] != '0' * 64
+    assert dataset.artifact('observation-plan.json').read_bytes() == canonical(plan)
+    predicate = 'valid(o0) && o0 <= 0'
+    result = evaluation.evaluate_dataset(dataset, predicate, cache_dir=tmp_path / 'cache')
+    assert result['observation'] == binding
+    assert result['admission']['status'] == 'eligible'
+    for case in result['cases']:
+        states = evaluation._snapshots(dataset, case['capture'])
+        assert states and all(state.observation_status == (0,) for state in states)
+        assert all(state.observation_values[0] == state.registers[0] for state in states)
+        assert case['capture']['observation'] == binding
+    record = publication.publish_candidate(dataset, predicate, evaluation=result)
+    assert record['observation'] == binding and record['schema_version'] == 3
+    assert record['runtime_sidecar'] == dataset.manifest['artifacts']['fixture.brcached.brobs.json']
+    assert record['observation_plan'] == dataset.manifest['artifacts']['observation-plan.json']
+    context = prepare_context(dataset, run_dir=tmp_path / 'context')
+    assert context.projection['observation_slots'] == plan['slots']
+    examples = sample_cases(dataset, case_records(dataset, result), predicate=predicate)
+    assert any(example.get('observations') for group in examples.values() for example in group)
+
+    # Exercise the replay capture-admission seam over actual candidate bytes.
+    # This is not a claim that a resident mutation campaign was executed.
+    manifest = deepcopy(dataset.manifest)
+    run = tmp_path / 'synthetic-replay-admission'
+    (run / 'replay').mkdir(parents=True)
+    manifest['sources']['binradar_run'] = str(run)
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = hashlib.sha256(canonical(manifest)).hexdigest()
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    replay_dataset = load_dataset(dataset.root)
+    candidate = parse_candidate(dataset.patch_format, predicate, observation_count=1)
+    actual = result['cases'][0]['capture']
+    payload = Path(actual['path']).read_bytes()
+    state = run / 'replay' / 'actual.brch'
+    state.write_bytes(payload)
+    identity = {'mutation': 1, 'path': str(state), 'sha256': hashlib.sha256(payload).hexdigest(),
+                'descriptor': actual['descriptor'], 'patch_id': 0,
+                'reuse': 'exact-descriptor', 'observation': binding}
+    row = {'mutation': 1, 'patch': 1, 'source': 'cache', 'outcome': 'normal',
+           'reason': None, 'capture': identity}
+    with replay_dataset.validation() as validated:
+        admitted = replay._capture(validated, row, candidate)
+        assert admitted['observation'] == binding
+        assert evaluation._snapshots(validated, admitted)[0].observation_status == (0,)
+        wrong = deepcopy(row)
+        wrong['capture']['observation']['plan_sha256'] = 'f' * 64
+        with pytest.raises(replay.ReplayError, match='observation plan identity'):
+            replay._capture(validated, wrong, candidate)
+
+    # Full SHA identity must be checked even if record count and CRC still match.
+    changed = deepcopy(result)
+    changed['dataset_id'] = replay_dataset.dataset_id
+    changed['observation']['plan_sha256'] = 'f' * 64
+    with pytest.raises(ValueError, match='evaluation identity'):
+        publication.publish_candidate(replay_dataset, predicate, evaluation=changed)
+    with pytest.raises(ValueError):
+        evaluation.evaluate_dataset(replay_dataset, '1 || o1', execute=False,
+                                    cache_dir=tmp_path / 'bad-slot')

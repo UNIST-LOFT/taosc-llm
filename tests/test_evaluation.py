@@ -28,7 +28,9 @@ class Dataset:
         self.workdir.mkdir()
         for name in ('harmless.orig', 'harmless.brcached'):
             (self.workdir / name).write_bytes(b'harmless-' + name.encode())
-        (self.workdir / 'brpatches.json').write_text('{"version":1,"kind":"generic-erm","predicates":[]}')
+        (self.workdir / 'brpatches.json').write_text(json.dumps({
+            'version': 2, 'kind': 'generic-erm', 'predicates': [],
+            'observation': self.observation_binding()}))
         self.manifest = {'artifacts': {name: {'sha256': sha256(path)} for name, path in
                                      ((p.name, p) for p in self.workdir.iterdir())},
                          'patch': {'location': '0x10', 'destination': '0x20', 'address_domain': 'elf-va'},
@@ -40,6 +42,15 @@ class Dataset:
 
     def artifact(self, name):
         return self.workdir / name
+
+    def observation_binding(self):
+        return {'schema_version': 1, 'count': 0, 'plan_sha256': '0' * 64, 'plan_crc32': 0}
+
+    def validate_descriptor(self, descriptor):
+        from binradar import binradar_taosc_predicates as predicates
+        parsed = predicates.parse_predicate_descriptor(descriptor)
+        predicates.validate_predicate_observations(parsed, self.observation_binding()['count'])
+        return parsed
 
     def execution_environment(self):
         return {'BINARY': self.binary, 'TEST_CMD': '@@', 'BRCACHE_STACK_SIZE': '0'}
@@ -71,7 +82,7 @@ def capture(dataset, *, values=(0,), branches=(0,), descriptor='p0', normal=Fals
         # BinRadar register layout uses rax at index 0.
         registers[0] = value
         flags = CACHED_SNAPSHOT_FLAG_CWE805 if cwe else 0
-        raw += CACHED_SNAPSHOT_HEADER.pack(CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION, 0, branch, 0, flags)
+        raw += CACHED_SNAPSHOT_HEADER.pack(CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION, 0, branch, 0, flags, 0, 0)
         if cwe:
             clamps = [(100, 200)] + [(0, 0)] * 255
             raw += CACHED_SNAPSHOT_CLAMPS.pack(*(cell for clamp in clamps for cell in clamp))
@@ -81,6 +92,7 @@ def capture(dataset, *, values=(0,), branches=(0,), descriptor='p0', normal=Fals
     path.write_bytes(raw)
     result = {'path': str(path), 'sha256': digest, 'artifact_sha256': sha256(dataset.artifact('harmless.brcached')),
               'branches': list(branches), 'descriptor': descriptor, 'complete': True,
+              'observation': dataset.observation_binding(),
               'outcome': {'outcome': 'normal' if normal else 'crash', 'oracle': 'qasan-main-v2',
                           'fault_valid': not normal, 'fault_addr': 33}}
     if same is not None:
@@ -413,7 +425,9 @@ def test_bounded_workers_and_duplicate_lock(dataset, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('qemu', ['fixture', None])
-def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(dataset, tmp_path, monkeypatch, qemu):
+@pytest.mark.parametrize('plan_identity', ['matching', 'missing', 'mismatch'])
+def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(
+        dataset, tmp_path, monkeypatch, qemu, plan_identity):
     import json
     monkeypatch.setattr(evaluation, 'execution_identity', lambda: {'qemu': qemu, 'oracle': 'qasan-main-v2'})
     committed = capture(dataset)
@@ -430,7 +444,11 @@ def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(dat
     assert first['cases'][0]['status'] == 'unavailable'
     header = {'version': 1, 'channel': 'baseline', 'candidates': 'none',
               'brpatches.json': sha256(dataset.artifact('brpatches.json')), 'binradar.env': None,
-              'context': {'original_sha256': sha256(dataset.artifact('harmless.orig')), 'qemu_sha256': qemu}}
+              'context': {'observation': dataset.observation_binding(), 'original_sha256': sha256(dataset.artifact('harmless.orig')), 'qemu_sha256': qemu}}
+    if plan_identity == 'missing':
+        header['context'].pop('observation')
+    elif plan_identity == 'mismatch':
+        header['context']['observation']['plan_sha256'] = 'f' * 64
     (channel / 'header.json').write_text(json.dumps(header))
     (states / (committed['sha256'] + '.brch')).write_bytes(Path(committed['path']).read_bytes())
     input_row = {'kind': 'input', 'case': 0, 'file': 'input', 'sha256': dataset.rows[0]['input_sha256']}
@@ -446,9 +464,10 @@ def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(dat
         stream.write('\n')
     before = journal.read_bytes()
     final = evaluation.evaluate_dataset(dataset, '0', execute=False, cache_dir=root)
-    assert final['status'] == ('reject_same_crash' if qemu else 'not_rejected')
-    assert final['cases'][0]['status'] == ('reject_same_crash' if qemu else 'unavailable')
-    assert final['cases'][0]['source'] == ('cache' if qemu else 'unavailable')
+    admitted = qemu and plan_identity == 'matching'
+    assert final['status'] == ('reject_same_crash' if admitted else 'not_rejected')
+    assert final['cases'][0]['status'] == ('reject_same_crash' if admitted else 'unavailable')
+    assert final['cases'][0]['source'] == ('cache' if admitted else 'unavailable')
     assert journal.read_bytes() == before
 
 
@@ -466,7 +485,7 @@ def test_republished_producer_header_is_reauthenticated_between_cases(dataset, t
                          'source': {'case_id': 1, 'filename': 'input'}})
     header = {'version': 1, 'channel': 'baseline', 'candidates': 'none',
               'brpatches.json': sha256(dataset.artifact('brpatches.json')), 'binradar.env': None,
-              'context': {'original_sha256': sha256(dataset.artifact('harmless.orig')),
+              'context': {'observation': dataset.observation_binding(), 'original_sha256': sha256(dataset.artifact('harmless.orig')),
                           'qemu_sha256': 'fixture'}}
     header_path = channel / 'header.json'
     header_path.write_text(json.dumps(header))
@@ -649,7 +668,7 @@ def test_damaged_durable_representative_never_becomes_success(dataset, tmp_path,
     cache = tmp_path / 'cache'
     first = evaluation.evaluate_dataset(dataset, expressions[0], cache_dir=cache)
     saved = first['cases'][0]['capture']
-    root = cache / 'evaluation-v2' / evaluation._digest(dataset.dataset_id)
+    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
     index_path = next(root.glob('*.representatives.json'))
     index = json.loads(index_path.read_text())
     identity = {**index['identity'], 'descriptor': candidates[0].descriptor}
@@ -718,7 +737,7 @@ def test_unusable_real_execution_is_not_published_as_representative(dataset, tmp
     assert second['status'] == 'not_rejected'
     assert second['cases'][0]['status'] == 'unavailable'
     assert second['cases'][0]['branches'] is None
-    root = cache / 'evaluation-v2' / evaluation._digest(dataset.dataset_id)
+    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
     assert not list(root.glob('*.representatives.json'))
 
 
@@ -740,7 +759,7 @@ def test_operation_stop_propagates_and_prevents_remaining_concrete_cases(dataset
     with pytest.raises(SearchStopped, match='cancelled'):
         evaluation.evaluate_dataset(dataset, '1', workers=1, cache_dir=cache, operation_check=check)
     assert executions == [('system:0', 'p0')]
-    root = cache / 'evaluation-v2' / evaluation._digest(dataset.dataset_id)
+    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
     assert not list(root.glob('*.result.json'))
 
 

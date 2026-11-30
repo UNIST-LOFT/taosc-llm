@@ -10,6 +10,7 @@ void init(int argc, const char *const *argv, char **envp)
 {
     /* Logging is observable without allowing PATCH_ID to disable the guard. */
     environ = envp;
+    brobs_init();
     uint32_t fd = getenvul("PATCH_FD");
     if (fd > 2) {
         patch_fd = (int)fd;

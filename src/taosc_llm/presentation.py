@@ -5,7 +5,7 @@ zero predicate activity, or a repair verdict.
 """
 from __future__ import annotations
 
-from binradar.binradar_taosc_predicates import REGISTER_TO_VAR
+from binradar.binradar_taosc_predicates import REGISTER_TO_VAR, wrap64
 
 from .cases import case_order, case_records, relevant_registers
 from .collection_metrics import candidate_admission, selection_case_sets, selection_objective
@@ -90,6 +90,25 @@ def _registers(dataset, record, predicate):
     return result
 
 
+def _observations(dataset, record, predicate):
+    """Project only captured scalar slots; never follow captured pointers."""
+    import re
+    from .cases import _states
+    states = _states(dataset, record)
+    if not states or not states[0].observation_status:
+        return None
+    requested = {int(slot) for slot in re.findall(r"\bo([0-9]+)\b", predicate or "")}
+    slots = sorted(requested)[:6] if requested else list(range(min(6, len(states[0].observation_status))))
+    hits = [{"hit_index": index, "slots": {f"o{slot}": {
+        "status": state.observation_status[slot],
+        "valid": state.observation_status[slot] == 0,
+        "value": str(wrap64(state.observation_values[slot]))
+            if state.observation_status[slot] == 0 else None}
+        for slot in slots}} for index, state in enumerate(states[:2])]
+    return {"basis": "candidate_capture" if record["evaluated"] is not None else "neutral_capture",
+            "hits": hits, "total_hits": len(states)}
+
+
 def _basis(record):
     report = record['report']
     if record['evaluated'] is not None:
@@ -139,6 +158,9 @@ def _example(dataset, record, predicate):
     registers = _registers(dataset, record, predicate)
     if registers is not None:
         result['registers'] = registers
+    observations = _observations(dataset, record, predicate)
+    if observations is not None:
+        result['observations'] = observations
     mutation = _mutation(report)
     if mutation is not None:
         result['mutation'] = mutation
@@ -240,6 +262,10 @@ def poc_example(dataset, private_observation):
     if registers is not None:
         registers['basis'] = 'neutral_capture'
         result['registers'] = registers
+    observations = _observations(dataset, {'case': case, 'evaluated': evaluated, 'report': report}, None)
+    if observations is not None:
+        observations['basis'] = 'neutral_capture'
+        result['observations'] = observations
     note = private_observation.get('note')
     if note:
         # The collector owns concise, sanitized material limitations.

@@ -334,9 +334,11 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
         if identity is not None:
             raise ReplayError("unobserved replay case carries candidate state")
         return None
-    fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse"}
+    fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse", "observation"}
     if not isinstance(identity, dict) or set(identity) != fields:
         raise ReplayError("available replay case has no complete capture identity")
+    if identity["observation"] != dataset.observation_binding():
+        raise ReplayError("replay capture observation plan identity mismatch")
     if type(identity["mutation"]) is not int or identity["mutation"] != row["mutation"]:
         raise ReplayError("replay capture belongs to another mutation")
     if type(identity["patch_id"]) is not int or identity["patch_id"] not in (0, 1):
@@ -379,7 +381,10 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
         cache_key = (str(path), digest)
         _memo(dataset, 'record-bytes', cache_key, lambda: payload)
         def parse():
-            states, error = parse_cached_snapshots(payload)
+            binding = dataset.observation_binding()
+            states, error = parse_cached_snapshots(
+                payload, expected_observation_count=binding["count"],
+                expected_observation_plan_crc32=binding["plan_crc32"])
             if error:
                 raise ValueError(error)
             return tuple(states)
@@ -391,6 +396,7 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
         capture = {"path": str(path), "sha256": digest,
                    "artifact_sha256": metadata.artifact_sha256,
                    "descriptor": descriptor, "branches": branches,
+                   "observation": identity["observation"],
                    "complete": True, "patch_id": identity["patch_id"],
                    "outcome": {"outcome": row["outcome"]},
                    "same_crash": row["outcome"] == "target-crash"}
@@ -476,6 +482,10 @@ def evaluate_replay(dataset, candidate, *, socket_path=None,
 
 def _evaluate_replay(dataset, candidate, *, socket_path, admission_timeout,
                      response_timeout, operation_check=None):
+    from binradar.binradar_taosc_predicates import validate_predicate_observations, PATCH_FORMAT_TO_FAMILY
+    validate_predicate_observations(candidate.parsed, dataset.observation_binding()["count"])
+    if candidate.family != PATCH_FORMAT_TO_FAMILY[dataset.patch_format]:
+        raise ReplayError("replay candidate family mismatch")
     path, cases, _info = validate_dataset(
         dataset, dataset_socket(dataset) if socket_path is None else socket_path,
         operation_check=operation_check)

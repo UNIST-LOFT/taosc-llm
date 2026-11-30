@@ -122,12 +122,13 @@ def _page(context, scope, records, cursor):
     return result
 
 
-def _candidate(dataset, expression):
+def _candidate(dataset, expression, *, observation_count=None):
     from .family import parse_candidate
     if not isinstance(expression, str) or not expression.strip() or len(expression.encode()) > MAX_EXPRESSION:
         raise ToolError("invalid_predicate", "predicate exceeds expression bound")
     try:
-        return parse_candidate(dataset.patch_format, expression)
+        return parse_candidate(dataset.patch_format, expression,
+                               observation_count=observation_count)
     except (ValueError, RecursionError) as error:
         raise ToolError("invalid_predicate", "canonical family parser rejected predicate") from error
 
@@ -220,6 +221,11 @@ def _case_detail(context, dataset, args):
         value = {"state_id": eid, "hit_index": index, "branch": state.branch,
                  "registers": {name: str(predicates.wrap64(state.registers[position]))
                                for name, position in predicates.REGISTER_TO_VAR.items()}}
+        if state.observation_status:
+            value["observations"] = {f"o{slot}": {"status": status,
+                "valid": status == 0, "value": str(predicates.wrap64(state.observation_values[slot]))
+                if status == 0 else None}
+                for slot, status in enumerate(state.observation_status)}
         if state.clamps:
             value["clamps"] = [[str(begin), str(end)] for begin, end in state.clamps]
         if state.is_CWE805 and state.stack:
@@ -321,7 +327,8 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 result = _result(context, dataset, args["result_id"])
             else:
                 from .evaluation import evaluate_dataset
-                candidate = _candidate(dataset, args["predicate"])
+                candidate = _candidate(dataset, args["predicate"],
+                                       observation_count=dataset.observation_binding()["count"])
                 evaluation = evaluate_dataset(dataset, candidate.expression, workers=context.workers,
                     execute=name == "test_candidate", cache_dir=context.cache_dir or context.run_dir / "cache",
                     replay_socket=context.replay_socket if name == "test_candidate" else None,

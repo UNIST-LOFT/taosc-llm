@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import stat
 
-from binradar import binradar_setup
+from binradar import binradar_setup, observation_plan
 from binradar import binradar_taosc_predicates as predicates
 
 
@@ -119,6 +119,8 @@ class PreparedDataset:
             pass
 
     def _validate_all(self, *, check=None) -> None:
+        if type(self.manifest.get("schema_version")) is not int or self.manifest["schema_version"] != 3:
+            raise ValueError("only prepared v3 ERM datasets are supported; regenerate old datasets")
         identity = dict(self.manifest)
         identity.pop("dataset_id", None)
         if hashlib.sha256(canonical(identity)).hexdigest() != self.dataset_id:
@@ -128,6 +130,7 @@ class PreparedDataset:
                 check()
             self._verify(record)
         self._verify(self.manifest["cases"])
+        self.observation_binding()
         seen = set()
         for case in self._case_rows():
             if check is not None:
@@ -169,7 +172,39 @@ class PreparedDataset:
                 return row
         raise ValueError(f"unknown dataset case: {case_id}")
 
+    def observation_binding(self) -> dict:
+        """Authenticate the frozen full plan identity, independently of BRCH CRC."""
+        def load():
+            for name in ("brobs_plan.inc", "br-observation.h", self.binary + ".brcached.brobs.json"):
+                if name not in self.manifest["artifacts"]:
+                    raise ValueError(f"dataset observation runtime artifact unavailable: {name}")
+                self._verify(self.manifest["artifacts"][name])
+            binding = predicates.load_runtime_observation(self.artifact("brpatches.json"))
+            family, _ = predicates.load_runtime_predicates(self.artifact("brpatches.json"))
+            if family != predicates.PATCH_FORMAT_TO_FAMILY[self.patch_format]:
+                raise ValueError("runtime manifest family mismatch")
+            if self.manifest.get("observation") != binding:
+                raise ValueError("dataset observation plan identity mismatch")
+            if observation_plan.load_observation_binding(self.workdir) != binding:
+                raise ValueError("frozen observation plan identity mismatch")
+            environment = observation_plan.artifact_observation_environment(
+                self.artifact(self.binary + ".brcached"),
+                original=self.artifact(self.binary + ".orig"))
+            if (environment.get("BINRADAR_BROBS_SHA256") != binding["plan_sha256"]
+                    or int(environment.get("BINRADAR_BROBS_COUNT", "-1")) != binding["count"]
+                    or int(environment.get("BINRADAR_BROBS_CRC32", "-1"), 0) != binding["plan_crc32"]):
+                raise ValueError("runtime observation plan identity mismatch")
+            return binding
+        return dict(self._memo("observation-binding", None, load))
+
+    def validate_descriptor(self, descriptor: str):
+        parsed = predicates.parse_predicate_descriptor(descriptor)
+        predicates.validate_predicate_observations(parsed, self.observation_binding()["count"])
+        return parsed
+
     def snapshots(self, capture: dict) -> list[predicates.CachedSnapshot]:
+        if capture.get("observation") != self.observation_binding():
+            raise ValueError("capture observation plan identity mismatch")
         if capture.get("complete") is not True:
             raise ValueError("incomplete capture")
         if capture.get("artifact_sha256") != self.manifest["artifacts"][self.binary + ".brcached"]["sha256"]:
@@ -186,7 +221,7 @@ class PreparedDataset:
         if not isinstance(capture.get("descriptor"), str) or not capture["descriptor"]:
             raise ValueError("capture descriptor unavailable")
         descriptor = self._memo("descriptor", capture["descriptor"],
-                                lambda: predicates.parse_predicate_descriptor(capture["descriptor"]))
+                                lambda: self.validate_descriptor(capture["descriptor"]))
         if capture["descriptor"] != "p0" and isinstance(descriptor, str) == cwe805:
             raise ValueError("capture descriptor family mismatch")
         if any(item.patch_id != selector for item in snapshots):
@@ -217,7 +252,10 @@ class PreparedDataset:
         # authenticate before content-addressed parse reuse is allowed.
         raw = self._capture_payload(capture)
         def parse():
-            snapshots, error = predicates.parse_cached_snapshots(raw)
+            binding = self.observation_binding()
+            snapshots, error = predicates.parse_cached_snapshots(
+                raw, expected_observation_count=binding["count"],
+                expected_observation_plan_crc32=binding["plan_crc32"])
             if error:
                 raise ValueError(error)
             return tuple(snapshots)
@@ -448,8 +486,9 @@ def load_dataset(path: Path) -> PreparedDataset:
     path = Path(path).resolve(strict=True)
     manifest_path = path / "manifest.json" if path.is_dir() else path
     manifest = read_json(manifest_path)
-    if manifest.get("schema_version") != 2 or manifest.get("patch_format") not in ("ERM generic", "ERM CWE-805"):
-        raise ValueError("only prepared v2 ERM datasets are supported")
+    if (type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 3
+            or manifest.get("patch_format") not in ("ERM generic", "ERM CWE-805")):
+        raise ValueError("only prepared v3 ERM datasets are supported; regenerate old datasets")
     binary = manifest.get("binary")
     if not isinstance(binary, str) or Path(binary).name != binary or binary in ("", ".", ".."):
         raise ValueError("invalid dataset binary")
