@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -212,7 +214,18 @@ def _metadata(source: Path) -> dict:
     location, location_text = _read_hex(source / "patch-location")
     destinations = _destinations(source / "destinations")
     destination = destinations[0]
-    crash, _ = _read_hex(source / "trace/crash.address")
+    native_address = source / "trace/crash.address"
+    if native_address.is_symlink() or (native_address.exists() and not native_address.is_file()):
+        raise SelectionError("native crash.address must be a regular file")
+    native_crash = (_read_hex(native_address)[0]
+                    if native_address.exists() and native_address.read_text().strip() else None)
+    diagnostic = source / "trace/qasan.log"
+    if diagnostic.is_symlink() or not diagnostic.is_file():
+        raise SelectionError("missing regular native QASAN diagnostic")
+    if re.search(r"QEMU-AddressSanitizer:\s*(?:TERM|SIGTERM|TIMEOUT)\b"
+                 r"|timeout: (?:sending signal|the monitored command)",
+                 diagnostic.read_text(errors="replace"), re.IGNORECASE):
+        raise SelectionError("native QASAN baseline terminated or timed out; target crash unavailable")
     poc = (source / "poc").read_text().strip()
     if Path(poc).name != poc or not (source / "input/poc" / poc).is_file():
         raise SelectionError("missing representative PoC")
@@ -230,7 +243,7 @@ def _metadata(source: Path) -> dict:
             "binary": binary, "original_sha256": digest, "weakness": weakness,
             "format": format_text, "location": location, "location_text": location_text,
             "destination": destination, "destination_text": f"0x{destination:x}",
-            "destinations": destinations, "crash": crash, "poc": poc,
+            "destinations": destinations, "native_crash": native_crash, "poc": poc,
             "environment": environment}
 
 
@@ -325,6 +338,33 @@ def _concrete_rows(run: Path, location: int, *, check_inputs: bool) -> tuple[lis
     return rows, terminal
 
 
+def _observation_budget(run: Path) -> float:
+    """Conservative per-observation deadline from producer case wall times.
+
+    Minimizer timestamps are operational hints, not part of the authenticated
+    case identity (which binds IDs, bytes, outcomes and faults). Six times the
+    slowest recorded case absorbs selector concurrency and sandbox overhead;
+    the floor avoids a tight deadline on fast subjects and the cap bounds a
+    genuinely hung input.
+    """
+    started = None
+    maximum = 0.0
+    for line in (run / "minimizer.sbsv").open(errors="replace"):
+        match = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+)", line)
+        if match is None:
+            continue
+        try:
+            stamp = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S,%f")
+        except ValueError:
+            continue
+        if "[testcase] [try]" in line:
+            started = stamp
+        elif "[testcase] [original-result]" in line and started is not None:
+            maximum = max(maximum, (stamp - started).total_seconds())
+            started = None
+    return min(3600.0, max(180.0, math.ceil(6 * maximum / 60) * 60))
+
+
 def _case_digest(rows: list[dict], terminal: str) -> str:
     return hashlib.sha256(_canonical([
         terminal,
@@ -366,6 +406,25 @@ def _concrete(run: Path, metadata: dict) -> dict:
             "location": identity["patch_location"], "binary": identity["binary"],
             "original_sha256": identity["original_sha256"], "cases": len(rows),
             "terminal": terminal, "cases_sha256": _case_digest(rows, terminal), "rows": rows}
+
+
+def _target(concrete: dict, metadata: dict) -> dict:
+    """Derive the canonical fault only from authenticated representative bytes."""
+    from binradar import binradar_verifier
+
+    representatives = [row for row in concrete["rows"]
+                       if row["sha256"] == metadata["poc_identity"]["sha256"]]
+    if not representatives:
+        raise SelectionError("concrete run has no reproduced target crash: representative PoC is absent")
+    faults = {row["original"]["fault-addr"] for row in representatives}
+    if (any(row["original"]["exit"] != "crash"
+            or row["original"].get("concrete-fault-valid") is not True
+            for row in representatives) or len(faults) != 1):
+        raise SelectionError("representative PoC must have consistent proved crashing concrete rows")
+    return {"schema_version": 1, "oracle": binradar_verifier.CONCRETE_ORACLE,
+            "fault_addr": next(iter(faults)), "poc": metadata["poc_identity"],
+            "representative_ids": sorted(row["id"] for row in representatives),
+            "producer_identity": concrete["identity"]}
 
 
 def _copy_tree(source: Path, destination: Path) -> None:
@@ -463,9 +522,14 @@ def _setup(workdir: Path, timeout: float, environment: dict) -> dict:
 
 def _settings(metadata: dict) -> dict:
     environment = metadata["environment"]
+    timeout = metadata.get("observation_timeout")
+    if timeout is None:
+        timeout = environment.get("BINRADAR_QEMU_EXEC_TIMEOUT", "60")
     settings = {"BINARY": metadata["binary"], "TEST_CMD": environment["TEST_CMD"],
                 "PATCH_LOC": metadata["location_text"],
-                "BINRADAR_QEMU_EXEC_TIMEOUT": environment.get("BINRADAR_QEMU_EXEC_TIMEOUT", "60")}
+                "BINRADAR_QEMU_EXEC_TIMEOUT": (f"{timeout:g}"
+                                               if isinstance(timeout, (int, float))
+                                               else timeout)}
     return settings
 
 
@@ -515,8 +579,11 @@ def _observe_original(workdir: Path, metadata: dict, row: dict, directory: Path)
         raise SelectionError(f"original outcome drifted for case {row['id']}: "
                              f"{data.get('exit')} -> {observed}")
     if observed == "crash" and observation["outcome"]["fault_addr"] != data["fault-addr"]:
-        raise SelectionError(f"original fault drifted for case {row['id']}")
-    observation["target_crash"] = observed == "crash" and data["fault-addr"] == metadata["crash"]
+        raise SelectionError(f"original fault drifted for case {row['id']}: "
+                             f"expected 0x{data['fault-addr']:x} ({data['fault-addr']}), "
+                             f"observed 0x{observation['outcome']['fault_addr']:x} "
+                             f"({observation['outcome']['fault_addr']})")
+    observation["target_crash"] = observed == "crash" and data["fault-addr"] == metadata["target_fault"]
     if observation["patch_hits"] <= 0:
         raise SelectionError(f"original no longer reaches the site for case {row['id']}")
     return observation
@@ -542,14 +609,14 @@ def _observe_candidate(workdir: Path, metadata: dict, row: dict, original: dict,
                 return {**record, "status": "rejected", "reason": "repair_not_observed"}
             return {**record, "status": "repaired"}
         return {**record, "status": "rejected",
-                "reason": "target_crash" if fault == metadata["crash"] else "other_crash"}
+                "reason": "target_crash" if fault == metadata["target_fault"] else "other_crash"}
     if original["outcome"]["outcome"] == "crash":
         if outcome == "crash" and fault == original["outcome"]["fault_addr"]:
             return {**record, "status": "preserved", "same_other_crash": True}
         return {**record, "status": "rejected", "reason": "unrelated_crash_changed"}
     if outcome != "normal":
         return {**record, "status": "rejected",
-                "reason": "target_crash" if fault == metadata["crash"] else "other_crash"}
+                "reason": "target_crash" if fault == metadata["target_fault"] else "other_crash"}
     return {**record, "status": "preserved"}
 
 
@@ -649,6 +716,11 @@ def select(args) -> int:
     subject = args.subject.resolve(strict=True)
     subject_config = _subject_configuration(subject, source, metadata)
     concrete = _concrete(run, metadata)
+    target = _target(concrete, metadata)
+    observation_timeout = (args.observation_timeout if args.observation_timeout is not None
+                           else _observation_budget(run))
+    execution_metadata = {**metadata, "target_fault": target["fault_addr"],
+                          "observation_timeout": observation_timeout}
     environment = dict(os.environ)
     family = _single_family(metadata)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -665,13 +737,17 @@ def select(args) -> int:
         rows = concrete["rows"]
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
             originals = list(pool.map(
-                lambda row: _observe_original(staging, metadata, row, scratch / "original"), rows))
-        if family and not any(original["target_crash"] for original in originals):
+                lambda row: _observe_original(staging, execution_metadata, row, scratch / "original"), rows))
+        if not any(original["target_crash"] for original in originals):
             raise SelectionError("concrete run has no reproduced target crash; "
-                                 "Single acceptance requires target repair evidence")
+                                 "selection requires target evidence")
         original_proof = _original_proof(rows, originals)
-        _atomic_json(staging / "original-evidence.json", {
-            "location": metadata["location_text"], "observations": original_proof})
+        evidence = {"schema_version": 1, "location": metadata["location_text"],
+                    "target": target, "observations": original_proof}
+        _authenticate_originals(evidence, rows, target=target,
+                                original_sha256=metadata["original_sha256"],
+                                location=metadata["location_text"])
+        _atomic_json(staging / "original-evidence.json", evidence)
         for index, destination in enumerate(metadata["destinations"] if family else []):
             name = f"{index:03d}-{family.removeprefix('Single ').lower()}-0x{destination:x}"
             trial = trials_dir / name
@@ -687,7 +763,7 @@ def select(args) -> int:
             if setup["TOTAL_PATCHES"] == "0":
                 result = {"status": "rejected", "reason": "setup_rejected"}
             else:
-                result = _evaluate(trial, metadata, rows, originals,
+                result = _evaluate(trial, execution_metadata, rows, originals,
                                    args.workers, scratch / name)
             if _trial_artifacts(trial, metadata["binary"]) != artifacts:
                 raise SelectionError("trial artifacts changed during evaluation")
@@ -731,14 +807,16 @@ def select(args) -> int:
                     continue
                 artifacts[str(relative)] = _reference(staging, path)
         selection = {
-            "schema_version": 2, "kind": "single-first-selection", "status": "selected",
+            "schema_version": 3, "kind": "single-first-selection", "status": "selected",
             "selection": "single" if selected is not None else "erm",
             "binary": metadata["binary"], "patch_format": format_text,
             "patch_location": metadata["location_text"], "patch_destination": f"0x{destination:x}",
             "concrete_run": concrete["path"], "concrete": source_concrete,
-            "source_concrete": source_concrete, "stage": marker,
+            "source_concrete": source_concrete, "stage": marker, "target": target,
+            "original_evidence": artifacts["original-evidence.json"],
             "source": {"workdir": str(source), "original_sha256": metadata["original_sha256"],
                        "weakness": metadata["weakness"], "patch_format": metadata["format"],
+                       "native_crash": metadata["native_crash"],
                        "configuration": {"subject": str(subject), "artifact": subject_config},
                        "artifacts": source_artifacts},
             "trials": [{"family": record["family"], "location": record["location"],
@@ -778,6 +856,7 @@ def select(args) -> int:
         _publish_directory(staging, output)
         print(json.dumps({"selection": selection["selection"], "output": str(output),
                           "patch_format": format_text, "patch_destination": f"0x{destination:x}",
+                          "observation_timeout": f"{observation_timeout:g}",
                           "trials": selection["trials"]}, sort_keys=True))
         return 0
     except BaseException:
@@ -834,6 +913,64 @@ def _authenticate_corpus(concrete: dict, run: Path, binary: str) -> list[dict]:
     if concrete.get("minimizer_sha256") != _sha256(run / "minimizer.sbsv"):
         raise SelectionError("concrete minimizer changed since selection")
     return rows
+
+
+def _authenticate_originals(evidence: dict, rows: list[dict], *, target: dict,
+                            original_sha256: str, location: str) -> list[dict]:
+    """Check saved original observations independently of any candidate verdict."""
+    from binradar import binradar_verifier
+    import sbsv
+
+    originals = evidence.get("observations")
+    if (evidence.get("schema_version") != 1 or evidence.get("location") != location
+            or evidence.get("target") != target or not isinstance(originals, list)
+            or len(originals) != len(rows)):
+        raise SelectionError("selected-site original evidence lacks complete target observations")
+    parser = sbsv.parser()
+    parser.add_schema(binradar_verifier.PROBE_RESULT_SCHEMA_V4)
+    targets = 0
+    for row, original in zip(rows, originals):
+        if (not isinstance(original, dict) or type(original.get("id")) is not int
+                or original.get("id") != row["id"]
+                or original.get("input_sha256") != row["sha256"]
+                or original.get("artifact_sha256") != original_sha256):
+            raise SelectionError("selected-site original evidence input or artifact identity disagrees")
+        try:
+            probe = parser.parse_line_detached("[probe-info] " + original["probe"])
+            data = dict(probe.data)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            raise SelectionError("selected-site original evidence lacks an authenticated probe") from error
+        outcome = original.get("outcome")
+        if not isinstance(outcome, dict):
+            raise SelectionError("selected-site original evidence lacks an outcome")
+        crash = row["original"]["exit"] == "crash"
+        fault = data.get("fault-addr")
+        raw_fault = data.get("raw-fault-addr")
+        source = data.get("concrete-fault-source")
+        if (data.get("version") != binradar_verifier.CURRENT_PROBE_RESULT_VERSION
+                or data.get("concrete-oracle") != target["oracle"]
+                or data.get("patch-loc") != _parse_hex(location)[0]
+                or type(original.get("patch_hits")) is not int or original["patch_hits"] <= 0
+                or data.get("patch-hit") != original["patch_hits"]
+                or data.get("exit") != row["original"]["exit"]
+                or fault != row["original"]["fault-addr"]
+                or data.get("concrete-fault-valid") is not crash
+                or outcome.get("outcome") != ("crash" if crash else "normal")
+                or type(outcome.get("fault_addr")) is not int
+                or outcome.get("fault_addr") != fault or outcome.get("fault_valid") is not crash
+                or (crash and (type(fault) is not int or fault <= 0
+                               or source not in ("native", "relocated")
+                               or type(raw_fault) is not int or not 0 <= raw_fault <= 0xffffffffffffffff
+                               or (source == "native" and raw_fault != fault)))
+                or (not crash and fault != 0)):
+            raise SelectionError("selected-site original evidence probe identity disagrees")
+        is_target = crash and fault == target["fault_addr"]
+        if original.get("target_crash") is not is_target:
+            raise SelectionError("selected-site original evidence target identity disagrees")
+        targets += is_target
+    if not targets:
+        raise SelectionError("selected-site original evidence has no reproduced target crash")
+    return originals
 
 
 def _authenticate_reobservation(value: dict, evaluation: dict, source_rows: list[dict],
@@ -914,7 +1051,7 @@ def load_patch_selection(workdir: Path) -> dict:
     """Authenticate the published selection and its concrete corpus reference."""
     path = Path(workdir) / _SELECTION
     value = _read_json(path)
-    if (value.get("schema_version") != 2 or value.get("kind") != "single-first-selection"
+    if (value.get("schema_version") != 3 or value.get("kind") != "single-first-selection"
             or value.get("status") != "selected" or value.get("selection") not in ("single", "erm")):
         raise SelectionError("invalid saved patch selection")
     binary = value.get("binary")
@@ -963,6 +1100,9 @@ def load_patch_selection(workdir: Path) -> dict:
     if (source_metadata["location_text"] != value["patch_location"]
             or _parse_hex(value["patch_destination"], allow_zero=True)[0] not in source_metadata["destinations"]):
         raise SelectionError("selected site/action is absent from upstream initialization")
+    target = _target({**concrete, "rows": rows}, source_metadata)
+    if value.get("target") != target or source.get("native_crash") != source_metadata["native_crash"]:
+        raise SelectionError("saved target proof disagrees with authenticated representative PoC")
     stage = value.get("stage")
     if (not isinstance(stage, dict) or stage.get("kind") != "upstream-taosc-stage"
             or stage.get("status") != ("built" if value["selection"] == "single" else "prepared")
@@ -1004,6 +1144,15 @@ def load_patch_selection(workdir: Path) -> dict:
             name = str(trace.relative_to(workdir))
             if name not in artifacts:
                 raise SelectionError("allocator dependency is absent from authenticated artifacts")
+    evidence_reference = value.get("original_evidence")
+    if (not isinstance(evidence_reference, dict)
+            or evidence_reference.get("path") != "original-evidence.json"
+            or artifacts.get("original-evidence.json") != evidence_reference):
+        raise SelectionError("selection lacks authenticated original re-observation evidence")
+    evidence = _read_json(_selected_reference(Path(workdir), evidence_reference))
+    originals = _authenticate_originals(evidence, rows, target=target,
+                                        original_sha256=concrete["original_sha256"],
+                                        location=value["patch_location"])
     if value["selection"] == "single":
         publication = value.get("publication")
         if (not isinstance(publication, dict) or publication.get("kind") != "single-patch"
@@ -1016,8 +1165,10 @@ def load_patch_selection(workdir: Path) -> dict:
         evaluation_path = _selected_reference(Path(workdir), value.get("evaluation"))
         if artifact.get("path") != f"{binary}.brpatched":
             raise SelectionError("publication does not bind the selected .brpatched")
-        _authenticate_reobservation(value, _read_json(evaluation_path), rows, rows,
-                                    source_metadata["crash"])
+        evaluation = _read_json(evaluation_path)
+        if evaluation.get("originals") != originals:
+            raise SelectionError("selected-site proof differs from authenticated original evidence")
+        _authenticate_reobservation(value, evaluation, rows, rows, target["fault_addr"])
     else:
         stack = artifacts.get("stack-size")
         if stack is None:
@@ -1046,6 +1197,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="per upstream guard/preparation wall seconds (default 900)")
     parser.add_argument("--setup-timeout", type=float, default=3600,
                         help="per binradar-setup wall seconds (default 3600)")
+    parser.add_argument("--observation-timeout", type=float,
+                        help="per-input QASAN observation seconds; default derives six times the "
+                             "producer's slowest recorded case (floor 180, cap 3600)")
     parser.add_argument("--workers", type=int, default=4,
                         help="parallel concrete observations, 1..32 (default 4)")
     args = parser.parse_args(argv)
@@ -1061,6 +1215,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--timeout must be positive finite seconds")
     if not (0 < args.setup_timeout and args.setup_timeout != float("inf")):
         parser.error("--setup-timeout must be positive finite seconds")
+    if args.observation_timeout is not None and not (
+            0 < args.observation_timeout < float("inf")):
+        parser.error("--observation-timeout must be positive finite seconds")
     return args
 
 

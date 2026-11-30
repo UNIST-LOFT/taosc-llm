@@ -529,14 +529,14 @@ def test_negative_jobs_is_usage_error():
     assert raised.value.code == 2
 
 
-def selected_single(root):
+def selected_single(root, *, schema_version=3):
     root.mkdir(parents=True)
     (root / "fixture.brpatched").write_bytes(b"fixed selected artifact")
     (root / "evaluation.json").write_text('{"status":"accepted","cases":[]}')
     (root / "patch-format").write_text("Single CWE-617")
     def reference(name):
         return {"path": name, "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
-    selected = {"schema_version": 2, "kind": "single-first-selection", "status": "selected",
+    selected = {"schema_version": schema_version, "kind": "single-first-selection", "status": "selected",
                 "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
                 "patch_location": "0x401000", "patch_destination": "0x401010",
                 "evaluation": reference("evaluation.json"), "verified": False,
@@ -548,15 +548,17 @@ def selected_single(root):
     return selected
 
 
+@pytest.mark.parametrize("schema_version", [2, 3])
 @pytest.mark.parametrize("lifecycle,status,verified,final", [
     ("finished", "verified", True, True), ("finished", "rejected", False, True),
     ("finished", "unavailable", False, True), ("failed", "failed", False, False),
     ("interrupted", "failed", False, False),
 ])
 def test_fixed_single_collection_keeps_publication_separate_from_verification(
-        tmp_path, lifecycle, status, verified, final):
+        tmp_path, lifecycle, status, verified, final, schema_version):
+    # Historical records remain diagnostics; this does not invoke active selector admission.
     workdir = tmp_path / "selected"
-    selected = selected_single(workdir)
+    selected = selected_single(workdir, schema_version=schema_version)
     root = tmp_path / "run"
     save(root / "run.json", {"engine": "taosc-llm-run", "mode": "provider",
                             "status": lifecycle, "exit_code": 0 if lifecycle == "finished" else 1,

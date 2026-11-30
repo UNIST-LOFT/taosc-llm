@@ -883,6 +883,13 @@ starting verification. Single cannot reuse ERM `--binradar-run`/`--replay-socket
 
 ### Single-first selector
 
+Per-observation QASAN deadlines default to six times the slowest
+`[testcase] [try]`→`[original-result]` interval recorded by the authenticated
+concrete producer, rounded up to a minute with a 180-second floor and one-hour
+cap; `--observation-timeout SECONDS` overrides it. This covers selector
+concurrency and sandbox overhead without adopting the producer's unrelated
+census cap. A timeout remains an operational error and publishes nothing.
+
 `taosc-llm-patch` is the installed `python -m taosc_llm.patch` equivalent. It
 consumes unmodified upstream `taosc-init` output plus an explicit completed
 original-only `br-gen-con` run, and publishes a fresh sibling `<WORKDIR>-patch`.
@@ -922,11 +929,15 @@ taosc-llm synthesis (default no-LLM; use `--mode provider` for an LLM).
 Acceptance requires:
 
 - the original executable still reaches the initial collection site, and its
-  saved crash/normal outcome and exact fault reproduce for every input; only
-  the preparation's `trace/crash.address` defines a target crash;
-- at least one reproduced target crash is present before applicable Single
-  trials begin; a corpus containing only normal/unrelated-crash observations is
-  an evidence gap, not a vacuous Single acceptance;
+  saved crash/normal outcome and exact fault reproduce for every input;
+- the byte-identical representative PoC has a consistent, proved crashing result
+  in the identity-bound concrete corpus. That concrete-oracle fault defines the
+  target, not native QASAN's possibly different `trace/crash.address`. An empty
+  native address is permitted; malformed nonempty addresses and native `TERM`
+  diagnostics are rejected. Missing, normal or conflicting representative
+  observations are evidence gaps, not a reason to select another crash;
+- the representative and every other admitted input are re-observed before
+  either Single trials or ERM preparation. Both families require target evidence;
 - a target-crashing input becomes candidate-normal with a fired repair branch,
   or a normal input stays normal (stdout and normal exit-code differences are
   not collected or compared, including intentional unconditional CWE-617 repair);
@@ -939,9 +950,10 @@ Single success. Guard exit 1 alone is not rejection: complete outputs and
 independent rejection are required. Independent acceptance with nonzero guard
 status is an operational error. `unavailable` observation, timeout, changed artifact or malformed
 evidence is an **operational error** and publishes nothing; it is never treated
-as a successful Single or an exhausted search. `patch-selection.json` binds the
-source/workdir/corpus identities, trial verdicts and every published artifact by
-SHA-256; the concrete corpus must retain either the completed `done` or graceful
+as a successful Single or an exhausted search. Schema-3 `patch-selection.json`
+binds the producer-derived target identity, representative case IDs, all original
+re-observations, source/workdir/corpus identities, trial verdicts and every
+published artifact by SHA-256; the concrete corpus must retain either the completed `done` or graceful
 `wall-time-reached` marker plus producer-written `original-identity.json`.
 Its original binary, parsed invocation, PoC bytes and collection site must agree
 with the common preparation and subject configuration before trials begin.
@@ -951,8 +963,10 @@ arguments or PoC bytes are not. The subject config checksum remains bound throug
 publication and later authentication. A missing producer identity requires a fresh
 concrete run, not a consumer-created
 hash or relabelled old evidence. Authentication rehashes the producer identity,
-source preparation, original, source corpus, and selected artifacts. Saved Single
-acceptance also revalidates every input's original/candidate proof, fired target
+source preparation, original, source corpus, and selected artifacts. Both Single
+and ERM authentication revalidate the target and complete original-observation
+proof; schema-2 selections must be regenerated into fresh outputs, not relabelled.
+Saved Single acceptance also revalidates every input's candidate proof, fired target
 repair and summary counts; a checksum over an empty `accepted` record is
 insufficient. Older selection schemas must be regenerated; local patched-Taosc
 workdirs and moved-site selections are not compatibility inputs. Crashes without a proved nonzero fault are unavailable,

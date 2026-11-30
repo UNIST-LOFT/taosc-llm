@@ -1,10 +1,11 @@
 """Harmless installed-tool fixtures exercise stage operations, not repair QA."""
 import hashlib
+import json
 import os
 
 import pytest
 
-from taosc_llm.taosc import TaoscError, stage
+from taosc_llm.taosc import TaoscError, _e9_json, stage
 
 
 _HELPERS = r'''
@@ -51,6 +52,15 @@ trace_alloc() {
   echo 30 > "$wd/trace/malloc.returns"
 }
 '''
+_E9_STREAM = r'''{"jsonrpc":"2.0","method":"binary","params":{"version":"1.0.1","filename":"fixture.orig","mode":"elf.exe"},"id":0}
+{"jsonrpc":"2.0","method":"options","params":{"argv":["--tactic-B0"]},"id":1}
+{"jsonrpc":"2.0","method":"reserve","params":{"address":1879048192,"protection":"r-x","bytes":[144]},"id":2}
+{"jsonrpc":"2.0","method":"trampoline","params":{"name":"$tmp_0","template":["$instr","$DATA"]},"id":3}
+{"jsonrpc":"2.0","method":"instruction","params":{"address":"0x10","length":1,"offset":16},"id":4}
+{"jsonrpc":"2.0","method":"instruction","params":{"address":"0x11","length":2,"offset":17},"id":5}
+{"jsonrpc":"2.0","method":"patch","params":{"trampoline":"$tmp_0","metadata":{"$DATA":[{"int32":0}]},"offset":16},"id":6}
+{"jsonrpc":"2.0","method":"emit","params":{"filename":"a.out","format":"binary"},"id":7}
+'''
 _GUARD = r'''#!/bin/bash
 set -euo pipefail
 timeout=$1
@@ -83,7 +93,7 @@ chmod +x "$wd/fixture.patched"
 if test "${MODE:-}" = partial; then exit 1; fi
 printf selectable > "$wd/fixture.brpatched"
 chmod +x "$wd/fixture.brpatched"
-printf '{}' > "$wd/fixture.brpatched.json"
+printf '%s' "$E9_METADATA" > "$wd/fixture.brpatched.json"
 case "${MODE:-}" in
   json) printf broken > "$wd/fixture.brpatched.json";;
   symlink) rm "$wd/fixture.brpatched.json"; ln -s "$wd/args" "$wd/fixture.brpatched.json";;
@@ -116,7 +126,7 @@ def installed(tmp_path):
     (work / 'input/poc/sample').write_bytes(b'harmless data')
     (work / 'fixture.orig').write_bytes(b'frozen executable fixture')
     (work / 'fixture.orig').chmod(0o755)
-    environment = {'PATH': os.defpath, 'TAOSC_GUARD': str(guard)}
+    environment = {'PATH': os.defpath, 'TAOSC_GUARD': str(guard), 'E9_METADATA': _E9_STREAM}
     return work, environment, prefix
 
 
@@ -146,6 +156,83 @@ def test_single_executes_guard_with_two_arguments_and_real_complete_outputs(inst
     assert not any((work / name).exists() for name in
                    ('patch-stage.json', 'poc-exit-code', 'source-binary', 'original-sha256', 'patch-candidates'))
     assert not list(work.glob('.upstream-stage-*'))
+
+
+@pytest.mark.parametrize('metadata', [
+    _E9_STREAM,
+    _E9_STREAM.replace('\n', ''),
+    _E9_STREAM.replace('"offset":16', '"offset":"0x80000000"'),
+    _E9_STREAM.replace('"offset":16', '"offset":"2147483648"').replace(
+        '"address":"0x10"', '"address":"18446744073709551615"'),
+    '\n'.join(json.dumps(json.loads(line), indent=2) for line in _E9_STREAM.splitlines()),
+    _E9_STREAM.replace('"$DATA"]', '"$DATA", ]').replace(
+        '"$DATA":[{"int32":0}]}', '"$DATA":[{"int32":0,}, ], }'),
+])
+def test_single_accepts_complete_native_e9_streams(installed, metadata):
+    work, _, _ = installed
+    result = invoke(installed, E9_METADATA=metadata)
+    assert result['status'] == 'built' and result['verified'] is False
+    assert result['artifacts']['fixture.brpatched.json'] == {
+        'sha256': hashlib.sha256(metadata.encode()).hexdigest(), 'bytes': len(metadata.encode())}
+    assert (work / 'fixture.brpatched.json').read_text() == metadata
+
+
+@pytest.mark.parametrize('value', [
+    'literal ,] and ,} must survive',
+    'quoted "commas,]" and a backslash\\',
+    r'escaped \"commas,}\" and backslashes\\,]',
+])
+def test_e9_trailing_commas_never_change_strings(installed, value):
+    # Assert decoded values as well as stage success: naive regex removal can
+    # silently corrupt these strings while leaving syntactically valid JSON.
+    metadata = '{"$DATA":[' + json.dumps(value) + ', ], }'
+    assert json.loads(_e9_json(metadata)) == {'$DATA': [value]}
+    stream = _E9_STREAM.replace('{"$DATA":[{"int32":0}]}', metadata)
+    assert invoke(installed, E9_METADATA=stream)['status'] == 'built'
+
+
+@pytest.mark.parametrize('metadata', [
+    ' ', '{}', '[]',
+    _E9_STREAM.splitlines()[0],
+    '\n'.join(_E9_STREAM.splitlines()[:-1]),
+    _E9_STREAM[:-2],
+    _E9_STREAM + '{"jsonrpc":',
+    _E9_STREAM + 'garbage',
+    'garbage\n' + _E9_STREAM,
+    _E9_STREAM.replace('"$DATA":[{"int32":0}]', '"$DATA":[,]'),
+    _E9_STREAM.replace('"$DATA":[{"int32":0}]', '"$DATA":[1,,]'),
+    _E9_STREAM.replace('"int32":0', '"int32":NaN'),
+    _E9_STREAM.replace('"int32":0', '"int32":Infinity'),
+    _E9_STREAM.replace('"int32":0', '"int32":-Infinity'),
+    _E9_STREAM.replace('"id":4', '"id":4,"id":4'),
+    _E9_STREAM.replace('"id":6', '"id":99'),
+    _E9_STREAM.replace('"id":6', '"id":true'),
+    _E9_STREAM.replace('"method":"patch"', '"method":"unknown"'),
+    _E9_STREAM.replace('"jsonrpc":"2.0"', '"jsonrpc":"1.0"', 1),
+    _E9_STREAM.replace('"length":1', '"length":0'),
+    _E9_STREAM.replace('"length":1', '"length":true'),
+    _E9_STREAM.replace('"address":"0x10"', '"address":"invalid"'),
+    _E9_STREAM.replace('"offset":16},"id":6', '"offset":99},"id":6'),
+    _E9_STREAM.replace('"trampoline":"$tmp_0"', '"trampoline":""'),
+    _E9_STREAM.replace('"metadata":{"$DATA":[{"int32":0}]}', '"metadata":[]'),
+    _E9_STREAM.replace('"format":"binary"', '"format":"patch"'),
+    _E9_STREAM.replace('"filename":"a.out"', '"filename":""'),
+    _E9_STREAM.replace('"mode":"elf.exe"', '"mode":"unknown"'),
+    _E9_STREAM + _E9_STREAM,
+])
+@pytest.mark.parametrize('status', [0, 1])
+def test_single_invalid_or_incomplete_e9_stream_is_operational(installed, metadata, status):
+    with pytest.raises(TaoscError, match='invalid E9 JSON stream'):
+        invoke(installed, E9_METADATA=metadata, MODE='reject' if status else '')
+
+
+def test_single_requires_a_patch_before_final_e9_emission(installed):
+    messages = [json.loads(line) for line in _E9_STREAM.splitlines()]
+    messages = [message for message in messages if message['method'] != 'patch']
+    for index, message in enumerate(messages):
+        message['id'] = index
+    with pytest.raises(TaoscError, match='no patched binary emission'):
+        invoke(installed, E9_METADATA='\n'.join(json.dumps(message) for message in messages))
 
 
 @pytest.mark.parametrize('stack', ['0', '32', '1048576'])

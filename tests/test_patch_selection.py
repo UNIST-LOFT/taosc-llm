@@ -166,6 +166,64 @@ def test_concrete_identity_changes_with_terminal_kind(subject):
     assert other["cases_sha256"] != concrete["cases_sha256"]
 
 
+def test_observation_budget_derives_from_producer_case_wall_times(subject):
+    _, _, run = subject
+    # No timestamped rows: the floor applies.
+    assert selector._observation_budget(run) == 180
+    prefix = "[testcase] [try] [id 0] / 1: [file fuzzolic-tests/case.dat] [time 0]\n"
+    header = (run / "minimizer.sbsv").read_text().splitlines()[0]
+    rows = (run / "minimizer.sbsv").read_text().splitlines()
+    cases = [line for line in rows if "[original-result]" in line]
+    _write(run / "minimizer.sbsv", "\n".join([
+        header,
+        "2026-11-30 04:00:00,000 - " + prefix.rstrip("\n"),
+        "2026-11-30 04:00:37,000 - " + cases[0],
+        "2026-11-30 04:00:37,000 - " + prefix.replace("[time 0]", "[time 37000]").rstrip("\n"),
+        "2026-11-30 04:00:39,000 - " + cases[1],
+        "[minimizer] [done]",
+        "",
+    ]))
+    # 37 seconds slowest case × 6 = 222, rounded up to 240 seconds.
+    assert selector._observation_budget(run) == 240
+    _write(run / "minimizer.sbsv", "\n".join([
+        header,
+        "2026-11-30 04:00:00,000 - " + prefix.rstrip("\n"),
+        "2026-11-30 05:30:00,000 - " + cases[0],
+        "[minimizer] [done]",
+        "",
+    ]))
+    assert selector._observation_budget(run) == 3600
+
+
+def test_explicit_observation_timeout_reaches_every_observation(
+        tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    seen = []
+    original = backend.observe
+
+    def observe(workdir, settings, input_path, **kwargs):
+        seen.append(settings["BINRADAR_QEMU_EXEC_TIMEOUT"])
+        return original(workdir, settings, input_path, **kwargs)
+
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(selector.parse_args([
+        "--subject", str(subject_dir), "--workdir", str(source),
+        "--concrete-run", str(run), "--output", str(output),
+        "--observation-timeout", "321"]))
+    assert seen and set(seen) == {"321"}
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_cli_rejects_invalid_observation_timeout(tmp_path, value):
+    with pytest.raises(SystemExit):
+        selector.parse_args(["--subject", str(tmp_path), "--workdir", str(tmp_path / "w"),
+                             "--concrete-run", str(tmp_path / "c"),
+                             "--observation-timeout", value])
+
+
 def test_families_use_upstream_classification_not_reconstructed_signals():
     for family in selector.SINGLE_FORMATS:
         metadata = {"format": family, "weakness": family.split()[1]}
@@ -222,7 +280,7 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
     artifacts["trials/000-cwe-617/evaluation.json"] = {
         "path": "trials/000-cwe-617/evaluation.json",
         "sha256": _sha(trial.read_bytes())}
-    value = {"schema_version": 2, "kind": "single-first-selection", "status": "selected",
+    value = {"schema_version": 3, "kind": "single-first-selection", "status": "selected",
              "selection": kind, "binary": binary,
              "trials": [{"family": "Single CWE-617", "destination": "0x401a1f",
                          "status": "accepted", "reason": None,
@@ -236,6 +294,7 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
                           "terminal": terminal, "cases_sha256": ""},
              "source": {"workdir": str(source), "original_sha256": _sha(b"original"),
                         "weakness": "CWE-617", "patch_format": "Single CWE-617",
+                        "native_crash": 0x401c30,
                         "configuration": {"subject": str(source),
                                           "artifact": selector._reference(source, source / "config.env")},
                         "artifacts": selector._source_references(source, binary)},
@@ -274,6 +333,13 @@ def _fake_concrete(root: Path, value: dict) -> None:
     value["concrete"].update(minimizer_sha256=_sha((run / "minimizer.sbsv").read_bytes()),
                              cases=len(rows), cases_sha256=selector._case_digest(rows, terminal))
     value["source_concrete"] = dict(value["concrete"])
+    value["target"] = selector._target({**value["concrete"], "rows": rows},
+                                        selector._metadata(Path(value["source"]["workdir"])))
+    proof = json.loads((root / "evaluation.json").read_text())
+    evidence = _write(root / "original-evidence.json", json.dumps({
+        "schema_version": 1, "location": value["patch_location"],
+        "target": value["target"], "observations": proof["originals"]}))
+    value["original_evidence"] = value["artifacts"]["original-evidence.json"] = selector._reference(root, evidence)
 
 
 def test_selection_authentication_rejects_changed_artifacts_and_corpus(tmp_path):
@@ -402,8 +468,8 @@ class FakeBackend:
     def observe(self, workdir, settings, input_path, *, artifact, directory, patch_id=0):
         assert Path(workdir).is_dir() and self.tmp_path in Path(directory).parents
         original = artifact.endswith(".orig")
-        if self.mode == "unavailable":
-            raise RuntimeError("observation-unavailable: fixture")
+        if self.mode in ("unavailable", "timeout"):
+            raise RuntimeError("timeout" if self.mode == "timeout" else "observation-unavailable: fixture")
         content = Path(input_path).read_bytes()
         location = settings["PATCH_LOC"]
         self.observations.append((artifact, location, content))
@@ -782,7 +848,8 @@ def test_selector_compares_parsed_invocations_not_whitespace_or_quoting(
 
 
 @pytest.mark.parametrize("mode,error", [("drift", "original fault drifted"),
-                                         ("unavailable", "observation unavailable")])
+                                         ("unavailable", "observation unavailable"),
+                                         ("timeout", "original observation unavailable: timeout")])
 def test_no_single_path_still_requires_fresh_original_replay(
         tmp_path, monkeypatch, subject, mode, error):
     subject_dir, source, run = subject
@@ -842,9 +909,10 @@ def test_output_parent_alias_cannot_write_into_immutable_inputs(
     assert not backend.observations and not backend.stages
 
 
-def test_single_without_target_crash_is_evidence_gap_not_acceptance(
-        tmp_path, monkeypatch, single_subject):
-    subject_dir, source, run = single_subject
+@pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
+def test_selection_without_target_crash_is_evidence_gap_not_acceptance(
+        tmp_path, monkeypatch, request, fixture_name):
+    subject_dir, source, run = request.getfixturevalue(fixture_name)
     path = run / "minimizer.sbsv"
     _write(path, "\n".join(line for line in path.read_text().splitlines()
                           if "[id 0]" not in line) + "\n")
@@ -884,6 +952,195 @@ def test_same_site_selection_authenticates_complete_repair_proof(
     _write(output / "patch-selection.json", json.dumps(saved))
     with pytest.raises(SelectionError, match="selected-site"):
         selector.load_patch_selection(output)
+
+
+@pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
+@pytest.mark.parametrize("native_address", [None, "", "400abc\n"])
+def test_representative_concrete_fault_is_canonical_not_native_diagnostic(
+        tmp_path, monkeypatch, request, fixture_name, native_address):
+    subject_dir, source, run = request.getfixturevalue(fixture_name)
+    path = source / "trace/crash.address"
+    if native_address is None:
+        path.unlink()
+    else:
+        _write(path, native_address)
+    before = {str(path.relative_to(source)): path.read_bytes()
+              for path in source.rglob("*") if path.is_file()}
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["schema_version"] == 3
+    assert saved["target"] == {
+        "schema_version": 1, "oracle": "qasan-main-v2", "fault_addr": 0x401c30,
+        "poc": {"path": "input/poc/poc", "sha256": _sha(b"malicious")},
+        "representative_ids": [0],
+        "producer_identity": selector._reference(run, run / "original-identity.json")}
+    assert saved["source"]["native_crash"] == (0x400abc if native_address else None)
+    assert saved["patch_location"] == ("0x401c30" if fixture_name == "single_subject" else "0x401a82")
+    assert saved["patch_destination"] == "0x401a1f"
+    assert saved["selection"] == ("single" if fixture_name == "single_subject" else "erm")
+    assert before == {str(path.relative_to(source)): path.read_bytes()
+                      for path in source.rglob("*") if path.is_file()}
+    assert sorted(backend.observations[:2]) == sorted([
+        ("fixture.orig", saved["patch_location"], b"malicious"),
+        ("fixture.orig", saved["patch_location"], b"normal")])
+
+
+@pytest.mark.parametrize("address", ["garbage", "0", "401c30 401c31", "10000000000000000"])
+def test_nonempty_malformed_native_fault_is_not_ignored(subject, address):
+    _, source, _ = subject
+    _write(source / "trace/crash.address", address)
+    with pytest.raises(SelectionError, match="address"):
+        selector._metadata(source)
+
+
+@pytest.mark.parametrize("damage", ["absent", "normal", "conflicting", "mixed"])
+@pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
+def test_representative_rows_are_required_consistent_crash_proof_before_work(
+        tmp_path, monkeypatch, request, fixture_name, damage):
+    subject_dir, source, run = request.getfixturevalue(fixture_name)
+    location = selector._metadata(source)["location_text"].removeprefix("0x")
+    rows = [_case(1, "1_second", b"normal", exit_info="ok", location=location)]
+    if damage != "absent":
+        rows.insert(0, _case(0, "0_first", b"malicious", location=location,
+                             exit_info="ok" if damage == "normal" else "crash"))
+    if damage in ("conflicting", "mixed"):
+        _write(run / "minimized/2_duplicate", b"malicious")
+        rows.append(_case(2, "2_duplicate", b"malicious", location=location,
+                          fault="401c31", exit_info="ok" if damage == "mixed" else "crash"))
+    if damage == "absent":
+        # A different input crashing at even the native fault cannot designate the target.
+        _write(run / "minimized/2_other", b"other")
+        rows.append(_case(2, "2_other", b"other", location=location))
+    _write(run / "minimizer.sbsv", "\n".join([
+        "[minimizer] [baseline] [version 1] [baseline original]", *rows,
+        "[minimizer] [done]", ""]))
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    output = tmp_path / "not-created" / "patch"
+    with pytest.raises(SelectionError, match="representative PoC"):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.parent.exists()
+    assert not backend.observations and not backend.stages and not backend.setups
+
+
+def test_every_consistent_representative_is_reobserved_before_preparation(
+        tmp_path, monkeypatch, subject):
+    subject_dir, source, run = subject
+    _write(source / "trace/crash.address", "")
+    _write(run / "minimized/2_duplicate", b"malicious")
+    path = run / "minimizer.sbsv"
+    _write(path, path.read_text().replace("[minimizer] [done]",
+           _case(2, "2_duplicate", b"malicious") + "\n[minimizer] [done]"))
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def stage_after_originals(*args, **kwargs):
+        assert len(backend.observations) == 3
+        assert all(item[0] == "fixture.orig" for item in backend.observations)
+        return backend.stage(*args, **kwargs)
+    monkeypatch.setattr(selector, "_stage", stage_after_originals)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    assert selector.load_patch_selection(output)["target"]["representative_ids"] == [0, 2]
+
+
+@pytest.mark.parametrize("diagnostic", [
+    "==123==ERROR: QEMU-AddressSanitizer: TERM on unknown address 0x401c30\n",
+    "QEMU-AddressSanitizer: TIMEOUT\n",
+    "timeout: sending signal TERM to command fixture\n",
+])
+@pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
+def test_explicit_native_timeout_is_not_a_target_even_with_concrete_crash(
+        tmp_path, monkeypatch, request, fixture_name, diagnostic):
+    subject_dir, source, run = request.getfixturevalue(fixture_name)
+    _write(source / "trace/qasan.log", diagnostic)
+    _write(source / "trace/crash.address", "")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    output = tmp_path / "not-created" / "patch"
+    with pytest.raises(SelectionError, match="native QASAN baseline terminated or timed out"):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.parent.exists()
+    assert not backend.observations and not backend.stages and not backend.setups
+
+
+def test_unknown_weakness_with_real_concrete_crash_is_not_a_timeout(
+        tmp_path, monkeypatch, subject):
+    subject_dir, source, run = subject
+    _write(source / "weakness", "Unknown\n")
+    _write(source / "patch-format", "ERM generic\n")
+    _write(source / "trace/crash.address", "")
+    _install(monkeypatch, FakeBackend(tmp_path))
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    assert selector.load_patch_selection(output)["target"]["fault_addr"] == 0x401c30
+
+
+@pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
+@pytest.mark.parametrize("damage", ["old-schema", "missing-target", "fault", "poc", "representatives",
+                                    "producer", "missing-originals", "empty-originals", "probe",
+                                    "original-fault", "target-label", "original-target"])
+def test_saved_target_and_original_proof_are_authenticated_for_both_families(
+        tmp_path, monkeypatch, request, fixture_name, damage):
+    subject_dir, source, run = request.getfixturevalue(fixture_name)
+    _install(monkeypatch, FakeBackend(tmp_path))
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    if damage == "old-schema":
+        saved["schema_version"] = 2
+    elif damage == "missing-target":
+        del saved["target"]
+    elif damage == "fault":
+        saved["target"]["fault_addr"] += 1
+    elif damage == "poc":
+        saved["target"]["poc"]["sha256"] = _sha(b"different")
+    elif damage == "representatives":
+        saved["target"]["representative_ids"] = [1]
+    elif damage == "producer":
+        saved["target"]["producer_identity"]["sha256"] = "0" * 64
+    elif damage == "missing-originals":
+        del saved["original_evidence"]
+    else:
+        path = output / "original-evidence.json"
+        proof = json.loads(path.read_text())
+        if damage == "empty-originals":
+            proof["observations"] = []
+        elif damage == "probe":
+            proof["observations"][0]["probe"] = proof["observations"][0]["probe"].replace(
+                "[concrete-oracle qasan-main-v2]", "[concrete-oracle unknown]")
+        elif damage == "original-fault":
+            proof["observations"][0]["outcome"]["fault_addr"] += 1
+        elif damage == "target-label":
+            proof["observations"][0]["target_crash"] = False
+        else:
+            proof["target"]["fault_addr"] += 1
+        _write(path, json.dumps(proof))
+        # Rehashing attacker-controlled proof bytes must not bypass producer consistency.
+        saved["original_evidence"] = saved["artifacts"]["original-evidence.json"] = selector._reference(output, path)
+    _write(output / "patch-selection.json", json.dumps(saved))
+    with pytest.raises(SelectionError, match="saved patch selection|target proof|original.*evidence"):
+        selector.load_patch_selection(output)
+
+
+def test_adjacent_reobserved_fault_remains_numeric_drift_error_before_preparation(
+        tmp_path, monkeypatch, subject):
+    subject_dir, source, run = subject
+    _write(source / "trace/crash.address", "401c31\n")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def adjacent_fault(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if result["outcome"]["outcome"] == "crash":
+            result["outcome"]["fault_addr"] += 1
+        return result
+    monkeypatch.setattr(selector, "observe", adjacent_fault)
+    output = tmp_path / "patch"
+    with pytest.raises(SelectionError, match=r"expected 0x401c30 \(4201520\), observed 0x401c31 \(4201521\)"):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.exists() and not backend.stages and not backend.setups
 
 
 @pytest.mark.parametrize("timeout", [False, True])

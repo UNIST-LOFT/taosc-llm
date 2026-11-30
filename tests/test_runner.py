@@ -382,7 +382,7 @@ def selected_contract(tmp_path, monkeypatch):
     artifacts = {str(path.relative_to(workdir)): reference(path)
                  for path in workdir.rglob("*") if path.is_file()
                  and path.relative_to(workdir).parts[0] not in ("out", "trials")}
-    selection = {"schema_version": 2, "kind": "single-first-selection", "status": "selected",
+    selection = {"schema_version": 3, "kind": "single-first-selection", "status": "selected",
                  "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
                  "patch_location": "0x401000", "patch_destination": "0x401010",
                  "concrete_run": "out/br-gen-con", "artifacts": artifacts,

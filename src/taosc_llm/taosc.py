@@ -94,6 +94,123 @@ def _text(path: Path) -> str:
     return value.strip()
 
 
+def _e9_json(text: str) -> str:
+    """Remove E9's container trailing commas, never punctuation in strings."""
+    parts = []
+    start = 0
+    quoted = escaped = False
+    for index, character in enumerate(text):
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif character == ",":
+            following = index + 1
+            while following < len(text) and text[following] in " \t\r\n":
+                following += 1
+            preceding = index - 1
+            while preceding >= 0 and text[preceding] in " \t\r\n":
+                preceding -= 1
+            # An empty container with a comma is corrupt, not a trailing comma.
+            if (following < len(text) and text[following] in "]}"
+                    and preceding >= 0 and text[preceding] not in "[{,:"):
+                parts.append(text[start:index])
+                start = index + 1
+    if not parts:
+        return text
+    parts.append(text[start:])
+    return "".join(parts)
+
+
+def _validate_e9_metadata(path: Path) -> None:
+    """Require a complete E9Tool command stream, not merely a JSON prefix.
+
+    E9Tool's sendMessageFooter emits sequential IDs; binary starts the stream
+    and emit terminates it. The BinRadar regex reader extracts selected fields
+    but intentionally ignores other text, so it cannot validate this boundary.
+    This is structural build evidence, not proof of binary/metadata equivalence
+    or of the selected repair's behavior.
+    """
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate E9 field: {key}")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError(f"invalid E9 number: {value}")
+
+    def number(value):
+        if type(value) is int:
+            return value
+        if isinstance(value, str) and re.fullmatch(r"(?:0x[0-9a-fA-F]+|[0-9]+)", value):
+            return int(value, 16 if value.startswith("0x") else 10)
+        raise ValueError("invalid E9 numeric field")
+
+    text = _e9_json(path.read_text(encoding="utf-8"))
+    decoder = json.JSONDecoder(object_pairs_hook=object_pairs, parse_constant=invalid_constant)
+    required = {"binary": ("filename", "mode"), "options": ("argv",),
+                "reserve": ("address",), "trampoline": ("name", "template"),
+                "instruction": ("address", "length", "offset"),
+                "patch": ("trampoline", "offset"), "emit": ("filename", "format")}
+    offset = count = 0
+    instructions = set()
+    patched = emitted = False
+    while offset < len(text):
+        if text[offset] in " \t\r\n":
+            offset += 1
+            continue
+        message, offset = decoder.raw_decode(text, offset)
+        if (not isinstance(message, dict)
+                or set(message) != {"jsonrpc", "method", "params", "id"}
+                or message["jsonrpc"] != "2.0"
+                or type(message["id"]) is not int or message["id"] != count):
+            raise ValueError("invalid E9 command envelope or sequence")
+        method, params = message["method"], message["params"]
+        if (not isinstance(method, str) or method not in required
+                or not isinstance(params, dict) or not all(key in params for key in required[method])):
+            raise ValueError("invalid E9 method or parameters")
+        if emitted or (method == "binary") != (count == 0):
+            raise ValueError("E9 stream must start with binary and end with emit")
+        if method in {"binary", "emit"}:
+            if not isinstance(params["filename"], str) or not params["filename"]:
+                raise ValueError("missing E9 binary filename")
+            if method == "binary" and params["mode"] not in {"elf.exe", "elf.dso", "pe.exe", "pe.dll"}:
+                raise ValueError("invalid E9 binary mode")
+        if method in {"instruction", "patch"}:
+            instruction_offset = number(params["offset"])
+            if instruction_offset < 0:
+                raise ValueError("invalid E9 instruction offset")
+            if method == "instruction":
+                if not 0 <= number(params["address"]) < 2**64:
+                    raise ValueError("invalid E9 instruction address")
+                if type(params["length"]) is not int or not 1 <= params["length"] <= 15:
+                    raise ValueError("invalid E9 instruction length")
+                instructions.add(instruction_offset)
+            else:
+                if instruction_offset not in instructions:
+                    raise ValueError("E9 patch lacks a preceding instruction")
+                if not isinstance(params["trampoline"], (str, list)) or not params["trampoline"]:
+                    raise ValueError("missing E9 patch trampoline")
+                if "metadata" in params and not isinstance(params["metadata"], dict):
+                    raise ValueError("invalid E9 patch metadata")
+                patched = True
+        if method == "emit":
+            if params["format"] != "binary" or not patched:
+                raise ValueError("E9 stream has no patched binary emission")
+            emitted = True
+        count += 1
+    if not emitted:
+        raise ValueError("incomplete E9 stream: missing final emit")
+
+
 def _address(value: str, *, zero: bool = False) -> str:
     if not isinstance(value, str) or not re.fullmatch(r"(?:0x)?[0-9a-fA-F]+", value):
         raise TaoscError("invalid stage address")
@@ -241,10 +358,9 @@ def stage(workdir: Path, format_text: str, location: str, destination: str,
                     raise TaoscError(f"upstream Taosc guard incomplete outputs (status {guard_status}): "
                                      f"{error}; {diagnostic()}") from error
                 try:
-                    with (workdir / f"{binary}.brpatched.json").open() as stream:
-                        json.load(stream)
-                except (OSError, ValueError, TypeError) as error:
-                    raise TaoscError("upstream Taosc emitted invalid E9 JSON") from error
+                    _validate_e9_metadata(workdir / f"{binary}.brpatched.json")
+                except (OSError, ValueError, TypeError, RecursionError) as error:
+                    raise TaoscError(f"upstream Taosc emitted invalid E9 JSON stream: {error}") from error
             else:
                 if cwe805:
                     shell(_ALLOCATOR, str(allocator_helpers))
