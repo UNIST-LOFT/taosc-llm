@@ -107,8 +107,8 @@ cases; it does not test a repair. It cannot be combined with `--offline` or
 `--case`. For predicate evaluation, repeat `--case system:ID` or
 `--case function:ID` to select prepared cases. `--cache-dir` selects private
 host-owned cache storage; the default is `~/.cache/taosc-llm`. A relative cache
-directory is resolved before each worker starts, because the sandbox launcher
-runs with the scratch directory as its cwd. Producer files are never modified.
+directory is resolved before each worker starts, because native work runs with
+private scratch as its cwd. Producer files are never modified.
 
 Reuse requires a complete, identity-bound capture, a valid evaluator mirror of
 its recorded descriptor, and an **equal full ordered branch vector** for the
@@ -323,7 +323,7 @@ is bounded by the persistent search timeout and existing native per-child caps.
 The evaluation-count cap still charges baseline/candidate operations before
 admission and persists across interruption. In-flight evaluation drains under
 existing per-execution limits. Finalization is separate from search admission,
-remains cancellable under native limits, and may finish after the search deadline;
+remains cancellable under host wall deadlines, and may finish after the search deadline;
 it does not reset spent search time. A time/evaluation-budget stop selects the
 already evaluated best-result archive after reauthenticating its exact program
 and evaluation; it does not commit a working draft or admit new evaluation.
@@ -393,8 +393,9 @@ uv run --project utils/taosc-llm taosc-llm \
 ```
 
 `python -m taosc_llm` is the synthesis CLI. Manual mode loads no provider and
-makes no model request; it uses the same mandatory native isolation and
-candidate-owned outputs as model mode. There is no manual unsandboxed CLI switch.
+makes no model request; it uses the same direct native execution and
+candidate-owned outputs as model mode. Execution/evidence controls remain the
+same in both modes; outer deployment isolation is the caller's responsibility.
 Both paths publish and evaluate the family-specific candidate on the frozen `.brcached`. Generic predicates
 are signed-i64 register expressions: **nonzero means jump to the selected repair
 destination**. The family parser lowers the safe condition `(expression) == 0` through
@@ -887,7 +888,7 @@ Per-observation QASAN deadlines default to six times the slowest
 `[testcase] [try]`→`[original-result]` interval recorded by the authenticated
 concrete producer, rounded up to a minute with a 180-second floor and one-hour
 cap; `--observation-timeout SECONDS` overrides it. This covers selector
-concurrency and sandbox overhead without adopting the producer's unrelated
+concurrency and observation overhead without adopting the producer's unrelated
 census cap. A timeout remains an operational error and publishes nothing.
 
 `taosc-llm-patch` is the installed `python -m taosc_llm.patch` equivalent. It
@@ -1189,21 +1190,29 @@ starting or replacing producers.
 
 ## Native isolation and harmless fixture
 
-Native and QASAN workers use the sandbox launcher shipped in the `binradar`
-package through `binradar.paths.OBSERVATION_SANDBOX_SCRIPT`; install the matching
-BinRadar package rather than supplying a taosc-llm checkout resource. See the
-[shared resource contract](../../agent-docs/BINRADAR.md#native-tool-and-resource-paths).
+Native builds, fixture runs, concrete QASAN execution and Single-selector
+observations launch directly under the caller's permissions, including the
+caller's inherited resource limits. taosc-llm does not use a sandbox launcher,
+install Landlock/seccomp rules, restrict filesystem/network
+access or inject CPU, file-size, open-file or core-dump limits. The outer Docker
+deployment owns filesystem, network and resource isolation; the code neither
+detects nor enforces container use. BinRadar
+[observation planning](../../agent-docs/BINRADAR.md#native-tool-and-resource-paths)
+also launches native tools directly.
 
-Native builds and execution require Linux x86-64 Landlock + seccomp, private
-writable scratch, bounded resources and no networking. Isolation failure is
-fatal: no unsandboxed fallback. Credentials use a separate inherited pipe to
-Node, not prompts, protocol journals, argv or native-worker environments. The
-bridge's known-key protocol checks remain enabled. Private native Pi captures and
-raw error artifacts may nevertheless retain provider/SDK-echoed keys unredacted;
-that diagnostic retention does not grant model/tool or native-worker access.
-QASAN admits only its own `/proc/PID/maps` and `/proc/sys/vm/mmap_min_addr`;
-`environ`, `mem`, other proc entries and private files remain denied. System trees
-remain readable; Landlock ABI 1 does not hide all path metadata. This is not a VM.
+Private working copies/cwd, copied artifact/input hashes and provenance,
+allowlisted environments, exact QASAN preload checks, host wall deadlines and
+process cleanup remain required. These are execution/evidence controls, not a
+security sandbox: native code can access files and networks allowed to its caller.
+Private input paths still differ from producer paths. Concrete execution cache
+identity includes `execution.py` bytes, so this cutover changes those cache keys;
+it does not repair or relabel historical outcomes.
+
+Credentials still use a separate inherited pipe to Node, not prompts, protocol
+journals, argv or native-worker environments. The bridge's known-key protocol
+checks remain enabled. Private native Pi captures and raw error artifacts may
+nevertheless retain provider/SDK-echoed keys unredacted; diagnostic retention and
+provider/Pi tool isolation are unchanged.
 
 For checkout development install the pinned SDK once (Node >=22.19):
 

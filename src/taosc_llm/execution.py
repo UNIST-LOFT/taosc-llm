@@ -1,12 +1,10 @@
-"""Private, fail-closed concrete execution using BinRadar's QASAN protocol."""
+"""Private concrete execution using BinRadar's QASAN protocol inside the caller's container."""
 from __future__ import annotations
 
 import hashlib
-import math
 import os
 from pathlib import Path
 import shutil
-import sys
 import tempfile
 
 from binradar import paths, observation_plan
@@ -17,7 +15,7 @@ from binradar.binradar_taosc_predicates import (
     validate_predicate_observations,
 )
 
-from .native import _SYSTEM_READ, native_environment
+from .native import native_environment
 
 
 def sha256(path: Path) -> str:
@@ -36,18 +34,12 @@ class _PrivateRunner(verifier.BinRadarQemuRunner):
     def get_qemu_stacktrace_command_for_binary(self, binary, input_file, patch_func_entry=0):
         command = super().get_qemu_stacktrace_command_for_binary(binary, input_file, patch_func_entry)
         command[0] = str(Path(command[0]).resolve())
-        # QEMU's get_libqasan_path selects this sibling before its compiled
-        # fallback. access(X_OK) can succeed under Landlock while the guest
-        # loader's later open is denied, silently dropping all preload hooks.
+        # QEMU selects this sibling before its compiled fallback. Require the
+        # same preload whose bytes participate in concrete cache identity.
         library = Path(command[0]).with_name('libqasan.so')
         if not library.is_file() or not os.access(library, os.R_OK | os.X_OK):
             raise ExecutionUnavailable('qasan-library-unavailable')
-        launcher = paths.OBSERVATION_SANDBOX_SCRIPT
-        argv = [sys.executable, '-I', '-S', launcher, '--scratch', self.dir,
-                '--qemu-self-maps', '--timeout', str(max(1, math.ceil(self.exec_timeout)))]
-        for root in (*_SYSTEM_READ, command[0], library):
-            argv.extend(('--read', str(root)))
-        return [*argv, '--', *command]
+        return command
 
 
 def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=False) -> dict:
@@ -57,9 +49,8 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
     The ordinary collector's empty-manifest fallback is deliberately not used.
     """
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # The launcher resolves --scratch relative to its own cwd, which Popen sets
-    # to that same scratch. A relative cache directory would therefore be
-    # prefixed twice and fail as an unavailable execution rather than run.
+    # Commands and copied inputs must remain valid after Popen changes cwd
+    # into the worker, even when the caller supplied a relative cache path.
     directory = directory.resolve()
     with tempfile.TemporaryDirectory(prefix='execution-', dir=directory) as temporary:
         scratch = Path(temporary)
@@ -182,7 +173,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
 
 
 def execute_capture(dataset, case: dict, descriptor: str, directory: Path) -> dict:
-    """Collect explicit-descriptor cached states in an isolated owned worker."""
+    """Collect explicit-descriptor cached states in a private owned worker."""
     parsed = parse_predicate_descriptor(descriptor)
     validate_predicate_observations(parsed, dataset.observation_binding()["count"])
     if descriptor != "p0" and isinstance(parsed, str) == (dataset.patch_format == "ERM CWE-805"):

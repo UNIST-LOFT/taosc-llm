@@ -343,7 +343,7 @@ def _observation_budget(run: Path) -> float:
 
     Minimizer timestamps are operational hints, not part of the authenticated
     case identity (which binds IDs, bytes, outcomes and faults). Six times the
-    slowest recorded case absorbs selector concurrency and sandbox overhead;
+    slowest recorded case absorbs selector concurrency and worker startup;
     the floor avoids a tight deadline on fast subjects and the cap bounds a
     genuinely hung input.
     """

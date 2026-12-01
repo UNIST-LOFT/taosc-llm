@@ -170,8 +170,7 @@ def verify_fixture(directory: Path, result: dict) -> dict:
                      ("cached-candidate", binary, candidate["activation"], repaired))
             for mode, executable, activation, expected in modes:
                 actual = run_native([str(executable), str(value)], scratch, timeout=5, check=False,
-                                    extra_env=activation,
-                                    self_signals=True).returncode
+                                    extra_env=activation).returncode
                 cases.append({"partition": partition, "input": str(value), "mode": mode,
                               "expected_returncode": expected, "actual_returncode": actual,
                               "passed": actual == expected})

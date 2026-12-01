@@ -296,7 +296,6 @@ def concrete_outcome(probe):
 
 
 @pytest.mark.parametrize('stderr,status,reason', [
-    (b'native isolation failed: RuntimeError\n', 125, 'native-isolation'),
     (b'libqasan.so cannot be preloaded\n' + _control(), 0, 'qasan-preload'),
     (b'', 0, 'qasan-outcome'),
     (b'[patch-info] [set true] [location 0x10]\n[exit] [result ok]\n', 0, 'qasan-outcome'),
@@ -324,6 +323,51 @@ def test_standalone_faults_use_their_exact_instruction_map(monkeypatch):
     assert runner.concrete_fault_identity(0x1200, '/private/fixture.patched') == (0x1200, 'unavailable')
     assert runner.concrete_fault_identity(0x10, '/private/fixture.patched') == (0x10, 'native')
     assert runner.concrete_fault_identity(0x1100, '/private/fixture.orig') == (0x1100, 'native')
+
+
+def test_real_qasan_sparse_file_write_reaches_site(tmp_path):
+    """A harmless sparse write must not acquire a worker-only file-size cap."""
+    import resource
+    from elftools.elf.elffile import ELFFile
+    from binradar import paths
+
+    gcc = shutil.which('gcc')
+    qemu = Path(paths.QASAN_QEMU_BIN)
+    if gcc is None or not qemu.is_file() or not qemu.with_name('libqasan.so').is_file():
+        pytest.skip('sparse-file observation requires gcc and QASAN with its sibling library')
+    limit = resource.getrlimit(resource.RLIMIT_FSIZE)[0]
+    if limit != resource.RLIM_INFINITY and limit < (2 << 30) + 1:
+        pytest.skip('outer runtime already restricts sparse file size')
+    source = tmp_path / 'sparse.c'
+    source.write_text(r'''
+#include <stdio.h>
+#include <sys/types.h>
+int main(void) {
+    FILE *file = tmpfile();
+    if (!file) return 90;
+    if (fseeko(file, (off_t)2 << 30, SEEK_SET) != 0) return 91;
+    if (fputc('x', file) == EOF || fflush(file) != 0) return 92;
+    __asm__ volatile(".globl fixture_sparse_done\nfixture_sparse_done:\n");
+    fclose(file);
+    return 0;
+}
+''')
+    work = tmp_path / 'source'
+    work.mkdir()
+    binary = work / 'fixture.orig'
+    subprocess.run([gcc, '-O0', '-g0', '-no-pie', str(source), '-o', str(binary)],
+                   check=True, capture_output=True, timeout=10)
+    with binary.open('rb') as stream:
+        location = ELFFile(stream).get_section_by_name('.symtab').get_symbol_by_name(
+            'fixture_sparse_done')[0]['st_value']
+    input_file = tmp_path / 'input'
+    input_file.write_bytes(b'harmless')
+    settings = {'BINARY': 'fixture', 'TEST_CMD': '@@', 'PATCH_LOC': f'0x{location:x}',
+                'BINRADAR_QEMU_EXEC_TIMEOUT': '5'}
+    result = observation.observe(work, settings, input_file, artifact='fixture.orig',
+                                 directory=tmp_path / 'scratch')
+    assert result['outcome']['outcome'] == 'normal'
+    assert result['patch_hits'] == 1
 
 
 DIVISION_FIXTURE = r'''

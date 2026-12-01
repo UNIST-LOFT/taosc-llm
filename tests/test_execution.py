@@ -121,7 +121,7 @@ def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, 
 
 
 def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
-    """The launcher cwd is the scratch dir; a relative --scratch used to double."""
+    """Worker inputs must stay valid when the child changes into its scratch."""
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
     seen = []
@@ -148,8 +148,7 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = execution.execute_capture(dataset, case, 'p0', Path('relative-cache'))
     assert result['complete']
-    # The worker must be rooted at the resolved absolute cache path, not a path
-    # that the launcher would re-resolve relative to that same directory.
+    # The child cwd must not reinterpret a relative cache path a second time.
     assert seen and seen[0].is_absolute()
     assert (tmp_path / 'relative-cache') in seen[0].parents
 
@@ -176,26 +175,6 @@ def test_changed_private_copy_never_reaches_runner(tmp_path, monkeypatch, change
         execution.execute_capture(dataset, case, 'p0', tmp_path / 'owned')
     assert dataset.artifact('fixture.orig').read_bytes() == b'harmless'
     assert (tmp_path / 'input').read_bytes() == b'input'
-
-
-def test_private_qasan_command_always_uses_fail_closed_launcher(tmp_path, monkeypatch):
-    runtime = tmp_path / 'host-runtime'
-    runtime.mkdir()
-    qemu = runtime / 'afl-qemu-trace'
-    qemu.write_bytes(b'host tracer')
-    library = runtime / 'libqasan.so'
-    library.write_bytes(b'host preload')
-    library.chmod(0o500)
-    monkeypatch.setattr(execution.paths, 'QASAN_QEMU_BIN', str(qemu))
-    runner = execution._PrivateRunner(str(tmp_path), 'fixture', '@@', '0x10')
-    command = runner.get_qemu_stacktrace_command_for_binary(str(tmp_path / 'fixture.brcached'), str(tmp_path / 'input'))
-    assert command[1:3] == ['-I', '-S']
-    assert command[command.index('--scratch') + 1] == str(tmp_path)
-    assert '--asan' in command
-    reads = [command[index + 1] for index, value in enumerate(command) if value == '--read']
-    assert str(qemu) in reads
-    assert str(library) in reads
-    assert str(runtime) not in reads  # Never expose the whole checkout directory.
 
 
 @pytest.mark.parametrize('present', [False, True])

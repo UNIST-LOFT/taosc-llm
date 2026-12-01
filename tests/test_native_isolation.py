@@ -1,110 +1,108 @@
-"""Real syscall boundaries on a harmless program, without model credentials."""
+"""Harmless native execution under container permissions and inherited limits."""
 
 import json
-import shutil
+import resource
 import signal
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from taosc_llm.native import run_native
 
-PROBE = r'''
-#include <errno.h>
-#include <fcntl.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/socket.h>
-#include <unistd.h>
-int main(int argc, char **argv) {
-    if (argc != 2) return 90;
-    int secret = open(argv[1], O_RDONLY);
-    int proc = open("/proc/self/environ", O_RDONLY);
-    int network = socket(AF_INET, SOCK_STREAM, 0);
-    int truncated = truncate(argv[1], 0);
-    FILE *allowed = fopen("allowed.txt", "w");
-    if (allowed) { fputs("permitted scratch write", allowed); fclose(allowed); }
-    printf("{\"private_denied\":%s,\"proc_denied\":%s,\"network_denied\":%s,"
-           "\"truncate_denied\":%s,\"scratch_written\":%s,\"credential_absent\":%s}\n",
-           secret == -1 ? "true":"false", proc == -1 ? "true":"false",
-           network == -1 ? "true":"false", truncated == -1 ? "true":"false",
-           allowed ? "true":"false", getenv("OPENAI_API_KEY") ? "false":"true");
-    return 0;
-}
-'''
 
-
-def test_native_private_files_network_and_credentials_are_inaccessible(tmp_path, monkeypatch):
-    gcc = shutil.which("gcc")
-    if gcc is None:
-        pytest.skip("native isolation probe requires gcc")
+def test_native_can_access_synthetic_file_outside_scratch(tmp_path):
     scratch = tmp_path / "scratch"
     scratch.mkdir()
-    source = scratch / "probe.c"
-    source.write_text(PROBE)
-    binary = scratch / "probe"
-    secret = tmp_path / "private.txt"
-    secret.write_text("private fixture value")
-    monkeypatch.setenv("OPENAI_API_KEY", "never-pass-to-native-child")
-    run_native([gcc, str(source), "-o", str(binary)], scratch)
-    result = run_native([str(binary), str(secret)], scratch, timeout=5)
-    assert json.loads(result.stdout) == {
-        "private_denied": True, "proc_denied": True, "network_denied": True,
-        "truncate_denied": True, "scratch_written": True, "credential_absent": True,
-    }
-    assert secret.read_text() == "private fixture value"
-    assert (scratch / "allowed.txt").read_text() == "permitted scratch write"
+    external = tmp_path / "synthetic.txt"
+    external.write_text("synthetic fixture value")
+    result = run_native([
+        sys.executable, "-I", "-S", "-c",
+        "from pathlib import Path; import sys; "
+        "path = Path(sys.argv[1]); print(path.read_text()); "
+        "path.write_text('updated fixture value')",
+        str(external),
+    ], scratch, timeout=5)
+    assert result.stdout == b"synthetic fixture value\n"
+    assert external.read_text() == "updated fixture value"
 
 
-def test_self_abort_preserves_signal_without_signaling_peers(tmp_path):
-    gcc = shutil.which("gcc")
-    if gcc is None:
-        pytest.skip("native signal probe requires gcc")
-    source = tmp_path / "signals.c"
-    source.write_text(r'''
-#include <errno.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/syscall.h>
-#include <sys/wait.h>
-#include <unistd.h>
-static int creation_denied(long number) {
-    long result = syscall(number, SIGCHLD, 0, 0, 0, 0);
-    if (result == 0) _exit(0);
-    if (result > 0) { waitpid(result, NULL, 0); return 0; }
-    return errno == EPERM;
-}
-int main(int argc, char **argv) {
-    if (argc == 2 && argv[1][0] == 'a') abort();
-    if (argc == 2) {
-        int denied = syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), 0) == -1 && errno == EPERM;
-        printf("{\"self_denied\":%d}\n", denied);
-        return 0;
-    }
-    pid_t self = getpid(), peer = getppid();
-    int self_allowed = syscall(SYS_tgkill, self, syscall(SYS_gettid), 0) == 0;
-    int peer_denied = syscall(SYS_tgkill, peer, peer, 0) == -1 && errno == EPERM;
-    int foreign_tid_denied = syscall(SYS_tgkill, self, peer, 0) == -1 && errno == ESRCH;
-    int kill_denied = kill(peer, 0) == -1 && errno == EPERM;
-    int tkill_denied = syscall(SYS_tkill, peer, 0) == -1 && errno == EPERM;
-    printf("{\"self_allowed\":%d,\"peer_denied\":%d,\"foreign_tid_denied\":%d,"
-           "\"kill_denied\":%d,\"tkill_denied\":%d,\"fork_denied\":%d,"
-           "\"vfork_denied\":%d,\"clone_denied\":%d,\"clone3_denied\":%d}\n",
-           self_allowed, peer_denied, foreign_tid_denied, kill_denied, tkill_denied,
-           creation_denied(SYS_fork), creation_denied(SYS_vfork),
-           creation_denied(SYS_clone), creation_denied(SYS_clone3));
-    return 0;
-}
-''')
-    binary = tmp_path / "signals"
-    run_native([gcc, str(source), "-o", str(binary)], tmp_path)
-    default = run_native([str(binary), "policy"], tmp_path, timeout=5)
-    assert json.loads(default.stdout) == {"self_denied": 1}
-    result = run_native([str(binary)], tmp_path, timeout=5, self_signals=True)
-    assert json.loads(result.stdout) == {
-        "self_allowed": 1, "peer_denied": 1, "foreign_tid_denied": 1,
-        "kill_denied": 1, "tkill_denied": 1, "fork_denied": 1,
-        "vfork_denied": 1, "clone_denied": 1, "clone3_denied": 1,
-    }
-    aborted = run_native([str(binary), "abort"], tmp_path, timeout=5, check=False,
-                         self_signals=True)
+def test_native_credentials_are_absent_and_home_is_private(tmp_path, monkeypatch):
+    credentials = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY")
+    for name in credentials:
+        monkeypatch.setenv(name, "never-pass-to-native-child")
+    monkeypatch.setenv("HOME", str(tmp_path / "ambient-home"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "ambient-tmp"))
+    result = run_native([
+        sys.executable, "-I", "-S", "-c",
+        "import json, os, sys; "
+        "print(json.dumps({'credentials': [os.getenv(name) for name in sys.argv[1:]], "
+        "'home': os.environ['HOME'], 'tmpdir': os.environ['TMPDIR'], "
+        "'cwd': os.getcwd(), 'private_exists': os.path.isdir(os.environ['HOME'])}))",
+        *credentials,
+    ], tmp_path, timeout=5)
+    observed = json.loads(result.stdout)
+    assert observed["credentials"] == [None] * len(credentials)
+    private = Path(observed["home"])
+    assert private.parent == tmp_path.resolve()
+    assert private.name.startswith(".native-")
+    assert observed["tmpdir"] == str(private)
+    assert observed["cwd"] == str(tmp_path.resolve())
+    assert observed["private_exists"]
+    assert not private.exists()
+
+
+def test_native_inherits_resource_limits(tmp_path):
+    names = ("RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_FSIZE", "RLIMIT_NOFILE",
+             "RLIMIT_NPROC", "RLIMIT_CORE", "RLIMIT_STACK")
+    expected = {name: list(resource.getrlimit(getattr(resource, name))) for name in names}
+    result = run_native([
+        sys.executable, "-I", "-S", "-c",
+        "import json, resource, sys; "
+        "print(json.dumps({name: resource.getrlimit(getattr(resource, name)) "
+        "for name in sys.argv[1:]}))",
+        *names,
+    ], tmp_path, timeout=5)
+    assert json.loads(result.stdout) == expected
+
+
+def test_native_sparse_write_beyond_former_one_gib_limit(tmp_path):
+    inherited = resource.getrlimit(resource.RLIMIT_FSIZE)
+    if inherited[0] != resource.RLIM_INFINITY:
+        pytest.skip(f"sparse write requires inherited unlimited RLIMIT_FSIZE, got {inherited}")
+    offset = (1 << 30) + 4096
+    result = run_native([
+        sys.executable, "-I", "-S", "-c",
+        "import os, sys; "
+        "file = open('sparse.bin', 'wb'); file.seek(int(sys.argv[1])); "
+        "file.write(b'x'); file.close(); print(os.stat('sparse.bin').st_size)",
+        str(offset),
+    ], tmp_path, timeout=5)
+    assert int(result.stdout) == offset + 1
+    assert (tmp_path / "sparse.bin").stat().st_size == offset + 1
+
+
+def test_native_abort_preserves_sigabrt(tmp_path):
+    aborted = run_native([
+        sys.executable, "-I", "-S", "-c",
+        "import os, resource; resource.setrlimit(resource.RLIMIT_CORE, (0, 0)); os.abort()",
+    ], tmp_path, timeout=5, check=False)
     assert aborted.returncode == -signal.SIGABRT
+
+
+@pytest.mark.parametrize("check", [False, True])
+def test_native_exit_125_is_an_ordinary_command_status(tmp_path, check):
+    command = [
+        sys.executable, "-I", "-S", "-c",
+        "import sys; print('native stdout'); "
+        "print('native stderr', file=sys.stderr); sys.exit(125)",
+    ]
+    if check:
+        with pytest.raises(subprocess.CalledProcessError) as raised:
+            run_native(command, tmp_path, timeout=5)
+        result = raised.value
+    else:
+        result = run_native(command, tmp_path, timeout=5, check=False)
+    assert result.returncode == 125
+    assert result.stdout == b"native stdout\n"
+    assert result.stderr == b"native stderr\n"

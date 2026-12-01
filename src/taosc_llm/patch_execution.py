@@ -1,4 +1,4 @@
-"""Actual, isolated QASAN observations of originals and fixed Single artifacts.
+"""Actual QASAN observations of private original and fixed Single artifact copies.
 
 The compatibility tracer writes control records to stderr, not stdout. Its guest
 exit syscalls preserve the guest's low-byte exit status; a nonzero *normal* exit
@@ -54,19 +54,12 @@ def _metadata(work: Path, artifact: str, original: str, location: int,
     """Extract identities from this exact binary/JSON pair under a finite cap.
 
     The ordinary extractor invokes objdump without a timeout. Keep it in an
-    owned sandboxed process; never let it modify producer sidecars or inherit
-    Python/provider configuration. Only the three trusted runtime packages are
-    exposed, not their enclosing checkout or the source workdir.
+    owned process with private sidecars and no inherited Python/provider
+    configuration. Explicit package roots support source-checkout imports.
     """
     packages = [Path(module.__file__).resolve().parent
                 for module in (binradar_setup, sbsv, elftools)]
     roots = list(dict.fromkeys(str(p.parent) for p in packages))
-    # A venv interpreter reads <prefix>/pyvenv.cfg during site initialization,
-    # before our explicit sys.path insertion. Landlock must admit that file or
-    # every fixed-artifact observation fails before metadata extraction.
-    for prefix in (sys.prefix, sys.base_prefix):
-        if prefix and prefix not in roots:
-            roots.append(prefix)
     code = (
         'import sys; from pathlib import Path; '
         f'sys.path[:0] = {roots!r}; '
@@ -77,8 +70,7 @@ def _metadata(work: Path, artifact: str, original: str, location: int,
         '[m.exclude_ranges_str(), m.relocated_calls_str()]))'
     )
     run_native([sys.executable, '-I', '-c', code], work,
-               timeout=max(1, math.ceil(timeout)),
-               readable=tuple(Path(root) for root in roots))
+               timeout=max(1, math.ceil(timeout)))
     ranges, calls = json.loads((work / '.observation-e9.json').read_text())
     return ranges, calls.split(',') if calls else []
 
@@ -137,14 +129,12 @@ def _capture(runner, artifact: str, patch_id: int, environment: dict,
         if len(stderr) > _DIAGNOSTIC_LIMIT or len(text) > _DIAGNOSTIC_LIMIT:
             raise ExecutionUnavailable('observation-diagnostic-limit')
         diagnostics = stderr.decode('utf-8', errors='replace')
-        if 'native isolation failed:' in diagnostics:
-            raise ExecutionUnavailable('native-isolation-unavailable')
         if any('libqasan.so' in line and 'cannot be preloaded' in line
                for line in diagnostics.splitlines()):
             raise ExecutionUnavailable('qasan-preload-unavailable')
-        # A host signal is not an acknowledged guest outcome. The wrapper emits
-        # guest crashes as control rows then exits normally; guest exit(125),
-        # unlike a launcher failure, has an authenticated end acknowledgment.
+        # A host signal is not an acknowledged guest outcome. QEMU emits
+        # guest crashes as control rows then exits normally; every guest exit
+        # status, including 125, requires an authenticated end acknowledgment.
         if status < 0:
             raise ExecutionUnavailable(f'wrapper-terminated-by-signal: {-status}')
         probe = verifier.BinRadarProbeResult.from_log(diagnostics)
@@ -178,7 +168,7 @@ def _branches(text: bytes, patch_id: int, hits: int) -> list[int] | None:
 
 def observe(workdir: Path, environment: dict, input_path: Path, *, artifact: str,
             directory: Path, patch_id: int = 0) -> dict:
-    """Observe an immutable original or fixed artifact in a private sandbox.
+    """Observe an immutable original or fixed artifact in a private working copy.
 
     ``environment`` supplies BINARY, TEST_CMD, PATCH_LOC and an optional finite
     BINRADAR_QEMU_EXEC_TIMEOUT (default 60s). No environment entry is inherited
