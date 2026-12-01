@@ -529,10 +529,14 @@ def test_negative_jobs_is_usage_error():
     assert raised.value.code == 2
 
 
-def selected_single(root, *, schema_version=3):
+def selected_single(root, *, schema_version=4, observations=None):
     root.mkdir(parents=True)
     (root / "fixture.brpatched").write_bytes(b"fixed selected artifact")
-    (root / "evaluation.json").write_text('{"status":"accepted","cases":[]}')
+    report = {"schema_version": 2 if schema_version == 4 else 1,
+              "status": "accepted", "observations": observations or []}
+    if schema_version == 4:
+        report["acceptance_policy"] = "target-normal-v1"
+    save(root / "evaluation.json", report)
     (root / "patch-format").write_text("Single CWE-617")
     def reference(name):
         return {"path": name, "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
@@ -541,6 +545,8 @@ def selected_single(root, *, schema_version=3):
                 "patch_location": "0x401000", "patch_destination": "0x401010",
                 "evaluation": reference("evaluation.json"), "verified": False,
                 "binradar_verification": "not_run"}
+    if schema_version == 4:
+        selected["acceptance_policy"] = "target-normal-v1"
     selected["publication"] = {"kind": "single-patch", "status": "published",
                                "artifact": reference("fixture.brpatched"),
                                "verified": False, "binradar_verification": "not_run"}
@@ -548,7 +554,7 @@ def selected_single(root, *, schema_version=3):
     return selected
 
 
-@pytest.mark.parametrize("schema_version", [2, 3])
+@pytest.mark.parametrize("schema_version", [2, 3, 4])
 @pytest.mark.parametrize("lifecycle,status,verified,final", [
     ("finished", "verified", True, True), ("finished", "rejected", False, True),
     ("finished", "unavailable", False, True), ("failed", "failed", False, False),
@@ -627,6 +633,65 @@ def test_selected_single_without_runner_is_not_an_unsupported_or_verified_run(tm
     assert main(["--exp", str(exp), "--workdir", "workdir-patch", "--mode", "single",
                  "--format", "json", "--output", str(output)]) == 0
     assert json.loads(output.read_text())["rows"] == [row]
+
+
+def test_current_single_diagnostics_do_not_invent_observed_metrics(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("saved reporting must not authenticate runtime inputs or execute targets")
+    monkeypatch.setattr("taosc_llm.patch.load_patch_selection", forbidden)
+    monkeypatch.setattr("taosc_llm.patch.observe", forbidden)
+    monkeypatch.setattr("taosc_llm.dataset.load_dataset", forbidden)
+    root = tmp_path / "selected"
+    observations = [
+        {"id": 1, "scope": "target", "status": "repaired",
+         "candidate": {"outcome": "normal", "branches": [1]}},
+        {"id": 2, "scope": "normal", "status": "preserved",
+         "candidate": {"outcome": "normal"}},
+        {"id": 3, "scope": "other-crash", "status": "diagnostic",
+         "candidate": {"outcome": "crash", "fault_addr": 123}},
+        {"id": 4, "scope": "other-crash", "status": "unavailable",
+         "reason": "timeout", "candidate": None},
+    ]
+    selected_single(root, observations=observations)
+    before = {path.name: path.read_bytes() for path in root.iterdir()}
+    row = collect(root)
+    assert row["collection_error"] is None
+    assert row["publication_status"] == "published"
+    assert row["verified"] is False and row["binradar_verification"] == "not_run"
+    assert row["final_admission"] == "fixed-artifact" and row["final_observed"] is False
+    # Fixed native artifacts are not predicate evaluations; do not fabricate
+    # neutral captures or turn diagnostic/unknown observations into successes.
+    assert row["target_status"] == "not_observed"
+    for field in ("candidate_total", "candidate_known", "candidate_normal", "target_fixed",
+                  "branch_comparable", "branch_regressions"):
+        assert row[field] is None
+    assert json.loads((root / "evaluation.json").read_text())["observations"] == observations
+    assert before == {path.name: path.read_bytes() for path in root.iterdir()}
+
+
+def test_current_erm_selection_reports_saved_candidate_without_runtime_authentication(tmp_path, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("saved reporting must not reload datasets or rerank selections")
+    monkeypatch.setattr("taosc_llm.patch.load_patch_selection", forbidden)
+    monkeypatch.setattr("taosc_llm.dataset.load_dataset", forbidden)
+    root = provider(tmp_path / "run", selected=2,
+                    cases=[case(), case(1, outcome="unknown", baseline="normal")])
+    path = root / "run.json"
+    record = json.loads(path.read_text())
+    record["patch_selection"] = {
+        "schema_version": 4, "kind": "single-first-selection", "status": "selected",
+        "selection": "erm", "acceptance_policy": "target-normal-v1",
+        "patch_format": "ERM generic", "concrete_run": "unavailable-archived-run",
+    }
+    save(path, record)
+    before = path.read_bytes()
+    row = collect(root)
+    assert row["collection_error"] is None
+    assert row["mode"] == "provider" and row["selected_round"] == 2
+    assert row["candidate_known"] == row["candidate_unknown"] == 1
+    assert row["candidate_normal"] == row["target_fixed"] == 1
+    assert row["verified"] is False and row["binradar_verification"] == "not_run"
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize("name", ["fixture.brpatched", "evaluation.json"])

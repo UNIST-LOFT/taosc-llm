@@ -85,7 +85,7 @@ observations. Do not invent runtime states or substitute caller-written evidence
 JSON. See the [evidence contract](../../agent-docs/taosc-llm/PROMPTS_AND_EVIDENCE.md)
 for capture identities and the system/function domain distinction.
 
-Setup publishes a schema-2 dataset containing `manifest.json`, `cases.jsonl`,
+Setup publishes a schema-3 dataset containing `manifest.json`, `cases.jsonl`,
 frozen workdir artifacts, input bytes, source records and static analysis. A new
 explicit output directory is required; existing revisions are not overwritten.
 Without `--output`, revisions live under `workdir/taosc-llm-datasets/<dataset-id>`.
@@ -856,8 +856,11 @@ uv run --project utils/taosc-llm taosc-llm-run --subject SUBJECT --workdir X-pat
   --mode provider --provider-env /path/to/provider.env
 ```
 
-The runner authenticates schema-2 `patch-selection.json` and automatically reuses
-its unchanged original-only concrete producer run. A contradictory explicit `--concrete-run` is an error.
+The runner authenticates schema-4 `patch-selection.json` under the shared
+[selector acceptance policy](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md#selector-acceptance-policy)
+and automatically reuses its unchanged original-only concrete producer run.
+Older selections require fresh selector outputs, not relabeling or rescoring.
+A contradictory explicit `--concrete-run` is an error.
 Selected ERM retains the normal dataset/cache/resident/synthesis path, but copies
 its authenticated inputs into an attempt-local workdir before generation setup
 can write cache artifacts or environments. The selection workdir remains immutable.
@@ -889,7 +892,10 @@ Per-observation QASAN deadlines default to six times the slowest
 concrete producer, rounded up to a minute with a 180-second floor and one-hour
 cap; `--observation-timeout SECONDS` overrides it. This covers selector
 concurrency and observation overhead without adopting the producer's unrelated
-census cap. A timeout remains an operational error and publishes nothing.
+census cap. Case timeouts remain `unavailable` and remaining cases continue;
+upstream build/guard/setup timeouts remain operational failures. The shared
+[selector acceptance policy](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md#selector-acceptance-policy)
+owns scope, proof obligations and unavailable-trial handling.
 
 `taosc-llm-patch` is the installed `python -m taosc_llm.patch` equivalent. It
 consumes unmodified upstream `taosc-init` output plus an explicit completed
@@ -920,42 +926,30 @@ upstream init does not retain them. Each Single trial calls unchanged
 Upstream emits `.patched`, `.brpatched` and `.brpatched.json`; it does not provide
 `.patched.json`, so the selectable artifact supplies the observed repair proof.
 
-When no Single applies or every trial is independently rejected, weakness
+When no Single applies or no trial is accepted (rejected or unavailable), weakness
 `CWE-805` selects `ERM CWE-805`; other weaknesses select `ERM generic`. Upstream's
 `ERM CWE-823` grammar is not implemented by taosc-llm; generic fallback is not a
 claim of CWE-823 equivalence. ERM preparation calls installed upstream
 `measure_stack_size` and, for CWE-805, `trace_alloc`; it never calls upstream ERM
 guard/synthesis. The subsequent `taosc-llm-run` consumes the selection and performs
 taosc-llm synthesis (default no-LLM; use `--mode provider` for an LLM).
-Acceptance requires:
+Acceptance follows the shared
+[`target-normal-v1` policy](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md#selector-acceptance-policy),
+not all-row crash preservation. Required target/normal evidence, fired target
+repair proof and at least one reproduced original target cannot be replaced by
+unavailable evidence. Producer-scoped other crashes remain diagnostic only.
+Rejected or unavailable trials advance destinations; ERM preparation after no
+accepted Single is not repair proof. Guard exit 1 alone is not rejection:
+complete outputs and independent rejection are required. Independent acceptance
+with nonzero guard status remains operational failure.
 
-- the original executable still reaches the initial collection site, and its
-  saved crash/normal outcome and exact fault reproduce for every input;
-- the byte-identical representative PoC has a consistent, proved crashing result
-  in the identity-bound concrete corpus. That concrete-oracle fault defines the
-  target, not native QASAN's possibly different `trace/crash.address`. An empty
-  native address is permitted; malformed nonempty addresses and native `TERM`
-  diagnostics are rejected. Missing, normal or conflicting representative
-  observations are evidence gaps, not a reason to select another crash;
-- the representative and every other admitted input are re-observed before
-  either Single trials or ERM preparation. Both families require target evidence;
-- a target-crashing input becomes candidate-normal with a fired repair branch,
-  or a normal input stays normal (stdout and normal exit-code differences are
-  not collected or compared, including intentional unconditional CWE-617 repair);
-- an original crash at another site stays that same unrelated crash; a new or
-  target fault rejects.
-
-Rejection of one candidate continues to the next destination/trial; exhausting
-Single trials publishes clean ERM preparation without inventing a predicate or
-Single success. Guard exit 1 alone is not rejection: complete outputs and
-independent rejection are required. Independent acceptance with nonzero guard
-status is an operational error. `unavailable` observation, timeout, changed artifact or malformed
-evidence is an **operational error** and publishes nothing; it is never treated
-as a successful Single or an exhausted search. Schema-3 `patch-selection.json`
-binds the producer-derived target identity, representative case IDs, all original
-re-observations, source/workdir/corpus identities, trial verdicts and every
-published artifact by SHA-256; the concrete corpus must retain either the completed `done` or graceful
-`wall-time-reached` marker plus producer-written `original-identity.json`.
+Schema-4 `patch-selection.json` binds the policy, producer-derived target identity,
+representative case IDs, every original case (including timeout diagnostics),
+source/workdir/corpus identities, trial verdicts and published artifact SHA-256s.
+Original-evidence and selected evaluation/trial records are schema 2; dataset and
+synthesis publication stay schema 3. The concrete corpus must retain either the
+completed `done` or graceful `wall-time-reached` marker plus producer-written
+`original-identity.json`.
 Its original binary, parsed invocation, PoC bytes and collection site must agree
 with the common preparation and subject configuration before trials begin.
 `args`, generation settings and subject config are compared using the runtime's
@@ -965,16 +959,19 @@ publication and later authentication. A missing producer identity requires a fre
 concrete run, not a consumer-created
 hash or relabelled old evidence. Authentication rehashes the producer identity,
 source preparation, original, source corpus, and selected artifacts. Both Single
-and ERM authentication revalidate the target and complete original-observation
-proof; schema-2 selections must be regenerated into fresh outputs, not relabelled.
-Saved Single acceptance also revalidates every input's candidate proof, fired target
-repair and summary counts; a checksum over an empty `accepted` record is
-insufficient. Older selection schemas must be regenerated; local patched-Taosc
-workdirs and moved-site selections are not compatibility inputs. Crashes without a proved nonzero fault are unavailable,
+and ERM authentication revalidate the target and policy-scoped original evidence.
+Saved Single acceptance also revalidates required candidate proof, fired target
+repair, all diagnostic rows and summary counts; a checksum over an empty
+`accepted` record is insufficient. Older selection schemas require freshly
+generated outputs for runtime use; no relabeling or rescoring. The read-only
+collector may read historical schemas 2/3 and current 4 without authenticating old
+runtime use. Local patched-Taosc workdirs and moved-site selections are not
+compatibility inputs. Crashes without a proved nonzero fault are unavailable,
 never preserved merely because two unknown addresses compare equal.
 
-All selection paths re-observe the original on every source input, including
-ERM when no Single applies. Site and corpus identity stay unchanged throughout;
+All selection paths attempt original observations on every source input,
+including ERM when no Single applies; timed-out cases remain recorded unavailable.
+Site and corpus identity stay unchanged throughout;
 producer rows are never relabelled. Single CWE-805 also publishes and authenticates
 its allocator `.calls`/`.returns` pair, required by downstream ordinary setup.
 CWE-805 refreshes only the private PoC QASAN log via upstream helpers before

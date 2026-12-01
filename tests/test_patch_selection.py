@@ -262,27 +262,31 @@ def _fake_selection(root: Path, *, kind="single", terminal="done") -> dict:
             artifacts[path.name] = {"path": path.name, "sha256": _sha(path.read_bytes())}
     probe = "[version 4]" + _case(0, "0_first", b"malicious").split("[version 4]", 1)[1].rsplit(" [time", 1)[0]
     original = {"id": 0, "input_sha256": _sha(b"malicious"),
+                "status": "observed", "scope": "target", "diagnostics": [],
                 "artifact_sha256": _sha(b"original"), "target_crash": True,
                 "outcome": {"outcome": "crash", "fault_addr": 0x401c30, "fault_valid": True},
                 "patch_hits": 1, "branches": None, "probe": probe}
-    proof = {"status": "accepted", "originals": [original],
-             "observations": [{"id": 0, "input_sha256": _sha(b"malicious"),
+    proof = {"schema_version": 2, "acceptance_policy": "target-normal-v1",
+             "status": "accepted", "originals": [original],
+             "observations": [{"id": 0, "input_sha256": _sha(b"malicious"), "scope": "target",
                                "original": selector._compact(original),
                                "candidate": {"outcome": "normal", "fault_addr": 0,
                                              "fault_valid": False, "patch_hits": 1,
                                              "branches": [1]}, "status": "repaired"}],
-             "summary": {"repaired": 1, "preserved": 0}}
+             "summary": {"repaired": 1, "preserved": 0, "diagnostic": 0,
+                         "unavailable": 0, "rejected": 0, "required_unavailable": 0}}
     evaluation = _write(root / "evaluation.json", json.dumps(proof))
     artifacts["evaluation.json"] = {"path": "evaluation.json",
                                     "sha256": _sha(evaluation.read_bytes())}
-    trial = _write(root / "trials/000-cwe-617/evaluation.json",
-                   '{"status":"accepted"}')
+    trial = _write(root / "trials/000-cwe-617/evaluation.json", json.dumps({
+        **proof, "family": "Single CWE-617", "location": "0x401a82", "destination": "0x401a1f"}))
     artifacts["trials/000-cwe-617/evaluation.json"] = {
         "path": "trials/000-cwe-617/evaluation.json",
         "sha256": _sha(trial.read_bytes())}
-    value = {"schema_version": 3, "kind": "single-first-selection", "status": "selected",
+    value = {"schema_version": 4, "acceptance_policy": "target-normal-v1",
+             "kind": "single-first-selection", "status": "selected",
              "selection": kind, "binary": binary,
-             "trials": [{"family": "Single CWE-617", "destination": "0x401a1f",
+             "trials": [{"family": "Single CWE-617", "location": "0x401a82", "destination": "0x401a1f",
                          "status": "accepted", "reason": None,
                          "evaluation": artifacts["trials/000-cwe-617/evaluation.json"]}],
              "patch_format": "Single CWE-617" if kind == "single" else "ERM generic",
@@ -337,7 +341,7 @@ def _fake_concrete(root: Path, value: dict) -> None:
                                         selector._metadata(Path(value["source"]["workdir"])))
     proof = json.loads((root / "evaluation.json").read_text())
     evidence = _write(root / "original-evidence.json", json.dumps({
-        "schema_version": 1, "location": value["patch_location"],
+        "schema_version": 2, "acceptance_policy": "target-normal-v1", "location": value["patch_location"],
         "target": value["target"], "observations": proof["originals"]}))
     value["original_evidence"] = value["artifacts"]["original-evidence.json"] = selector._reference(root, evidence)
 
@@ -468,8 +472,10 @@ class FakeBackend:
     def observe(self, workdir, settings, input_path, *, artifact, directory, patch_id=0):
         assert Path(workdir).is_dir() and self.tmp_path in Path(directory).parents
         original = artifact.endswith(".orig")
-        if self.mode in ("unavailable", "timeout"):
-            raise RuntimeError("timeout" if self.mode == "timeout" else "observation-unavailable: fixture")
+        if self.mode == "timeout":
+            raise selector.ExecutionUnavailable("timeout")
+        if self.mode == "unavailable":
+            raise RuntimeError("observation-unavailable: fixture")
         content = Path(input_path).read_bytes()
         location = settings["PATCH_LOC"]
         self.observations.append((artifact, location, content))
@@ -676,28 +682,208 @@ def test_normal_input_new_known_crash_rejects_single(tmp_path, monkeypatch, sing
     assert [trial["reason"] for trial in saved["trials"]] == ["other_crash", "other_crash"]
 
 
-@pytest.mark.parametrize("mode,expected", [("accept", "single"), ("erase-other", "erm")])
-def test_unrelated_crash_must_stay_the_same_crash(
-        tmp_path, monkeypatch, single_subject, mode, expected):
-    subject_dir, source, run = single_subject
-    _write(run / "minimized/2_other", b"unrelated")
-    text = (run / "minimizer.sbsv").read_text().replace(
-        "[minimizer] [done]", _case(2, "2_other", b"unrelated", fault="402bad",
-                                     location="401c30") + "\n[minimizer] [done]")
-    _write(run / "minimizer.sbsv", text)
+def _append_case(run, case_id, filename, content, **changes):
+    _write(run / "minimized" / filename, content)
+    path = run / "minimizer.sbsv"
+    _write(path, path.read_text().replace("[minimizer] [done]",
+        _case(case_id, filename, content, location="401c30", **changes) + "\n[minimizer] [done]"))
+
+
+@pytest.fixture
+def other_subject(single_subject):
+    _append_case(single_subject[2], 2, "2_other", b"unrelated", fault="402bad")
+    return single_subject
+
+
+@pytest.mark.parametrize("mode", ["accept", "erase-other", "change-other"])
+def test_unrelated_crash_candidate_is_diagnostic_only(
+        tmp_path, monkeypatch, other_subject, mode):
+    subject_dir, source, run = other_subject
     output = tmp_path / "patch"
     backend = FakeBackend(tmp_path, mode=mode)
     _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if mode == "change-other" and kwargs["artifact"].endswith(".brpatched") and Path(args[2]).read_bytes() == b"unrelated":
+            result["outcome"]["fault_addr"] = 0x402bee
+        return result
+    monkeypatch.setattr(selector, "observe", observe)
+    selector.select(_select_args(subject_dir, source, run, output))
+    assert selector.load_patch_selection(output)["selection"] == "single"
+    evaluation = json.loads((output / "evaluation.json").read_text())
+    other = evaluation["observations"][2]
+    assert other["status"] == "diagnostic" and other["reason"] == "non-target-crash"
+    assert other["candidate"]["fault_addr"] == {"accept": 0x402bad, "erase-other": 0,
+                                                "change-other": 0x402bee}[mode]
+    assert evaluation["summary"] == {"repaired": 1, "preserved": 1, "diagnostic": 1,
+                                     "unavailable": 0, "rejected": 0, "required_unavailable": 0}
+
+
+@pytest.mark.parametrize("drift", ["normal", "target", "other", "site-miss"])
+def test_unrelated_original_drift_does_not_reclassify_obligation(
+        tmp_path, monkeypatch, other_subject, drift):
+    subject_dir, source, run = other_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        result = backend.observe(*args, **kwargs)
+        if kwargs["artifact"].endswith(".orig") and Path(args[2]).read_bytes() == b"unrelated":
+            fault = {"normal": 0, "target": 0x401c30, "other": 0x402bee, "site-miss": 0x402bad}[drift]
+            result["outcome"] = {"outcome": "crash" if fault else "normal",
+                                 "fault_addr": fault, "fault_valid": bool(fault)}
+            result["patch_hits"] = 0 if drift == "site-miss" else 1
+            probe = _case(2, "2_other", b"unrelated", location="401c30", fault=f"{fault:x}",
+                          exit_info="crash" if fault else "ok", hits=result["patch_hits"])
+            result["probe"] = "[version 4]" + probe.split("[version 4]", 1)[1].rsplit(" [time", 1)[0]
+        return result
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    assert selector.load_patch_selection(output)["selection"] == "single"
+    proof = json.loads((output / "evaluation.json").read_text())
+    original = proof["originals"][2]
+    assert original["scope"] == "other-crash" and original["target_crash"] is False
+    assert original["diagnostics"] == [{"normal": "original-outcome-drift",
+        "target": "original-fault-drift", "other": "original-fault-drift",
+        "site-miss": "original-site-miss"}[drift]]
+    assert proof["observations"][2]["status"] == "diagnostic"
+    assert proof["summary"]["repaired"] == 1
+
+
+@pytest.mark.parametrize("original_timeout", [False, True])
+@pytest.mark.parametrize("scope,case_id,filename", [
+    ("target", 0, "0_first"), ("normal", 1, "1_second"), ("other-crash", 2, "2_other")])
+def test_case_timeout_preserves_gap_and_continues_across_chunks(
+        tmp_path, monkeypatch, other_subject, original_timeout, scope, case_id, filename):
+    subject_dir, source, run = other_subject
+    if scope == "target":
+        _append_case(run, 3, "3_target", b"malicious")
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    monkeypatch.setattr(selector, "_CHUNK", 1)
+    seen = []
+    def observe(*args, **kwargs):
+        original = kwargs["artifact"].endswith(".orig")
+        name = Path(args[2]).name
+        seen.append((original, name))
+        if original == original_timeout and name == filename:
+            raise selector.ExecutionUnavailable("timeout")
+        return backend.observe(*args, **kwargs)
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
     saved = selector.load_patch_selection(output)
-    assert saved["selection"] == expected
-    if expected == "single":
-        evaluation = json.loads((output / "evaluation.json").read_text())
-        other = next(row for row in evaluation["observations"] if row["id"] == 2)
-        assert other["status"] == "preserved" and other["same_other_crash"] is True
-        assert evaluation["summary"] == {"repaired": 1, "preserved": 2}
+    assert saved["selection"] == ("single" if scope == "other-crash" else "erm")
+    assert [trial["status"] for trial in saved["trials"]] == (
+        ["accepted"] if scope == "other-crash" else ["unavailable", "unavailable"])
+    proof = json.loads((output / saved["trials"][0]["evaluation"]["path"]).read_text())
+    case = proof["observations"][case_id]
+    assert case["scope"] == scope and case["status"] == "unavailable" and case["candidate"] is None
+    assert case["reason"] == ("original-timeout" if original_timeout else "timeout")
+    assert proof["summary"]["unavailable"] == 1
+    assert proof["summary"]["required_unavailable"] == (0 if scope == "other-crash" else 1)
+    if original_timeout:
+        assert case["original"] is None and proof["originals"][case_id]["outcome"] is None
+        assert (False, filename) not in seen
     else:
-        assert {trial["reason"] for trial in saved["trials"]} == {"unrelated_crash_changed"}
+        assert case["original"] is not None
+    assert (False, "1_second" if scope == "other-crash" else "2_other") in seen
+    if scope == "target":
+        assert proof["summary"]["repaired"] == 1 and (False, "3_target") in seen
+
+
+def test_timeout_trial_does_not_prevent_later_destination_acceptance(
+        tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        if kwargs["artifact"].endswith(".brpatched") and Path(args[0]).name.endswith("0x401a1f"):
+            raise selector.ExecutionUnavailable("timeout")
+        return backend.observe(*args, **kwargs)
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["selection"] == "single" and saved["patch_destination"] == "0x401b59"
+    assert [trial["status"] for trial in saved["trials"]] == ["unavailable", "accepted"]
+
+
+def test_known_rejection_after_timeout_is_not_unknown_or_acceptance(
+        tmp_path, monkeypatch, single_subject):
+    subject_dir, source, run = single_subject
+    backend = FakeBackend(tmp_path, mode="new-crash")
+    _install(monkeypatch, backend)
+    monkeypatch.setattr(selector, "_CHUNK", 1)
+    def observe(*args, **kwargs):
+        if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).name == "0_first":
+            raise selector.ExecutionUnavailable("timeout")
+        return backend.observe(*args, **kwargs)
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    assert saved["selection"] == "erm"
+    assert all(trial["status"] == "rejected" and trial["reason"] == "other_crash" for trial in saved["trials"])
+    proof = json.loads((output / saved["trials"][0]["evaluation"]["path"]).read_text())
+    assert [case["status"] for case in proof["observations"]] == ["unavailable", "rejected"]
+
+
+@pytest.mark.parametrize("original", [False, True])
+@pytest.mark.parametrize("error", [RuntimeError("timeout"), selector.ExecutionUnavailable("missing-capture")])
+def test_non_timeout_execution_errors_remain_fatal_on_diagnostic_cases(
+        tmp_path, monkeypatch, other_subject, original, error):
+    subject_dir, source, run = other_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        if kwargs["artifact"].endswith(".orig") == original and Path(args[2]).name == "2_other":
+            raise error
+        return backend.observe(*args, **kwargs)
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    with pytest.raises(SelectionError, match="observation unavailable"):
+        selector.select(_select_args(subject_dir, source, run, output))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("damage", ["repair-gap", "drop-gap", "scope", "required-timeout",
+                                    "summary", "policy", "old-schema"])
+def test_saved_diagnostic_timeout_cannot_hide_required_gaps(
+        tmp_path, monkeypatch, other_subject, damage):
+    subject_dir, source, run = other_subject
+    backend = FakeBackend(tmp_path)
+    _install(monkeypatch, backend)
+    def observe(*args, **kwargs):
+        if kwargs["artifact"].endswith(".brpatched") and Path(args[2]).name == "2_other":
+            raise selector.ExecutionUnavailable("timeout")
+        return backend.observe(*args, **kwargs)
+    monkeypatch.setattr(selector, "observe", observe)
+    output = tmp_path / "patch"
+    selector.select(_select_args(subject_dir, source, run, output))
+    saved = selector.load_patch_selection(output)
+    path = output / "evaluation.json"
+    proof = json.loads(path.read_text())
+    if damage == "repair-gap":
+        proof["observations"][2]["status"] = "repaired"
+    elif damage == "drop-gap":
+        proof["observations"].pop()
+    elif damage == "scope":
+        proof["observations"][2]["scope"] = "normal"
+    elif damage == "required-timeout":
+        proof["observations"][1].update(candidate=None, status="unavailable", reason="timeout")
+        proof["summary"].update(preserved=0, unavailable=2, required_unavailable=1)
+    elif damage == "summary":
+        proof["summary"]["unavailable"] = 0
+    elif damage == "policy":
+        proof["acceptance_policy"] = "ignore-all-timeouts"
+    else:
+        proof["schema_version"] = 1
+    _write(path, json.dumps(proof))
+    saved["evaluation"] = saved["artifacts"]["evaluation.json"] = selector._reference(output, path)
+    _write(output / "patch-selection.json", json.dumps(saved))
+    with pytest.raises(SelectionError, match="selected-site"):
+        selector.load_patch_selection(output)
 
 
 def test_single805_publishes_and_authenticates_allocator_pair(
@@ -849,7 +1035,7 @@ def test_selector_compares_parsed_invocations_not_whitespace_or_quoting(
 
 @pytest.mark.parametrize("mode,error", [("drift", "original fault drifted"),
                                          ("unavailable", "observation unavailable"),
-                                         ("timeout", "original observation unavailable: timeout")])
+                                         ("timeout", "no reproduced target crash")])
 def test_no_single_path_still_requires_fresh_original_replay(
         tmp_path, monkeypatch, subject, mode, error):
     subject_dir, source, run = subject
@@ -971,7 +1157,6 @@ def test_representative_concrete_fault_is_canonical_not_native_diagnostic(
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
     saved = selector.load_patch_selection(output)
-    assert saved["schema_version"] == 3
     assert saved["target"] == {
         "schema_version": 1, "oracle": "qasan-main-v2", "fault_addr": 0x401c30,
         "poc": {"path": "input/poc/poc", "sha256": _sha(b"malicious")},
@@ -1079,9 +1264,11 @@ def test_unknown_weakness_with_real_concrete_crash_is_not_a_timeout(
 
 
 @pytest.mark.parametrize("fixture_name", ["subject", "single_subject"])
-@pytest.mark.parametrize("damage", ["old-schema", "missing-target", "fault", "poc", "representatives",
-                                    "producer", "missing-originals", "empty-originals", "probe",
-                                    "original-fault", "target-label", "original-target"])
+@pytest.mark.parametrize("damage", ["old-schema", "schema-three", "policy", "missing-target",
+                                    "fault", "poc", "representatives", "producer", "missing-originals",
+                                    "empty-originals", "probe", "original-fault", "target-label",
+                                    "original-target", "original-scope", "original-policy",
+                                    "original-schema", "unavailable-with-outcome"])
 def test_saved_target_and_original_proof_are_authenticated_for_both_families(
         tmp_path, monkeypatch, request, fixture_name, damage):
     subject_dir, source, run = request.getfixturevalue(fixture_name)
@@ -1089,8 +1276,10 @@ def test_saved_target_and_original_proof_are_authenticated_for_both_families(
     output = tmp_path / "patch"
     selector.select(_select_args(subject_dir, source, run, output))
     saved = selector.load_patch_selection(output)
-    if damage == "old-schema":
-        saved["schema_version"] = 2
+    if damage in ("old-schema", "schema-three"):
+        saved["schema_version"] = 2 if damage == "old-schema" else 3
+    elif damage == "policy":
+        saved["acceptance_policy"] = "ignore-all-timeouts"
     elif damage == "missing-target":
         del saved["target"]
     elif damage == "fault":
@@ -1115,6 +1304,14 @@ def test_saved_target_and_original_proof_are_authenticated_for_both_families(
             proof["observations"][0]["outcome"]["fault_addr"] += 1
         elif damage == "target-label":
             proof["observations"][0]["target_crash"] = False
+        elif damage == "original-scope":
+            proof["observations"][0]["scope"] = "other-crash"
+        elif damage == "original-policy":
+            proof["acceptance_policy"] = "ignore-all-timeouts"
+        elif damage == "original-schema":
+            proof["schema_version"] = 1
+        elif damage == "unavailable-with-outcome":
+            proof["observations"][1].update(status="unavailable", reason="timeout")
         else:
             proof["target"]["fault_addr"] += 1
         _write(path, json.dumps(proof))
@@ -1174,14 +1371,20 @@ def test_stage_failure_retains_real_diagnostic(tmp_path):
                       cwd=tmp_path, timeout=2, environment=dict(os.environ))
 
 
-@pytest.mark.parametrize("mode", ["accept", "reject"])
+@pytest.mark.parametrize("mode", ["accept", "reject", "candidate-timeout"])
 def test_guard_nonzero_requires_independent_rejection(tmp_path, monkeypatch, single_subject, mode):
     subject_dir, source, run = single_subject
     backend = FakeBackend(tmp_path, mode=mode, guard_status=1)
     _install(monkeypatch, backend)
+    if mode == "candidate-timeout":
+        def observe(*args, **kwargs):
+            if kwargs["artifact"].endswith(".brpatched"):
+                raise selector.ExecutionUnavailable("timeout")
+            return backend.observe(*args, **kwargs)
+        monkeypatch.setattr(selector, "observe", observe)
     output = tmp_path / "patch"
     args = _select_args(subject_dir, source, run, output)
-    if mode == "accept":
+    if mode != "reject":
         with pytest.raises(SelectionError, match="without independent rejection"):
             selector.select(args)
         assert not output.exists()

@@ -369,7 +369,13 @@ def selected_contract(tmp_path, monkeypatch):
     (workdir / "trace").mkdir()
     (workdir / "trace/malloc.calls").write_bytes(b"allocator call fixture")
     (workdir / "trace/malloc.returns").write_bytes(b"allocator return fixture")
-    (workdir / "evaluation.json").write_text('{"status":"accepted","cases":[]}')
+    (workdir / "evaluation.json").write_text(json.dumps({
+        "schema_version": 2, "acceptance_policy": "target-normal-v1", "status": "accepted",
+        "observations": [{"id": 1, "scope": "target", "status": "repaired",
+                          "candidate": {"outcome": "normal", "branches": [1]}},
+                         {"id": 2, "scope": "other-crash", "status": "unavailable",
+                          "reason": "timeout", "candidate": None}],
+    }))
     concrete = workdir / "out" / "br-gen-con"
     concrete.mkdir(parents=True)
     (concrete / "minimizer.sbsv").write_text("fresh selected-site evidence")
@@ -382,7 +388,8 @@ def selected_contract(tmp_path, monkeypatch):
     artifacts = {str(path.relative_to(workdir)): reference(path)
                  for path in workdir.rglob("*") if path.is_file()
                  and path.relative_to(workdir).parts[0] not in ("out", "trials")}
-    selection = {"schema_version": 3, "kind": "single-first-selection", "status": "selected",
+    selection = {"schema_version": 4, "kind": "single-first-selection", "status": "selected",
+                 "acceptance_policy": "target-normal-v1",
                  "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
                  "patch_location": "0x401000", "patch_destination": "0x401010",
                  "concrete_run": "out/br-gen-con", "artifacts": artifacts,
@@ -443,7 +450,7 @@ def selected_contract(tmp_path, monkeypatch):
                      f"[final] [coverage] [binradar-coverage {coverage}] [collection-complete true]\n"
                      "[final] [done] [prefix run] [id 0] [remaining_patches [1]] "
                      "[binradar_remaining_patches [1]]\n")
-            if contract.get("incomplete_final"):
+            if contract.get("incomplete_final") or contract["outcome"] == "incomplete-final":
                 final = final.split("[final] [done]", 1)[0]
             text = (f"from pathlib import Path; assert Path.cwd()==Path({str(private)!r}); "
                     f"p=Path({str(output)!r}); p.mkdir(); ")
@@ -487,7 +494,7 @@ def test_selected_single_all_modes_verify_without_model_or_erm_requirements(
     ("rejected", 0, "rejected", True), ("setup-rejected", 0, "rejected", False),
     ("partial", 0, "unavailable", True),
     ("failed", 1, "failed", True), ("missing-final", 1, "failed", False),
-    ("changed-artifact", 1, "failed", False),
+    ("incomplete-final", 1, "failed", True), ("changed-artifact", 1, "failed", False),
 ])
 def test_selected_single_retains_publication_without_fabricating_verification(
         tmp_path, capsys, selected_contract, outcome, code, status, final):
@@ -559,6 +566,20 @@ def test_selected_single_resume_reauthenticates_and_uses_fresh_scratch(
     assert main(["--output", str(output), "--resume"]) == 1
     assert "checksum mismatch" in capsys.readouterr().err
     assert (output / "run.json").read_bytes() == before
+
+
+def test_selected_single_authentication_refusal_precedes_output(
+        tmp_path, capsys, monkeypatch, selected_contract):
+    from taosc_llm import patch
+
+    def refuse(workdir):
+        assert workdir == selected_contract["workdir"]
+        raise ValueError("fresh selection required")
+    monkeypatch.setattr(patch, "load_patch_selection", refuse)
+    output = tmp_path / "run"
+    assert main(arguments(selected_contract["subject"], selected_contract["workdir"], output)) == 1
+    assert "fresh selection required" in capsys.readouterr().err
+    assert not output.exists() and not selected_contract["calls"]
 
 
 def test_selected_concrete_handoff_refuses_explicit_other_source(
