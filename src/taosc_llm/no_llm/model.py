@@ -5,7 +5,8 @@ from dataclasses import asdict, dataclass
 import math
 
 
-SEARCH_POLICIES = ("baseline", "boundaries", "refine", "balanced", "composed", "adaptive")
+SEARCH_POLICIES = ("baseline", "boundaries", "refine", "balanced", "composed", "adaptive", "stratified-v2")
+ATOM_POLICY_VERSION = "stratified-v2-1"
 
 
 @dataclass(frozen=True)

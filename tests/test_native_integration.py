@@ -410,6 +410,97 @@ def test_manual_cli_publishes_evaluated_runtime_and_replays_held_out_inputs(tmp_
     assert result['verified'] is False and result['binradar_verification'] == 'not_run'
 
 
+def test_real_planned_global_reaches_both_synthesizers(tmp_path, monkeypatch, capfd):
+    """A harmless arithmetic fixture: the only distinguishing operand is a global."""
+    from taosc_llm import fixture, runner
+    from taosc_llm.cli import main as manual
+    from taosc_llm.dataset import sha256
+    from taosc_llm.no_llm.cli import main as search
+    from taosc_llm.preparation import prepare_dataset
+
+    require_native_tools()
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip('observation planner requires the built BinRadar tracer')
+    # Intentionally signal on nonpositive input; isolate the route from libc
+    # register/stack layout. Both continuations exit without unwinding.
+    clear = '\n'.join(f'xor %{reg}, %{reg}' for reg in
+                      'eax ebx ecx edx esi edi ebp r8d r9d r10d r11d r12d r13d r14d r15d'.split())
+    monkeypatch.setattr(fixture, 'ASSEMBLY', f'''
+.data
+route_value: .byte 0
+.bss
+.balign 16
+.skip 65536
+stack_end:
+.text
+.globl route, patch_site, error_handler, fault_site
+.type route,@function
+route:
+    test %rdi,%rdi
+    setg route_value(%rip)
+    {clear}
+    lea stack_end(%rip),%rsp
+patch_site:
+    mov $42,%eax
+    xor %edx,%edx
+    movzbl route_value(%rip),%ecx
+fault_site:
+    div %ecx
+    mov $17,%edi
+    jmp finish
+error_handler:
+    mov $23,%edi
+finish:
+    mov $60,%eax
+    syscall
+.size route,.-route
+.section .note.GNU-stack,"",@progbits
+''')
+    unavailable_rea = str(tmp_path / 'no-rea')
+    prepared = prepare_fixture(tmp_path / 'caller', rea=unavailable_rea)
+    work, concrete = prepared['workdir'], prepared['concrete_run']
+    original = work / 'fixture.orig'
+    with original.open('rb') as stream:
+        fault = ELFFile(stream).get_section_by_name('.symtab').get_symbol_by_name('fault_site')[0]['st_value']
+    # Start at the runner's planning boundary, using the real producer's site,
+    # target and identities. Selector admission is independently covered.
+    producer = load_dataset(prepared['dataset'])
+    assert producer.manifest['oracles']['concrete_reference'] == fault
+    selection = {'binary': 'fixture', 'patch_format': producer.patch_format,
+                 'patch_location': hex(producer.manifest['patch']['location']), 'target': {'fault_addr': fault},
+                 'concrete': {'original_sha256': sha256(original), 'minimizer_sha256': sha256(concrete / 'minimizer.sbsv'),
+                              'identity': {'sha256': sha256(concrete / 'original-identity.json')}}}
+    root = tmp_path / 'plan-run'
+    args = runner.parse_args(['--plan-observations', '--output', str(root)])
+    with runner.Supervisor(args.graceful_timeout) as supervisor:
+        experiment = runner.Experiment(args, root, {}, supervisor)
+        experiment._prepare_observations(selection, work, concrete)
+    plan_file = root / 'observation-analysis/observation-plan.json'
+    plan = json.loads(plan_file.read_text())
+    assert plan['analysis_status'] == 'ok', plan.get('diagnostics')
+    assert [slot['kind'] for slot in plan['slots']] == ['global']
+    assert plan['concrete_source'] == {'identity_sha256': sha256(concrete / 'original-identity.json'),
+                                       'minimizer_sha256': sha256(concrete / 'minimizer.sbsv')}
+    assert (work / 'observation-plan.json').read_bytes() == plan_file.read_bytes()
+    binradar_setup._generate_binradar(prepared['config'].parent, work)
+    dataset = prepare_dataset(prepared['config'], work, concrete, None, output=tmp_path / 'bound', rea=unavailable_rea)
+    binding = dataset.observation_binding()
+    assert binding['count'] == 1
+    capfd.readouterr()
+    common = ['--dataset', str(dataset.root), '--cache-dir', str(tmp_path / 'cache')]
+    for command, options in [(manual, ['--predicate', 'valid(o0) && o0 == 0']),
+                             (search, ['--search-policy', 'stratified-v2', '--max-atoms', '16', '--max-evaluations', '12'])]:
+        assert command([*common, *options, '--output', str(tmp_path / command.__module__)]) == 0
+        result = json.loads(capfd.readouterr().out)
+        candidate = result['candidate']
+        assert 'o0' in candidate['predicate'] and candidate['observation'] == binding
+        assert result['verified'] is False
+        for value, expected in [('-19', 23), ('29', 17)]:
+            actual = subprocess.run([candidate['artifact']['path'], value], cwd=tmp_path,
+                                    env={**os.environ, **candidate['activation']}, timeout=5, check=False)
+            assert actual.returncode == expected
+
+
 def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(tmp_path):
     """Benign local ELF and actual captures, not a fabricated runtime observation."""
     from copy import deepcopy
@@ -459,7 +550,9 @@ def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(
     assert record['runtime_sidecar'] == dataset.manifest['artifacts']['fixture.brcached.brobs.json']
     assert record['observation_plan'] == dataset.manifest['artifacts']['observation-plan.json']
     context = prepare_context(dataset, run_dir=tmp_path / 'context')
-    assert context.projection['observation_slots'] == plan['slots']
+    projected, = context.projection['observation_slots']
+    assert projected['id'] == 0 and projected['width'] == 8 and projected['signed'] is True
+    assert 'root' not in projected and 'offsets' not in projected
     examples = sample_cases(dataset, case_records(dataset, result), predicate=predicate)
     assert any(example.get('observations') for group in examples.values() for example in group)
 

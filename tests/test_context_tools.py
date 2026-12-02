@@ -12,13 +12,14 @@ from taosc_llm.dataset import load_dataset
 
 
 def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None,
-                 concrete_run="/private/source-run", destination=4097, stack=b""):
+                 concrete_run="/private/source-run", destination=4097, stack=b"",
+                 cached=b"harmless cached identity"):
     root.mkdir(parents=True, exist_ok=True)
     workdir = root / "workdir"
     workdir.mkdir()
     payloads = {"config.env": f"BINARY=fixture\nTEST_CMD=./fixture @@\nBRCACHE_STACK_SIZE={len(stack)}\n".encode(),
                 "fixture.orig": b"harmless fixture identity",
-                "fixture.brcached": b"harmless cached identity", "patch-format": patch_format.encode(),
+                "fixture.brcached": cached, "patch-format": patch_format.encode(),
                 "patch-location": b"1000", "patch-destination": f"{destination:x}".encode()}
     observation = {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}
     payloads["brpatches.json"] = canonical({"version": 2,
@@ -355,3 +356,224 @@ def test_exact_json_and_result_evidence(context):
     for value in ("```" + proposal(context), proposal(context) + " trailing", proposal(context)[:-1] + ',"reason":"duplicate"}'):
         with pytest.raises(ValueError):
             context.validate_proposal(value)
+
+
+def _observation_cache_bytes():
+    """Inert E9 layout: one relative, read/execute RESERVE page with one probe."""
+    from binradar import binradar_setup as e9
+
+    page, config = e9.PAGE_SIZE, e9.E9_CONFIG_STRUCT
+    image = bytearray(2 * page)
+    config.pack_into(image, 0, e9.E9_CONFIG_MAGIC, b'', 0, page, 0x3000, 0x1000, 0, 0,
+                     1, 0, config.size, 0, *([0] * 11))
+    rx_page = 1 | (e9.E9MapType.RESERVE << 20) | (0b101 << 28)
+    e9.E9_MAP_STRUCT.pack_into(image, config.size, 2, 1, rx_page)
+    marker = observation_plan.PROBE_MARKER
+    image[page:page + len(marker)] = marker
+    return image
+
+
+def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False):
+    """Authenticated schema-3/BRCH-v3 evidence; no native/provider execution."""
+    import struct
+    dataset = make_dataset(tmp_path / 'dataset', concrete_run=None, cached=_observation_cache_bytes())
+    manifest = dataset.manifest
+    slots = [{'id': index, 'kind': 'global', 'rva': hex(0xABCDEF00 + index * 8),
+              'width': 8, 'signed': True, 'semantic_kind': 'scalar', 'slice_role': 'direct_fault'}
+             for index in range(64)]
+    slots[0].update(label='/private/labels.c', root={'kind': 'global', 'rva': '0xabcdef00'},
+                    evidence={'path': '/private/evidence', 'address': '0xdeadbeef', 'sha256': 'c' * 64})
+    slots[1].update(label='a' * 64, slice_role='/private/untrusted-role', semantic_kind='/private/type')
+    slots[61].update(label='captured_length', nullable_observed=False)
+    slots[62]['nullable_observed'] = True
+    plan = {'schema_version': 1, 'analysis_status': 'ok',
+            'artifact_orig_sha256': manifest['artifacts']['fixture.orig']['sha256'],
+            'patch_location': '0x1000', 'slots': slots, 'cooccurrence_groups': [[61, 62]],
+            'private_report': '/private/producer-report'}
+    (dataset.workdir / 'observation-plan.json').write_bytes(canonical(plan))
+    # The fixture bytes are identities, not an ELF to execute. Only the static
+    # region inspection is supplied; plan/table/runtime/capture binding is real.
+    monkeypatch.setattr(observation_plan, '_elf_regions', lambda _: ([(4096, 4608)], [(0xABCDEF00, 0xABCDF100)]))
+    binding = observation_plan.prepare_observation_plan(dataset.workdir, dataset.artifact('fixture.orig'), 4096)
+    table = json.loads(dataset.artifact('brpatches.json').read_text())
+    table['observation'] = binding
+    dataset.artifact('brpatches.json').write_bytes(canonical(table))
+    observation_plan.publish_artifact_observations(
+        dataset.artifact('fixture.brcached'), dataset.artifact('fixture.orig'))
+    manifest['artifacts']['observation-plan.json'] = {'path': 'workdir/observation-plan.json'}
+    for record in manifest['artifacts'].values():
+        record['sha256'] = digest((dataset.root / record['path']).read_bytes())
+    cases = dataset.cases()
+    for number, case in enumerate(cases):
+        raw = b''
+        for hit in range(4):
+            status, values = [0] * 64, [hit] * 61 + [0, 0, 0]
+            values[61] = (1 << 63) if number == 0 and (not late_hit or hit == 3) else 0
+            values[63] = (1 << 63) - 1
+            status[62] = 2
+            registers = [0] * 16
+            registers[15] = number if differing_register else 0
+            raw += (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0,
+                    predicates.CACHED_SNAPSHOT_FLAG_HAS_OBS, 64, binding['plan_crc32'])
+                    + predicates.CACHED_SNAPSHOT_REGS.pack(*registers) + bytes(status)
+                    + struct.pack('<64Q', *values))
+        path = dataset.root / f'obs-{number}.brch'
+        path.write_bytes(raw)
+        outcome = {'outcome': 'normal'} if number else {
+            'outcome': 'crash', 'oracle': 'qasan-main-v2', 'fault_valid': True, 'fault_addr': 4096}
+        case['capture'].update(path=path.name, sha256=digest(raw), branches=[0] * 4,
+                               observation=binding, outcome=outcome, same_crash=number == 0)
+    raw_cases = b''.join(canonical(case) + b'\n' for case in cases)
+    (dataset.root / 'cases.jsonl').write_bytes(raw_cases)
+    manifest['cases']['sha256'] = digest(raw_cases)
+    manifest['observation'] = binding
+    manifest['oracles'] = {'mutation_reference': {
+        'address': 4096, 'source': 'guest-signal', 'image': None, 'offset': None}}
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    return prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'run')
+
+
+def test_bound_slot_inventory_and_distinguishing_benign_example(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch)
+    inventory = context.projection['observation_slots']
+    assert len(inventory) == 64
+    assert inventory[61]['label'] == 'captured_length'
+    assert inventory[61]['width'] == 8 and inventory[61]['signed'] is True
+    assert inventory[62]['capture_non_ok_observed'] is True
+    assert inventory[61]['capture_non_ok_observed'] is False
+    assert 'label' not in inventory[0] and 'label' not in inventory[1]
+    assert 'nullable_observed' not in inventory[0]
+    public = context.initial_prompt()
+    for private in ('/private/', '0xabcdef', '0xdeadbeef', 'private_report', 'cooccurrence_groups', 'c' * 64):
+        assert private not in public
+    crash = context.projection['examples']['crash'][0]['observations']
+    normal = context.projection['examples']['non_crash'][0]['observations']
+    assert crash['hits'][0]['slots']['o61']['value'] == '-9223372036854775808'
+    assert normal['hits'][0]['slots']['o61'] == {'status': 0, 'valid': True, 'value': '0'}
+    assert normal['hits'][0]['slots']['o62'] == {'status': 2, 'valid': False, 'value': None}
+    assert len(normal['hits'][0]['slots']) <= 17
+    assert 'o63' not in normal['hits'][0]['slots']
+    contrast = normal['same_register_contrast']
+    assert contrast['basis'] == 'actual_same_register_capture'
+    assert contrast['case_id'] == 'function:0' and contrast['differing_slots'] == ['o61']
+    assert contrast['slots']['o61']['value'] == '-9223372036854775808'
+    detail = query(context, 'get_case', case_id='function:1')
+    assert detail['ok'] and detail['states']['items'][0]['observations']['o61']['value'] == '0'
+    assert 'o63' not in detail['states']['items'][0]['observations']
+    filtered = query(context, 'list_cases', filters={'baseline_outcome': 'normal'})
+    assert filtered['ok'] and not filtered['crash']
+    assert 'o61' in filtered['non_crash'][0]['observations']['hits'][0]['slots']
+
+
+def test_full_observation_pages_preserve_i64_and_cursor_scope(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch)
+    first = query(context, 'get_case', case_id='function:1', include_all_obs=True)
+    assert first['ok']
+    states = first['states']['items']
+    assert all(len(state['observations']) == 64 for state in states)
+    assert states[0]['observations']['o63']['value'] == '9223372036854775807'
+    cursor = first['states']['next_cursor']
+    assert query(context, 'get_case', case_id='function:1', cursor=cursor)['error']['code'] == 'invalid_cursor'
+    next_page = query(context, 'get_case', case_id='function:1', include_all_obs=True, cursor=cursor)
+    assert next_page['ok'] and next_page['states']['items'][0]['hit_index'] == 3
+    selected = query(context, 'get_case', case_id='function:1', include_all_obs=True,
+                     state_id=states[0]['state_id'])
+    assert len(selected['state']['observations']) == 64
+    assert selected['state']['observations']['o62']['value'] is None
+    for wrong in (1, 'true', None):
+        assert query(context, 'get_case', case_id='function:1', include_all_obs=wrong)['error']['code'] == 'invalid_arguments'
+
+
+def test_contrasting_late_hit_is_not_hidden_by_example_hit_cap(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch, late_hit=True)
+    normal = context.projection['examples']['non_crash'][0]['observations']
+    assert [hit['hit_index'] for hit in normal['hits']] == [0, 3]
+    assert normal['same_register_contrast']['hit_index'] == 3
+    assert normal['same_register_contrast']['slots']['o61']['value'] == '-9223372036854775808'
+
+
+def test_same_register_contrast_requires_all_registers_equal(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch, differing_register=True)
+    for group in context.projection['examples'].values():
+        for example in group:
+            assert 'same_register_contrast' not in example['observations']
+    # Slot variation remains useful without claiming register equality.
+    assert 'o61' in context.projection['examples']['non_crash'][0]['observations']['hits'][0]['slots']
+
+
+@pytest.mark.parametrize('name', ['evaluate_predicate', 'test_candidate'])
+def test_model_operations_and_final_proposal_enforce_plan_slots(tmp_path, monkeypatch, name):
+    context = observation_context(tmp_path, monkeypatch)
+    for expression in ('o64 == 0', '0 && valid(o64)', '0 && o64'):
+        assert query(context, name, predicate=expression)['error']['code'] == 'invalid_predicate'
+        with pytest.raises(ValueError):
+            context.validate_proposal(proposal(context, predicate=expression))
+    valid = 'valid(o63) && o63 > 0'
+    assert context.validate_proposal(proposal(context, predicate=valid))['predicate'] == valid
+    offline = query(context, 'evaluate_predicate', predicate='valid(o62) && o62 == 0')
+    assert offline['ok'] and offline['mode'] == 'offline'
+    assert offline['admission']['predicate_traps'] == 0
+    assert query(context, 'evaluate_predicate', predicate='o62 == 0')['admission']['predicate_traps'] == 2
+
+
+def test_zero_slots_reject_observation_candidates_and_preserve_register_view(context):
+    assert context.projection['observation_slots'] == []
+    for expression in ('o0 == 0', '0 && valid(o0)'):
+        assert query(context, 'evaluate_predicate', predicate=expression)['error']['code'] == 'invalid_predicate'
+        with pytest.raises(ValueError):
+            context.validate_proposal(proposal(context, predicate=expression))
+    detail = query(context, 'get_case', case_id='function:0', include_all_obs=True)
+    assert detail['ok'] and detail['states']['items'][0]['registers']['rax'] == '-3'
+    assert 'observations' not in detail['states']['items'][0]
+    assert 'observation_view' not in detail
+
+
+def test_actual_failure_witnesses_include_late_slots_without_private_metadata(tmp_path, monkeypatch):
+    from taosc_llm.cases import case_records
+    from taosc_llm.presentation import sample_cases
+    context = observation_context(tmp_path, monkeypatch)
+    result = query(context, 'evaluate_predicate', predicate='0')
+    assert result['ok'] and result['mode'] == 'offline'
+    witness = result['missed_target_crashes']['examples'][0]
+    assert witness['observations']['basis'] == 'candidate_capture'
+    assert witness['observations']['hits'][0]['slots']['o61']['value'] == '-9223372036854775808'
+    records = case_records(context.dataset)
+    assert sample_cases(context.dataset, records) == sample_cases(context.dataset, list(reversed(records)))
+    public = json.dumps(query(context, 'get_candidate_result', result_id=result['result_id']))
+    assert '/private/' not in public and '0xabcdef' not in public
+    context._results['outcome-only'] = {'predicate': '0', 'cases': [{
+        'case_id': 'function:1', 'status': 'not_rejected',
+        'outcome': {'outcome': 'normal'}, 'capture': None, 'branches': None}]}
+    unavailable = query(context, 'get_case', case_id='function:1', result_id='outcome-only', include_all_obs=True)
+    assert unavailable['ok'] and 'states' not in unavailable
+    examples = query(context, 'list_cases', result_id='outcome-only')['non_crash']
+    assert examples and 'observations' not in examples[0]
+
+
+def test_poc_slot_example_uses_comparable_population_ranking(tmp_path, monkeypatch):
+    from taosc_llm.cases import case_records
+    from taosc_llm.presentation import poc_example
+    context = observation_context(tmp_path, monkeypatch)
+    case = context.dataset.case('function:0')
+    captured = case['capture']
+    private = {'case': case, 'subject': {'program': 'fixture', 'args': ['@@']},
+               'original': {'outcome': captured['outcome']},
+               'neutral': {'capture': captured, 'outcome': captured['outcome'],
+                           'descriptor': 'p0', 'status': 'reject_same_crash'}}
+    example = poc_example(context.dataset, private, records=case_records(context.dataset))
+    assert example['observations']['basis'] == 'neutral_capture'
+    assert example['observations']['hits'][0]['slots']['o61']['value'] == '-9223372036854775808'
+
+
+@pytest.mark.parametrize('family,expression', [
+    ('ERM generic', '0 && valid(o0)'),
+    ('ERM CWE-805', 'valid(o0) && (1 * s->rax < i->end - i->begin)'),
+])
+def test_both_model_family_operations_reject_unbound_validity(tmp_path, family, expression):
+    context = prepare_context(make_dataset(tmp_path / 'dataset', patch_format=family))
+    for name in ('evaluate_predicate', 'test_candidate'):
+        assert query(context, name, predicate=expression)['error']['code'] == 'invalid_predicate'
+    with pytest.raises(ValueError):
+        context.validate_proposal(proposal(context, predicate=expression))

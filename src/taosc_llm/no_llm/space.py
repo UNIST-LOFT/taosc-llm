@@ -13,6 +13,7 @@ from binradar import binradar_taosc_predicates as predicates
 
 from ..family import parse_candidate
 from .model import SearchLimits
+from .observation_atoms import rank_atoms
 
 Clause = tuple[str, ...]
 _FORMATS = ("ERM generic", "ERM CWE-805")
@@ -318,14 +319,20 @@ class Space:
     def __init__(self, patch_format: str,
                  snapshots_by_case: dict[str, list[predicates.CachedSnapshot]],
                  limits: SearchLimits, *, crashes: frozenset[str] = frozenset(),
-                 normals: frozenset[str] = frozenset(), check=None):
+                 normals: frozenset[str] = frozenset(), slots=(), groups=(), check=None):
         _family(patch_format)
         self.patch_format = patch_format
         self.limits = limits
         self._crashes = crashes
         self._normals = normals
+        # Only the authenticated prepared plan supplies this vocabulary. K=0
+        # deliberately keeps balanced's pool and schedule, not a new baseline.
+        self._slots = tuple(slots)
+        self._groups = tuple(groups)
+        self.observation_policy = limits.search_policy == "stratified-v2" and bool(slots)
+        self._global_signatures = ()
         self._guided = (patch_format == "ERM generic" and bool(crashes)
-                        and limits.search_policy in ("boundaries", "balanced", "composed", "adaptive"))
+                        and limits.search_policy in ("boundaries", "balanced", "composed", "adaptive", "stratified-v2"))
         self._check = check
         self._snapshots: dict[str, tuple[predicates.CachedSnapshot, ...]] = {}
         self._cache: OrderedDict[tuple[Clause, ...], _Prediction] = OrderedDict()
@@ -366,6 +373,7 @@ class Space:
         # Authenticated captures share frozen states. Evaluate each state object
         # once, while retaining every case's complete ordered index vector.
         flattened, positions, indices, captures = [], {}, {}, {}
+        distinct = {}
         for case in sorted(updated):
             if self._check is not None:
                 self._check()
@@ -376,8 +384,16 @@ class Space:
                     if self._check is not None and turn % 256 == 0:
                         self._check()
                     if id(state) not in positions:
-                        positions[id(state)] = len(flattened)
-                        flattened.append(state)
+                        if self.observation_policy:
+                            key = self._state_key(state)
+                            position = distinct.get(key)
+                            if position is None:
+                                position = distinct[key] = len(flattened)
+                                flattened.append(state)
+                        else:
+                            position = len(flattened)
+                            flattened.append(state)
+                        positions[id(state)] = position
                     selected.append(positions[id(state)])
                 captures[id(rows)] = tuple(selected)
             indices[case] = captures[id(rows)]
@@ -410,7 +426,29 @@ class Space:
                     self._check()
                 environments.extend(predicates.prepare_generic_environments(flattened[start:start + 256]))
         generated = atoms(self.patch_format, flattened, self.limits, check=self._check)
-        if self._guided:
+        global_signatures = ()
+        if self.observation_policy:
+            signatures = {}
+
+            def predict(expression):
+                if expression not in signatures:
+                    signatures[expression] = self._signature(expression, flattened, environments)
+                return signatures[expression]
+
+            targets = {case: indices.get(case, ()) for case in sorted(self._crashes)}
+            normals = {case: indices.get(case, ()) for case in sorted(self._normals)}
+            if cwe:
+                generated = self._cwe_atoms(generated, targets, normals, predict)
+            else:
+                generated = rank_atoms(slots=self._slots, groups=self._groups, states=flattened,
+                                       targets=targets, normals=normals, limit=self.limits.max_atoms,
+                                       predict=predict, fallback=generated,
+                                       operand_depth=self.limits.operand_depth, check=self._check)
+            global_signatures = tuple(predict(atom) for atom in generated)
+            # Behavior equivalence is scoped to this revision. Reconstruct all
+            # alternatives from grammar/metadata after a capture changes.
+            retained = ()
+        elif self._guided:
             # A small cap must still admit ordinary grammar. Larger caps devote
             # at most 32 existing slots to case envelopes, never an extra pool.
             proposals = _case_boundaries(updated, self._crashes, self._normals,
@@ -448,7 +486,115 @@ class Space:
         self._flat = flattened
         self._environments = tuple(environments) if environments is not None else None
         self._cache.clear()
+        self._global_signatures = global_signatures
         self.revision += 1
+
+    def _state_key(self, state):
+        return (state.registers, state.clamps, state.observation_values,
+                state.observation_status, state.observation_plan_crc32,
+                state.stack if self.patch_format == "ERM CWE-805" else b"")
+
+    def _signature(self, expression, states, environments):
+        candidate = parse_candidate(self.patch_format, expression, observation_count=len(self._slots))
+        ones = bytearray((len(states) + 7) // 8)
+        traps = bytearray(len(ones))
+        for index, state in enumerate(states):
+            if self._check is not None and index % 256 == 0:
+                self._check()
+            environment = environments[index] if environments is not None else None
+            branch = predicates.evaluate_cached_branch(candidate.parsed, state, environment)
+            if branch == 1:
+                ones[index // 8] |= 1 << (index % 8)
+            elif branch == 2:
+                traps[index // 8] |= 1 << (index % 8)
+        return bytes(ones), bytes(traps)
+
+    def _cwe_atoms(self, fallback, targets, normals, predict):
+        # Closed safe leaves only. Each candidate is evaluated as one complete
+        # same-clamp tree; generic rank_atoms must never score CWE leaves.
+        def proposals():
+            for slot in self._slots:
+                cell = f"o{slot['id']}"
+                for leaf in (_pointer(cell), *(_size(cell, scale) for scale in (1, 2, 4, 8))):
+                    yield f"valid({cell}) && ({leaf})"
+
+        def activated(bits, population):
+            count = 0
+            for trace in population.values():
+                if self._check is not None:
+                    self._check()
+                for turn, index in enumerate(trace):
+                    if self._check is not None and turn % 256 == 0:
+                        self._check()
+                    if bits[index // 8] & (1 << (index % 8)):
+                        count += 1
+                        break
+            return count
+
+        ranked = []
+        for expression in _round_robin([iter(proposals()), iter(fallback)]):
+            if self._check is not None:
+                self._check()
+            if len(ranked) >= 8 * self.limits.max_atoms:
+                break
+            try:
+                signature = predict(expression)
+            except ValueError:
+                continue
+            ones, traps = signature
+            covered, regressed = activated(ones, targets), activated(ones, normals)
+            rank = (any(traps), regressed, -covered, len(expression.encode("utf-8")), expression)
+            ranked.append((rank, signature, expression))
+        seen, result = set(), []
+        for _, signature, expression in sorted(ranked):
+            if signature not in seen:
+                seen.add(signature)
+                result.append(expression)
+                if len(result) == self.limits.max_atoms:
+                    break
+        return tuple(result)
+
+    def residual_atoms(self, *, targets, normals, captures=None):
+        """Rank bounded generic factors on hit subsets; predictions never prove owners.
+
+        Subsets use ordered hit positions, not state indices. Owner hit positions
+        are usable only on the complete predictive trace authenticated by their
+        proof; a later capture with different inputs cannot lend them its hits.
+        """
+        if not self.observation_policy or self.patch_format != "ERM generic":
+            return ()
+
+        def subset(cases, proof=None):
+            result = {}
+            for case, hits in sorted(cases.items()):
+                if self._check is not None:
+                    self._check()
+                trace = self._indices.get(case, ())
+                if proof is not None:
+                    old, current = proof.get(case, ()), self._snapshots.get(case, ())
+                    if len(old) != len(current):
+                        continue
+                    matches = True
+                    for index, (left, right) in enumerate(zip(old, current)):
+                        if self._check is not None and index % 256 == 0:
+                            self._check()
+                        if self._state_key(left) != self._state_key(right):
+                            matches = False
+                            break
+                    if not matches:
+                        continue
+                result[case] = trace if hits is None else tuple(trace[hit] for hit in hits)
+            return result
+
+        selected_targets = subset(targets, captures)
+        if not any(selected_targets.values()):
+            return ()
+        return rank_atoms(slots=self._slots, groups=self._groups, states=self._flat,
+                          targets=selected_targets, normals=subset(normals),
+                          limit=min(128, self.limits.max_atoms),
+                          predict=lambda expression: self._signature(expression, self._flat, self._environments),
+                          exclude=self._global_signatures,
+                          operand_depth=self.limits.operand_depth, check=self._check)
 
     def expression(self, clauses: tuple[Clause, ...]) -> str | None:
         if len(clauses) > self.limits.max_clauses:
@@ -480,7 +626,8 @@ class Space:
         expression = self.expression(clauses)
         if not clauses or expression is None:
             return None
-        candidate = parse_candidate(self.patch_format, expression)
+        candidate = parse_candidate(self.patch_format, expression,
+                                    observation_count=len(self._slots) if self.observation_policy else None)
         ones = bytearray((len(self._flat) + 7) // 8)
         traps = bytearray(len(ones))
         cases = [0, 0, 0]

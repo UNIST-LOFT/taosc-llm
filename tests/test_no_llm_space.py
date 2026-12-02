@@ -441,3 +441,132 @@ def test_limits_and_family_mismatches_are_rejected():
         atoms(GENERIC, [snapshot(clamps=((1, 2),))], SearchLimits())
     with pytest.raises(ValueError, match="unsupported"):
         compose("ERM CWE-823", ())
+
+
+def observation_slots(count=1):
+    return tuple({"id": index, "kind": "global", "width": 8, "signed": True,
+                  "semantic_kind": "scalar", "rva": hex(4096 + index * 8)}
+                 for index in range(count))
+
+
+def observation_snapshot(*values, status=None, clamps=()):
+    return replace(snapshot(clamps=clamps), observation_values=tuple(values),
+                   observation_status=tuple(status if status is not None else (0,) * len(values)),
+                   observation_plan_crc32=123)
+
+
+def test_stratified_observations_separate_colliding_registers_with_nullable_guards():
+    rows = {"target": [observation_snapshot(9)], "normal": [observation_snapshot(2)],
+            "missing": [observation_snapshot(0, status=(1,))]}
+    space = Space(GENERIC, rows, SearchLimits(search_policy="stratified-v2", max_atoms=16),
+                  slots=observation_slots(), crashes=frozenset({"target"}),
+                  normals=frozenset({"normal", "missing"}))
+    separating = [atom for atom in space.atoms if space.predict(((atom,),)) ==
+                  {"target": (1,), "normal": (0,), "missing": (0,)}]
+    assert separating
+    assert all("o0" in atom and "valid(o0)" in atom for atom in separating)
+    assert len(space.atoms) <= 16
+    assert space.predict((("o0 > 2",),))["missing"] == (2,)
+
+
+def test_stratified_new_observations_split_behavior_classes_and_rebuild_resume_order():
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=32, operand_depth=1)
+    rows = {"target": [observation_snapshot(9, 9)], "normal": [observation_snapshot(2, 2)]}
+    labels = {"slots": observation_slots(2), "crashes": frozenset({"target"}),
+              "normals": frozenset({"normal", "new-normal"})}
+    space = Space(GENERIC, rows, limits, **labels)
+    prior = space.revision
+    added = {"new-normal": [observation_snapshot(2, 9)]}
+    space.update(added)
+    assert space.revision == prior + 1
+    rebuilt = Space(GENERIC, added | rows, limits, **labels)
+    assert space.atoms == rebuilt.atoms
+    vectors = {tuple(space.predict(((atom,),))[case][0] for case in ("target", "normal", "new-normal"))
+               for atom in space.atoms}
+    assert (1, 0, 0) in vectors and (1, 0, 1) in vectors
+    assert len(vectors) == len(space.atoms)
+
+
+def test_residual_pool_excludes_global_behaviors_and_cannot_borrow_changed_owner_hits():
+    rows = {"a": [observation_snapshot(-5)], "b": [observation_snapshot(5)],
+            "normal": [observation_snapshot(0)]}
+    space = Space(GENERIC, rows, SearchLimits(search_policy="stratified-v2", max_atoms=1,
+                                            operand_depth=1),
+                  slots=observation_slots(), crashes=frozenset({"a"}),
+                  normals=frozenset({"normal"}))
+    local = space.residual_atoms(targets={"b": (0,)}, normals={"normal": None}, captures=rows)
+    assert local and len(local) <= 1
+    assert local == space.residual_atoms(targets={"b": (0,)}, normals={"normal": None}, captures=rows)
+    global_vectors = {tuple(sorted(space.predict(((atom,),)).items())) for atom in space.atoms}
+    for atom in local:
+        predicted = space.predict(((atom,),))
+        assert predicted["b"] == (1,) and predicted["normal"] == (0,)
+        assert tuple(sorted(predicted.items())) not in global_vectors
+    space.update({"b": [observation_snapshot(-5)]})
+    assert space.residual_atoms(targets={"b": (0,)}, normals={"normal": None}, captures=rows) == ()
+
+
+def test_stratified_cwe_observation_leaves_use_guarded_canonical_same_clamp_trees():
+    rows = {"target": [observation_snapshot(250, 350, clamps=((100, 200), (300, 400)))],
+            "normal": [observation_snapshot(150, 350, clamps=((100, 200), (300, 400)))],
+            "missing": [observation_snapshot(0, 0, status=(1, 1), clamps=((100, 200),))]}
+    space = Space(CWE, rows, SearchLimits(search_policy="stratified-v2", max_atoms=16),
+                  slots=observation_slots(2), crashes=frozenset({"target"}),
+                  normals=frozenset({"normal"}))
+    leaves = [atom for atom in space.atoms if "o0 >= i->begin" in atom]
+    assert leaves
+    assert all("valid(o0)" in atom for atom in leaves)
+    first = "valid(o0) && (o0 >= i->begin && o0 < i->end)"
+    second = "valid(o1) && (o1 >= i->begin && o1 < i->end)"
+    assert space.predict(((first,),))["target"] == (1,)
+    assert space.predict(((first,),))["normal"] == (0,)
+    assert space.predict(((first,),))["missing"] == (1,)
+    # The second safe alternative may match another clamp. It must be reduced
+    # inside the whole safe block, not ORed as an independently scored jump.
+    assert space.predict(((first, second),))["target"] == (0,)
+    assert space.predict(((first,), (second,)))["normal"] == (1,)
+
+
+@pytest.mark.parametrize("family,clamps", [(GENERIC, ()), (CWE, ((100, 200),))])
+@pytest.mark.parametrize("cap", [1, 7, 64])
+def test_stratified_zero_slots_exactly_preserves_balanced_pool(family, clamps, cap):
+    rows = {"target": [snapshot(rax=-3, clamps=clamps)],
+            "normal": [snapshot(rax=2, clamps=clamps)]}
+    labels = {"crashes": frozenset({"target"}), "normals": frozenset({"normal"})}
+    balanced = Space(family, rows, SearchLimits(max_atoms=cap), **labels)
+    stratified = Space(family, rows, SearchLimits(max_atoms=cap, search_policy="stratified-v2"), **labels)
+    assert stratified.atoms == balanced.atoms
+    assert stratified.residual_atoms(targets={"target": None}, normals={"normal": None}) == ()
+
+
+@pytest.mark.parametrize("policy", ["baseline", "boundaries", "refine", "balanced", "composed", "adaptive"])
+def test_legacy_policy_keeps_full_ordinary_vocabulary_with_bound_slots(policy):
+    rows = {"target": [observation_snapshot(9)], "normal": [observation_snapshot(2)]}
+    limits = SearchLimits(max_atoms=64, search_policy=policy)
+    labels = {"crashes": frozenset({"target"}), "normals": frozenset({"normal"})}
+    with_metadata = Space(GENERIC, rows, limits, slots=observation_slots(), **labels)
+    assert with_metadata.atoms == Space(GENERIC, rows, limits, **labels).atoms
+    assert any(" / " in atom or " % " in atom for atom in with_metadata.atoms)
+
+
+def test_cancelled_stratified_preprocessing_does_not_publish_partial_revision():
+    armed = False
+    calls = 0
+
+    def check():
+        nonlocal calls
+        if armed:
+            calls += 1
+            if calls == 20:
+                raise SearchStopped("interrupted")
+
+    rows = {"target": [observation_snapshot(9)], "normal": [observation_snapshot(2)]}
+    space = Space(GENERIC, rows, SearchLimits(search_policy="stratified-v2", max_atoms=16),
+                  slots=observation_slots(), crashes=frozenset({"target"}),
+                  normals=frozenset({"normal"}), check=check)
+    before = space.atoms, space.revision, space.predict((("o0 > 2",),))
+    armed = True
+    with pytest.raises(SearchStopped, match="interrupted"):
+        space.update({"target": [observation_snapshot(11)]})
+    armed = False
+    assert (space.atoms, space.revision, space.predict((("o0 > 2",),))) == before

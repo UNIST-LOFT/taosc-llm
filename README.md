@@ -305,7 +305,7 @@ Cancellation never promotes a draft.
 | `--max-clauses` | 12 | 1–128 |
 | `--max-factors` | 6 | 1–128 |
 | `--operand-depth` | 2 | 1–4; generic leaves have depth 1 |
-| `--search-policy` | `balanced` | `baseline`, `boundaries`, `refine`, `balanced`, `composed`, `adaptive` |
+| `--search-policy` | `balanced` | `baseline`, `boundaries`, `refine`, `balanced`, `composed`, `adaptive`, `stratified-v2` |
 
 Both the direct CLI and experiment runner accept `--search-policy`; the library
 uses `SearchLimits(search_policy=...)`. The policy is part of the saved limits
@@ -314,7 +314,11 @@ not a changed policy on an existing journal. `baseline` retains ordinary bounded
 enumeration; `boundaries` adds case-derived generic thresholds; `refine` reserves
 early refinement opportunities; `balanced` combines those two. `composed` also
 shortlists bounded multi-factor continuations; `adaptive` additionally guides
-proposals using actually evaluated improvements. All policies use the same
+proposals using actually evaluated improvements. `stratified-v2` uses bound
+slots, case-weighted cuts and per-hit behavior compression on generic ERM,
+plus residual-local proposals; CWE uses guarded closed same-clamp leaves.
+K=0 follows `balanced`. [Policy and limits](../../agent-docs/memo/extended-observation/3_ATOM_POOL_SCALING.md).
+All policies use the same
 parser, family semantics, owner proofs, trap admission and final comparator.
 
 Canonical source/descriptor/depth and stack bounds override search bounds.
@@ -885,6 +889,45 @@ survives later failure. Single requires a finite `--generation-timeout`; explici
 `--stop-after generation|dataset|warm` retains the selected artifact without
 starting verification. Single cannot reuse ERM `--binradar-run`/`--replay-socket`.
 
+### Extended observations after selection
+
+Use an authenticated `X-patch` workdir, not the upstream init directory. Generate a
+plan once and reuse it explicitly in either ERM synthesis mode:
+
+```sh
+taosc-llm-run --workdir X-patch --stop-after observations --output PLAN_RUN
+plan=PLAN_RUN/observation-analysis/observation-plan.json
+taosc-llm-run --workdir X-patch --observation-plan "$plan" --mode no-llm
+taosc-llm-run --workdir X-patch --observation-plan "$plan" --mode provider --provider-env /path/to/provider.env
+```
+
+Alternatively `--plan-observations` runs the planner and builds the cached runtime
+in one invocation. `--concrete-only` skips mutation generation, not the cached
+build needed for synthesis. Fresh observation-enabled no-LLM runs use
+`stratified-v2` unless `--search-policy` overrides it. Direct dataset-only search
+keeps `balanced`: pass `--search-policy stratified-v2` to opt in. Resume reuses
+the frozen dataset/journal, never the planner or the original plan argument.
+
+The planner samples target and normal **original** inputs from the selected
+producer. It tries the selected representative's concrete fault PC as the native
+tracer reference; both domains must actually agree for that run. If the native
+reference is independently known to differ, use standalone
+[`binradar-plan-observations --concrete-run ... --fault-reference ...`](../../agent-docs/memo/extended-observation/1_TRACER_ANALYSIS.md#implemented-command)
+and supply its output. This does not retarget the concrete or mutation oracle.
+Fresh planner output binds SHA-256 of `original-identity.json` and `minimizer.sbsv`;
+the runner also checks original ELF, selected site, full runtime plan and status.
+These digests detect mismatches; they are not a signature proving who wrote a plan.
+Supply only a trusted local planner output. Older/unbound plans cannot claim this producer handoff. Separately trusted
+manual plans remain a lower-level `binradar-setup --generate-binradar` input.
+
+Plan-only requires no provider, REA, cache build or resident. Inspect
+`run.json.observation_plan` and `analysis_status`: diagnostic-only completion is
+not a runtime plan. Only `ok` or empty `no_additional_separating_slot` can activate;
+the latter uses K=0. No silent downgrade of unsupported analysis. Builds use the
+attempt-local copy; the selector's artifacts and producer are not rewritten.
+An existing dataset/mutation run cannot adopt a different plan. Automatic
+planning bypasses a selected Single; a supplied plan for Single is an error.
+
 ### Single-first selector
 
 Per-observation QASAN deadlines default to six times the slowest
@@ -902,12 +945,12 @@ consumes unmodified upstream `taosc-init` output plus an explicit completed
 original-only `br-gen-con` run, and publishes a fresh sibling `<WORKDIR>-patch`.
 Native inputs are `args`, `poc`, `input/poc/`, `<BINARY>.orig`, `weakness`,
 `patch-format`, `patch-location`, `destinations` and `trace/`; BinRadar separately
-supplies `generate-concrete.env` and the concrete producer identity. No local
-Taosc patch, synthetic producer marker, or extra source-identity file is required.
-`taosc-guard` must resolve on PATH (or through `TAOSC_GUARD`) with matching
-installed `libexec/taosc` helpers. Loftix pins corrected upstream commit
-`32c44a015a3636358b0c2494b79fa39f6ec47916`; the preceding `0.3.0-alpha.1` tag lacks
-the two-argument guard fix. The source workdir and corpus are never modified:
+supplies `generate-concrete.env` and the concrete producer identity. No synthetic
+producer marker or extra source-identity file is required. `taosc-guard` must
+resolve on PATH (or through `TAOSC_GUARD`) with matching installed
+`libexec/taosc` helpers. The [local Loftix pin](../../agent-docs/TAOSC.md#entry-points-and-source-selection)
+includes a CWE-823 BinRadar-initialization compatibility patch. The source workdir
+and corpus are never modified:
 
 ```sh
 uv run --project utils/taosc-llm taosc-llm-patch \
@@ -1231,8 +1274,8 @@ and `--pi-sdk-root utils/taosc-llm/thirdparty/pi` to opt into a real model reque
 and finite fixture replay. Add `--pie` for the PIE fixture, subject to the cached
 execution limitation above. The fixed source has an **intentional abort**, not a
 vulnerability: original signed inputs <=0 abort, positives return 17; the fixture
-repair route returns 23. It produces real original observations and a schema-2
-dataset, not asserted register JSON. Development values are -7, 0 and 5; six
+repair route returns 23. It produces real original observations and a schema-3
+dataset. Development values are -7 (the representative, retained once), 0 and 5; six
 signed boundary inputs remain held out from the model. Replay checks original,
 cached-neutral and explicitly activated cached-candidate behavior; any fixture `passed` verdict is finite fixture
 scope only, not final BinRadar verification. Historical fixture results are not

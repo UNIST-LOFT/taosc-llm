@@ -178,6 +178,112 @@ def select_cases(dataset, records, domain="all", filters=None, same_as=None):
     return selected
 
 
+def _observation_states(dataset, record):
+    # Original-only outcomes cannot authenticate neutral slot values.
+    if record['evaluated'] is None and not record['report'].get('neutral_baseline', {}).get('compatible_control'):
+        return None
+    return _states(dataset, record)
+
+
+def _observation_value(state, slot):
+    status = state.observation_status[slot]
+    return status, state.observation_values[slot] if status == 0 else None
+
+
+def _prepare_observations(dataset, records, predicate=None, *, check=None):
+    """Revision-local display ranking; captures, not plan hints, ground contrasts.
+
+    Linear in captured slots/hits. Retain only one opposite-outcome representative
+    per full-register/hit key, never enumerate pairs or infer absent memory.
+    """
+    count = dataset.observation_binding()['count']
+    if not count:
+        return
+    slots = dataset.observation_plan()['slots']
+    requested = {int(slot) for slot in re.findall(r'\bo([0-9]+)\b', predicate or '')}
+    first, varied, separated = [None] * count, [False] * count, [0] * count
+    envelopes = {outcome: [[None, None, 0] for _ in range(count)]
+                 for outcome in ('target_crash', 'normal')}
+    comparable = {}
+    contrasts = []
+    for record in sorted(records, key=lambda item: case_order(item['report']['case_id'])):
+        if check is not None:
+            check()
+        record.pop('_obs_contrast', None)
+        states = _observation_states(dataset, record)
+        if not states:
+            continue
+        report = record['report']
+        outcome = report.get('candidate' if record['evaluated'] is not None else 'neutral_baseline', {}).get('outcome')
+        for index, state in enumerate(states):
+            if check is not None and index % 256 == 0:
+                check()
+            for slot in range(count):
+                value = _observation_value(state, slot)
+                if first[slot] is None:
+                    first[slot] = value
+                elif first[slot] != value:
+                    varied[slot] = True
+                if outcome in envelopes:
+                    envelope = envelopes[outcome][slot]
+                    envelope[2] |= 1 << value[0]
+                    if value[0] == 0:
+                        signed = wrap64(value[1])
+                        envelope[0] = signed if envelope[0] is None else min(envelope[0], signed)
+                        envelope[1] = signed if envelope[1] is None else max(envelope[1], signed)
+            if outcome not in ('target_crash', 'normal'):
+                continue
+            key = (report['domain'], record['evaluated'] is not None, index, tuple(state.registers))
+            population = comparable.setdefault(key, {})
+            opposite = population.get('normal' if outcome == 'target_crash' else 'target_crash')
+            if opposite is not None:
+                other, other_state = opposite
+                different = [slot for slot in range(count)
+                             if _observation_value(state, slot) != _observation_value(other_state, slot)]
+                if different:
+                    for slot in different:
+                        separated[slot] += 1
+                    # Only the first comparable contrast per case is displayed.
+                    if '_obs_contrast' not in record or '_obs_contrast' not in other:
+                        contrasts.append((record, state, other, other_state, index, different))
+                        record.setdefault('_obs_contrast', None)
+                        other.setdefault('_obs_contrast', None)
+            population.setdefault(outcome, (record, state))
+    def distinguishes(slot):
+        target, normal = envelopes['target_crash'][slot], envelopes['normal'][slot]
+        if not target[2] or not normal[2]:
+            return False
+        return (not target[2] & normal[2] or
+                target[2] == normal[2] == 1 and
+                (target[1] < normal[0] or normal[1] < target[0]))
+
+    roles = {'direct_fault': 0, 'control_dep': 1, 'addr_dep': 2}
+    ranked = sorted(range(count), key=lambda slot: (
+        slot not in requested, -separated[slot], not distinguishes(slot), not varied[slot],
+        roles.get(slots[slot].get('slice_role'), 3)
+            if isinstance(slots[slot].get('slice_role'), str) else 3, slot))[:16]
+    selected = tuple(sorted(ranked))
+    for record in records:
+        record['_obs_slots'] = selected
+    for record, state, other, other_state, index, different in contrasts:
+        for target, counterpart, captured in ((record, other, other_state), (other, record, state)):
+            if target.get('_obs_contrast') is None:
+                target['_obs_contrast'] = {
+                    'basis': 'actual_same_register_capture',
+                    'case_id': counterpart['report']['case_id'], 'hit_index': index,
+                    'differing_slots': [f'o{slot}' for slot in different[:16]],
+                    'slots': _project_observations(captured, different[:16])}
+
+
+def _project_observations(state, slots, *, include_all=False):
+    """At most 16 selected values plus non-OK statuses; full retrieval is explicit."""
+    selected = set(slots)
+    return {f'o{slot}': {'status': status, 'valid': status == 0,
+                        'value': str(wrap64(state.observation_values[slot])) if status == 0 else None}
+            for slot, status in enumerate(state.observation_status)
+            if include_all or slot in selected or status != 0}
+
+
 def relevant_registers(dataset, record, predicate):
     """Bounded examples from actual captures, never guessed register semantics."""
     names = [name for name in REGISTER_TO_VAR if re.search(r"\b" + name + r"\b", predicate or "")]

@@ -5,7 +5,7 @@ zero predicate activity, or a repair verdict.
 """
 from __future__ import annotations
 
-from binradar.binradar_taosc_predicates import REGISTER_TO_VAR, wrap64
+from binradar.binradar_taosc_predicates import REGISTER_TO_VAR
 
 from .cases import case_order, case_records, relevant_registers
 from .collection_metrics import candidate_admission, selection_case_sets, selection_objective
@@ -90,23 +90,57 @@ def _registers(dataset, record, predicate):
     return result
 
 
-def _observations(dataset, record, predicate):
-    """Project only captured scalar slots; never follow captured pointers."""
+def observation_inventory(dataset, records):
+    """Allowlisted metadata, not access paths or arbitrary producer annotations."""
     import re
-    from .cases import _states
-    states = _states(dataset, record)
+    from .cases import _observation_states
+    slots = dataset.observation_plan()['slots']
+    if not slots:
+        return []
+    captured = False
+    non_ok = [False] * len(slots)
+    for record in records:
+        for state in _observation_states(dataset, record) or ():
+            captured = True
+            for slot, status in enumerate(state.observation_status):
+                non_ok[slot] |= status != 0
+    inventory = []
+    hints = {'semantic_kind': {'scalar', 'size_or_index', 'pointer', 'enum_or_flags', 'scalar_signed'},
+             'slice_role': {'direct_fault', 'control_dep', 'addr_dep', 'none'},
+             'meta_op': {'obj_size', 'obj_remaining', 'is_live', 'obj_offset'}}
+    for slot in slots:
+        item = {key: slot[key] for key in ('id', 'kind', 'width', 'signed')}
+        label = slot.get('label')
+        if (isinstance(label, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,47}', label)
+                and not re.search(r'(?:[0-9a-fA-F]{12}|[0-9]{8}|0[xX][0-9a-fA-F]+)', label)):
+            item['label'] = label
+        for key, allowed in hints.items():
+            if isinstance(slot.get(key), str) and slot[key] in allowed:
+                item[key] = slot[key]
+        if type(slot.get('nullable_observed')) is bool:
+            item['nullable_observed'] = slot['nullable_observed']
+        item['capture_non_ok_observed'] = non_ok[slot['id']] if captured else None
+        inventory.append(item)
+    return inventory
+
+
+def _observations(dataset, record, predicate):
+    """Project captured scalar slots; absent/non-OK payloads are never zeros."""
+    from .cases import _observation_states, _prepare_observations, _project_observations
+    states = _observation_states(dataset, record)
     if not states or not states[0].observation_status:
         return None
-    requested = {int(slot) for slot in re.findall(r"\bo([0-9]+)\b", predicate or "")}
-    slots = sorted(requested)[:6] if requested else list(range(min(6, len(states[0].observation_status))))
-    hits = [{"hit_index": index, "slots": {f"o{slot}": {
-        "status": state.observation_status[slot],
-        "valid": state.observation_status[slot] == 0,
-        "value": str(wrap64(state.observation_values[slot]))
-            if state.observation_status[slot] == 0 else None}
-        for slot in slots}} for index, state in enumerate(states[:2])]
-    return {"basis": "candidate_capture" if record["evaluated"] is not None else "neutral_capture",
-            "hits": hits, "total_hits": len(states)}
+    if '_obs_slots' not in record:
+        _prepare_observations(dataset, [record], predicate)
+    contrast = record.get('_obs_contrast')
+    indices = sorted({0, contrast['hit_index']}) if contrast and contrast['hit_index'] else range(min(2, len(states)))
+    result = {'basis': 'candidate_capture' if record['evaluated'] is not None else 'neutral_capture',
+              'hits': [{'hit_index': index, 'slots': _project_observations(states[index], record['_obs_slots'])}
+                       for index in indices],
+              'total_hits': len(states), 'total_slots': len(states[0].observation_status)}
+    if contrast:
+        result['same_register_contrast'] = contrast
+    return result
 
 
 def _basis(record):
@@ -167,8 +201,10 @@ def _example(dataset, record, predicate):
     return result
 
 
-def sample_cases(dataset, records, *, predicate=None):
+def sample_cases(dataset, records, *, predicate=None, check=None, population=None):
     """At most three target-crash and three actual normal examples, never pages."""
+    from .cases import _prepare_observations
+    _prepare_observations(dataset, records if population is None else population, predicate, check=check)
     groups = {'crash': [], 'non_crash': []}
     for record in records:
         _, outcome = _basis(record)
@@ -199,14 +235,16 @@ def _counterexample(dataset, record, predicate, *, diagnostic=False, branch=Fals
     return result
 
 
-def feedback(dataset, evaluation):
+def feedback(dataset, evaluation, *, check=None):
     """Observed target/branch objective, separate from strict-quality diagnostics.
 
     Target failures use actual candidate outcomes; branch failures require the
     shared authenticated comparison. Every example group is bounded to three.
     Raw reports, capture identities and observed fault addresses remain private.
     """
+    from .cases import _prepare_observations
     records = case_records(dataset, evaluation)
+    _prepare_observations(dataset, records, evaluation.get('predicate'), check=check)
     case_sets = selection_case_sets(evaluation)
     groups = {key: [] for key in ('crash_regressions', 'other_crashes', 'same_branch_other_crashes',
                                   'unavailable', 'baseline_gaps', 'unproven')}
@@ -241,7 +279,7 @@ def feedback(dataset, evaluation):
     return result
 
 
-def poc_example(dataset, private_observation):
+def poc_example(dataset, private_observation, *, records=()):
     """The real original POC and its separately labeled neutral captured state."""
     original = private_observation.get('original', {}).get('outcome')
     case = {**private_observation['case'],
@@ -258,11 +296,14 @@ def poc_example(dataset, private_observation):
         outcome = _outcome(report.get(role, {}))
         if outcome is not None:
             result[role] = outcome
-    registers = _registers(dataset, {'case': case, 'evaluated': evaluated, 'report': report}, None)
+    from .cases import _prepare_observations
+    record = {'case': case, 'evaluated': evaluated, 'report': report}
+    _prepare_observations(dataset, [*records, record])
+    registers = _registers(dataset, record, None)
     if registers is not None:
         registers['basis'] = 'neutral_capture'
         result['registers'] = registers
-    observations = _observations(dataset, {'case': case, 'evaluated': evaluated, 'report': report}, None)
+    observations = _observations(dataset, record, None)
     if observations is not None:
         observations['basis'] = 'neutral_capture'
         result['observations'] = observations

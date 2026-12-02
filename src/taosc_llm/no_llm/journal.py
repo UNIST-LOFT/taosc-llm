@@ -335,6 +335,10 @@ class Journal:
         if (isinstance(header["identity"], dict)
                 and header["identity"].get("final_admission_policy") != self.identity.get("final_admission_policy")):
             raise JournalError("journal identity mismatch: final admission policy changed; start a fresh output")
+        if (isinstance(header["identity"], dict)
+                and any(header["identity"].get(field) != self.identity.get(field)
+                        for field in ("atom_policy_version", "atom_policy_implementation"))):
+            raise JournalError("journal identity mismatch: atom policy changed; start a fresh output")
         if _canonical(header["identity"]) != self._identity_bytes:
             raise JournalError("journal identity mismatch")
 

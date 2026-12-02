@@ -171,9 +171,10 @@ globalThis.fetch = async (input, init) => {
   } else if (mode === 'missing-finish') data = chunk({role:'assistant',content:'incomplete'}) + 'data: [DONE]\n\n';
   else if (mode === 'truncated') data = chunk({role:'assistant',content:'incomplete'},'stop');
   else if (count <= 2 && mode !== 'abstain' && !mode.startsWith('release-')) {
-    const name = count === 1 ? 'get_patch_context' : 'evaluate_predicate';
-    const args = count === 1 ? {context_id:context}
-      : {context_id:context,predicate:mode.startsWith('spacing-') ? spacedPredicate : 'rax <= 0'};
+    const slots = mode === 'slots';
+    const name = count === 1 ? (slots ? 'get_case' : 'get_patch_context') : 'evaluate_predicate';
+    const args = count === 1 ? (slots ? {context_id:context,case_id:'function:0',include_all_obs:true} : {context_id:context})
+      : {context_id:context,predicate:slots ? 'valid(o61) && o61 < 0' : mode.startsWith('spacing-') ? spacedPredicate : 'rax <= 0'};
     data = chunk({role:'assistant',content:'Intermediate explanation '+count,reasoning_content:'Intermediate reasoning '+count,
       tool_calls:[{index:0,id:'call-'+count,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
     data += chunk({},'tool_calls') + 'data: [DONE]\n\n';
@@ -187,7 +188,7 @@ globalThis.fetch = async (input, init) => {
   } else {
     const abstain = mode === 'abstain' || mode.endsWith('-final');
     const proposal = {schema_version:1,context_id:context,decision:abstain ? 'abstain' : 'candidate',
-      predicate:abstain ? null : mode === 'spacing-exact' ? spacedPredicate : 'rax <= 0',
+      predicate:abstain ? null : mode === 'slots' ? 'valid(o61) && o61 < 0' : mode === 'spacing-exact' ? spacedPredicate : 'rax <= 0',
       evidence_ids:[],assumptions:[],reason:'Offline transport fixture only.'};
     data = chunk({role:'assistant',content:JSON.stringify(proposal)}) + chunk({},'stop') + 'data: [DONE]\n\n';
   }
@@ -419,6 +420,25 @@ def test_pi_extended_reasoning_effort_is_not_clamped(adapter_context, tmp_path, 
     assert result["request_count"] == 3
     assert context.validate_proposal(result["final_text"])["predicate"] == "rax <= 0"
     assert not (tmp_path / "turn.errors").exists()
+
+
+def test_pi_retrieves_high_slot_and_submits_evaluated_expression(tmp_path, monkeypatch):
+    from test_context_tools import observation_context
+    root = os.environ.get('TAOSC_LLM_PI_SDK_ROOT')
+    if not root:
+        pytest.skip('set TAOSC_LLM_PI_SDK_ROOT for offline pinned-SDK tests')
+    context = observation_context(tmp_path, monkeypatch)
+    result, _ = operation((context, Path(root)), tmp_path, 'slots')
+    assert result['type'] == 'turn_complete' and result['remote_settled']
+    expression = 'valid(o61) && o61 < 0'
+    assert result['host_checked_predicates'] == [expression]
+    assert context.validate_proposal(result['final_text'])['predicate'] == expression
+    case, evaluation = [r['frame']['result'] for r in native_records(tmp_path / 'turn.jsonl')
+                        if r['direction'] == 'host' and r['frame']['type'] == 'tool_result']
+    slots = case['states']['items'][0]['observations']
+    assert slots['o61']['value'] == '-9223372036854775808' and slots['o62']['value'] is None
+    assert slots['o63']['value'] == '9223372036854775807'  # hidden on a default page
+    assert evaluation['ok'] and evaluation['mode'] == 'offline'
 
 
 def test_pi_continues_after_actual_offline_result_reference(adapter_context, tmp_path):

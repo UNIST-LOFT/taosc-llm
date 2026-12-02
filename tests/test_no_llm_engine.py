@@ -176,6 +176,160 @@ class PartitionExecution(FiniteExecution):
         return self.results[descriptor], self.result_refs[descriptor]
 
 
+class SearchPlanDataset:
+    patch_format = "ERM generic"
+    dataset_id = "finite-observations"
+
+    def __init__(self, slots=()):
+        self.slots = slots
+
+    @contextmanager
+    def validation(self, *, check=None):
+        if check is not None:
+            check()
+        yield self
+
+    def observation_plan(self):
+        return {"slots": deepcopy(self.slots), "cooccurrence_groups": []}
+
+
+class ObservationExecution(PartitionExecution):
+    # Every GPR collides. Only a captured nullable value can avoid the normal
+    # regressions of the always-repair seed; canonical evaluation stays real.
+    cases = ((-2, 0, "target_crash"), (2, 0, "target_crash"),
+             (0, 0, "normal"), (0, 1, "normal"))
+
+    def __init__(self, journal, limits, *, interrupt_at=None):
+        super().__init__(journal, limits, interrupt_at=interrupt_at)
+        self.dataset = SearchPlanDataset([{"id": 0, "kind": "global", "width": 8,
+                                          "signed": True, "semantic_kind": "scalar", "rva": "0x1000"}])
+
+    def _result(self, source):
+        candidate = parse_candidate("ERM generic", source, observation_count=1)
+        rows = []
+        for index, (value, status, original) in enumerate(self.cases):
+            state = CachedSnapshot(0, 0, (0,) * 16, observation_values=(value,),
+                                   observation_status=(status,), observation_plan_crc32=123)
+            branch = evaluate_cached_predicate(candidate.parsed, [state])[0]
+            outcome = "normal" if branch == 1 else original
+            rows.append({"case_id": f"system:{index}", "domain": "system", "branch": branch,
+                         "value": value, "observation_status": status,
+                         "report": observed_report(original, outcome, branch)})
+        return {"cases": rows, "predicate": source, "descriptor": candidate.descriptor}
+
+    def snapshots(self, result):
+        return {row["case_id"]: [CachedSnapshot(0, row["branch"], (0,) * 16,
+                observation_values=(row["value"],), observation_status=(row["observation_status"],),
+                observation_plan_crc32=123)] for row in result["cases"]}
+
+
+def test_stratified_search_selects_actual_guarded_observation_separator(tmp_path):
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=16, max_factors=1,
+                          operand_depth=1, beam_width=4, max_evaluations=24)
+    with Journal(tmp_path / "search", {"case": "observation-separator"}) as journal:
+        backend = ObservationExecution(journal, limits)
+        engine = SearchEngine(backend)
+        result = engine.run()
+        assert "o0" in result["predicate"] and "valid(o0)" in result["predicate"]
+        assert result["score"]["covered"] == ["system:0", "system:1"]
+        assert result["score"]["branch_regressions"] == []
+        actual = backend.load(result["evaluation"])
+        assert [row["branch"] for row in actual["cases"]] == [1, 1, 0, 0]
+        assert result["clauses"][0]["owners"] == ["system:0", "system:1"]
+        assert result["admission"]["status"] == "eligible"
+
+
+def test_stratified_interrupt_resume_retains_exact_atom_and_admission_order(tmp_path):
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=16, max_factors=1,
+                          operand_depth=1, beam_width=4, max_evaluations=24)
+    with Journal(tmp_path / "continuous", {"case": "continuous-observations"}) as journal:
+        engine = SearchEngine(ObservationExecution(journal, limits))
+        expected = engine.run()
+        order = list(engine.space.atoms)
+        admitted = [journal.load(event["data"]["result"])["descriptor"] for event in journal.events
+                    if event["kind"] == "finite_evaluation"]
+    output = tmp_path / "resumed"
+    identity = {"case": "resumed-observations"}
+    with Journal(output, identity) as journal:
+        engine = SearchEngine(ObservationExecution(journal, limits, interrupt_at=2))
+        assert engine.run()["termination"] == "interrupted"
+    previous = {path: path.read_bytes() for path in (output / "segments").iterdir()}
+    with Journal(output, identity, resume=True) as journal:
+        engine = SearchEngine(ObservationExecution(journal, limits))
+        assert list(engine.space.atoms) == order
+        result = engine.run()
+        assert result["predicate"] == expected["predicate"]
+        assert result["clauses"] == expected["clauses"]
+        assert result["score"] == expected["score"]
+        assert [journal.load(event["data"]["result"])["descriptor"] for event in journal.events
+                if event["kind"] == "finite_evaluation"] == admitted
+    assert all(path.read_bytes() == data for path, data in previous.items())
+
+
+def test_stratified_residual_pool_composes_complementary_observation_clauses(tmp_path):
+    class DisjointObservationExecution(ObservationExecution):
+        cases = ((-5, 0, "target_crash"), (5, 0, "target_crash"),
+                 (-2, 0, "normal"), (0, 0, "normal"), (2, 0, "normal"), (0, 1, "normal"))
+
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=1, max_factors=1,
+                          max_clauses=2, operand_depth=1, beam_width=2, max_evaluations=16)
+    with Journal(tmp_path / "search", {"case": "residual-observation-composition"}) as journal:
+        backend = DisjointObservationExecution(journal, limits)
+        engine = SearchEngine(backend)
+        global_atoms = set(engine.space.atoms)
+        result = engine.run()
+        assert result["score"]["covered"] == ["system:0", "system:1"]
+        assert result["score"]["branch_regressions"] == []
+        assert len(result["clauses"]) == 2
+        assert {tuple(clause["owners"]) for clause in result["clauses"]} == {("system:0",), ("system:1",)}
+        assert any(factor not in global_atoms for clause in result["clauses"] for factor in clause["factors"])
+        assert all("o0" in factor for clause in result["clauses"] for factor in clause["factors"])
+
+
+def test_observation_refinement_predictions_cannot_commit_or_drop_an_owner(tmp_path):
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=1, max_factors=2,
+                          operand_depth=1, beam_width=4, max_evaluations=24)
+    with Journal(tmp_path / "search", {"case": "observation-owner-gate"}) as journal:
+        backend = ObservationExecution(journal, limits)
+        engine = SearchEngine(backend)
+        engine._start_draft("introduce", "system:0")
+        engine.state["draft"]["queue"] = [["valid(o0)"]]
+        engine._step_draft()
+        engine._accept_introduction(engine.state["draft"]["best"])
+        owners = engine._required()
+        assert owners == frozenset({"system:0", "system:1"})
+        engine._start_draft("refine", "system:0", index=0)
+        draft = engine.state["draft"]
+        requests = list(backend.requests)
+        clauses = deepcopy(engine.state["clauses"])
+        first = engine._queue(draft)
+        assert engine._queue(draft) == first
+        assert backend.requests == requests and engine.state["clauses"] == clauses
+        # The negative-only cut repairs one immutable owner but loses the other.
+        assert not engine._try_refinement(draft, tuple(tuple(row["factors"]) for row in clauses),
+                                          ("valid(o0) && o0 < 0",), "not-consumed")
+        assert engine._required() == owners and engine.state["clauses"] == clauses
+
+
+def test_stratified_zero_slot_search_matches_balanced_exactly(tmp_path):
+    class ZeroSlotExecution(PartitionExecution):
+        def __init__(self, journal, limits):
+            super().__init__(journal, limits)
+            self.dataset = SearchPlanDataset()
+
+    results, requests = [], []
+    for policy in ("balanced", "stratified-v2"):
+        limits = SearchLimits(search_policy=policy, max_atoms=16, max_factors=1,
+                              operand_depth=1, beam_width=3, max_evaluations=8)
+        with Journal(tmp_path / policy, {"case": policy}) as journal:
+            backend = ZeroSlotExecution(journal, limits)
+            results.append(SearchEngine(backend).run())
+            requests.append(backend.requests)
+    assert requests[0] == requests[1]
+    for key in ("predicate", "clauses", "score", "termination", "evaluation"):
+        assert results[0][key] == results[1][key]
+
+
 class PermanentlyUnrepairedExecution(PartitionExecution):
     cases = (
         ((-2,), "target_crash", True),

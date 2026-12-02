@@ -421,6 +421,18 @@ def test_session_identity_explicitly_rejects_older_final_admission_policy(prepar
     assert all(path.read_bytes() == content for path, content in previous.items())
 
 
+def test_stratified_identity_binds_atom_version_and_implementation(prepared, monkeypatch):
+    from taosc_llm.no_llm.model import ATOM_POLICY_VERSION
+
+    monkeypatch.setattr(module, "execution_identity", lambda: {"qemu": "fixture"})
+    identity = module.session_identity(prepared, SearchLimits(search_policy="stratified-v2"),
+                                       workers=1, replay_socket=None)
+    assert identity["atom_policy_version"] == ATOM_POLICY_VERSION
+    assert identity["atom_policy_implementation"] == identity["implementation"]["no_llm/observation_atoms.py"]
+    balanced = module.session_identity(prepared, SearchLimits(), workers=1, replay_socket=None)
+    assert "atom_policy_version" not in balanced and "atom_policy_implementation" not in balanced
+
+
 @pytest.mark.parametrize("reuse", [False, True])
 @pytest.mark.parametrize("identity_mismatch", [False, True])
 def test_run_authenticates_selected_evaluation_before_publication_or_reuse(tmp_path, monkeypatch, reuse, identity_mismatch):

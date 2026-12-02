@@ -72,8 +72,15 @@ class SearchEngine:
         self.current = (self.baseline if self.state["evaluation"] == backend.baseline_ref
                         else backend.load(self.state["evaluation"]))
         self.score = Score.from_evaluation(self.population, self.current)
+        plan = {}
+        if self.limits.search_policy == "stratified-v2":
+            with backend.dataset.validation(check=backend.check_operation) as validated:
+                plan = validated.observation_plan()
         self.space = Space(self.family, self._restore_predictions(), self.limits, check=backend.check_operation,
-                           crashes=self.population.crashes, normals=self.population.normals)
+                           crashes=self.population.crashes, normals=self.population.normals,
+                           slots=plan.get("slots", ()), groups=plan.get("cooccurrence_groups", ()))
+        self._local_atom_cache = {}
+        self._local_atom_revision = self.space.revision
         if self.state["atoms"]:
             if set(self.state["atoms"]) != set(self.space.atoms):
                 raise ValueError("checkpoint atom corpus mismatch")
@@ -377,14 +384,48 @@ class SearchEngine:
                 _cost((factors,)), factors)
         return rank, signature
 
+    def _local_atoms(self, draft):
+        if not self.space.observation_policy or self.family != "ERM generic":
+            return ()
+        if self._local_atom_revision != self.space.revision:
+            self._local_atom_cache.clear()
+            self._local_atom_revision = self.space.revision
+        key = (self._branch_key(self.state), canonical(self.state["evaluation"]),
+               draft["kind"], draft["index"])
+        if key in self._local_atom_cache:
+            return self._local_atom_cache[key]
+        captures = None
+        if draft["kind"] == "introduce":
+            targets = {case: None for case in self.population.crashes - self.score.covered}
+            prefix = self.space.predict(_clauses(self.state["clauses"]))
+            normals = {case: None for case in self.population.normals if not any(prefix.get(case, ()))}
+        else:
+            clause = self.state["clauses"][draft["index"]]
+            proof = clause.get("refinement")
+            reference = proof["local_evaluation"] if proof is not None else clause["introduction"]
+            witnesses = proof["witnesses"] if proof is not None else clause["witnesses"]
+            captures = self.backend.load_snapshots(reference)
+            targets = {case: (witnesses[case]["hit"],) for case in clause["owners"]}
+            branches = self.space.predict((tuple(clause["factors"]),))
+            normals = {case: tuple(hit for hit, branch in enumerate(branches.get(case, ())) if branch == 1)
+                       for case in self.population.normals}
+        result = self.space.residual_atoms(targets=targets, normals=normals, captures=captures)
+        # Branch rotation can expose many drafts; retain at most one beam of
+        # small local pools. Regeneration depends only on checkpoint + revision.
+        if len(self._local_atom_cache) >= self.limits.beam_width:
+            self._local_atom_cache.clear()
+        self._local_atom_cache[key] = result
+        return result
+
     def _queue(self, draft):
         """Keep coverage, regression and case-membership roles, not outcomes."""
         pool, signatures = {}, {}
+        atoms = self.space.atoms + self._local_atoms(draft)
         seen = {tuple(row) for row in draft["seen"]}
         ranking = self._ranking(draft)
         for row in draft["beam"]:
             parent = tuple(row)
-            for atom in self.space.atoms:
+            for atom in atoms:
                 self.backend.check()
                 if atom in parent:
                     continue
@@ -484,7 +525,7 @@ class SearchEngine:
         draft = self.state["draft"]
         early = (draft["kind"] == "introduce" and self.score.regressions
                  and self.state["early_index"] < len(self.state["clauses"])
-                 and self.limits.search_policy in ("refine", "balanced", "composed", "adaptive"))
+                 and self.limits.search_policy in ("refine", "balanced", "composed", "adaptive", "stratified-v2"))
         if early and draft["attempt"] is None and self.state["cover_opportunities"] % 4 == 3:
             self.state["cover_opportunities"] += 1
             self.state["cover_draft"] = draft

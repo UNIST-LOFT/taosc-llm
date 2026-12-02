@@ -9,7 +9,7 @@ from .. import evaluation
 from ..dataset import PreparedDataset, canonical, sha256
 from ..execution import execution_identity
 from ..family import parse_candidate
-from .model import SearchLimits, SearchStopped
+from .model import ATOM_POLICY_VERSION, SearchLimits, SearchStopped
 
 
 def session_identity(dataset: PreparedDataset, limits: SearchLimits, *, workers: int,
@@ -22,6 +22,9 @@ def session_identity(dataset: PreparedDataset, limits: SearchLimits, *, workers:
     return {"schema_version": 1, "engine": "taosc-llm-no-llm",
             "final_admission_policy": "reject-known-predicate-traps-v1",
             "capture_protocol": "BRCHv3-schema3-observation-strict-trap",
+            **({"atom_policy_version": ATOM_POLICY_VERSION,
+                "atom_policy_implementation": sha256(sources / "observation_atoms.py")}
+               if limits.search_policy == "stratified-v2" else {}),
             "dataset_id": dataset.dataset_id, "manifest": dataset.manifest,
             "environment": dataset.execution_environment(), "runtime": execution_identity(),
             "implementation": {str(path.relative_to(sources.parent)): sha256(path)

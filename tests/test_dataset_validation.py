@@ -465,6 +465,17 @@ def test_capture_without_full_plan_sha_never_inherits_dataset_identity(dataset):
             view.snapshots(capture)
 
 
+def test_unlisted_empty_plan_is_not_authenticated_synthesis_metadata(dataset):
+    with dataset.validation() as view:
+        assert view.observation_plan() == {"slots": [], "cooccurrence_groups": []}
+    (dataset.workdir / "observation-plan.json").write_bytes(canonical({
+        "schema_version": 1, "analysis_status": "no_additional_separating_slot", "slots": [],
+        "patch_location": hex(dataset.manifest["patch"]["location"]),
+        "artifact_orig_sha256": dataset.manifest["artifacts"][dataset.binary + ".orig"]["sha256"]}))
+    with pytest.raises(ValueError, match="missing from dataset inventory"):
+        dataset.observation_plan()
+
+
 def test_frozen_runtime_sidecar_is_mandatory(dataset):
     path = dataset.artifact("fixture.brcached.brobs.json")
     path.unlink()

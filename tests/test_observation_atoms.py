@@ -1,0 +1,278 @@
+"""Captured-state behavior, not runtime execution, exercises the ranked pool."""
+from itertools import product
+
+import pytest
+from binradar import binradar_taosc_predicates as predicates
+
+from taosc_llm.family import parse_candidate
+from taosc_llm.no_llm.model import SearchLimits
+from taosc_llm.no_llm.observation_atoms import rank_atoms
+from taosc_llm.no_llm.space import Space
+
+
+def slots(count, **overrides):
+    result = [dict(id=index, kind="global", rva=index * 8, width=8,
+                   signed=True, semantic_kind="scalar") for index in range(count)]
+    for key, value in overrides.items():
+        result[int(key)].update(value)
+    return tuple(result)
+
+
+def state(values, *, status=None):
+    return predicates.CachedSnapshot(
+        0, 0, (0,) * 16,
+        observation_values=tuple(value & ((1 << 64) - 1) for value in values),
+        observation_status=tuple(status if status is not None else (0,) * len(values)),
+        observation_plan_crc32=123,
+    )
+
+
+def sparse_state(count, values, *, unavailable=()):
+    payload, status = [0] * count, [0] * count
+    for index, value in values.items():
+        payload[index] = value
+    for index, reason in unavailable:
+        payload[index] = 0
+        status[index] = reason
+    return state(payload, status=status)
+
+
+class Captures:
+    def __init__(self, rows, bound_slots, targets, normals):
+        self.states = tuple(rows)
+        self.slots = bound_slots
+        self.targets = targets
+        self.normals = normals
+        self.screened = []
+
+    def branches(self, expression, rows=None):
+        candidate = parse_candidate("ERM generic", expression, observation_count=len(self.slots))
+        return tuple(predicates.evaluate_cached_branch(candidate.parsed, row)
+                     for row in (self.states if rows is None else rows))
+
+    def signature(self, expression):
+        ones = bytearray((len(self.states) + 7) // 8)
+        traps = bytearray(len(ones))
+        for index, branch in enumerate(self.branches(expression)):
+            if branch == 1:
+                ones[index // 8] |= 1 << (index % 8)
+            elif branch == 2:
+                traps[index // 8] |= 1 << (index % 8)
+        return bytes(ones), bytes(traps)
+
+    def predict(self, expression):
+        self.screened.append(expression)
+        return self.signature(expression)
+
+    def rank(self, **kwargs):
+        arguments = dict(slots=self.slots, groups=(), states=self.states,
+                         targets=self.targets, normals=self.normals,
+                         limit=32, predict=self.predict)
+        arguments.update(kwargs)
+        return rank_atoms(**arguments)
+
+
+def test_case_weighting_ignores_repeated_hits_not_normal_cases():
+    bound = slots(2, **{"0": {"semantic_kind": "size_or_index"},
+                        "1": {"semantic_kind": "enum_or_flags"}})
+    rows = [state((-1, -1)), state((-1, 0)), state((0, -1))]
+    short = Captures(rows, bound, {"target": (0,)},
+                     {"heavy": (1,), "light-a": (2,), "light-b": (2,)})
+    long = Captures(rows, bound, {"target": (0,) * 100},
+                    {"heavy": (1,) * 1000, "light-a": (2,), "light-b": (2,)})
+    pool = short.rank()
+    assert pool == long.rank()
+    # One regressed case beats two, despite the first case's 1000 visits.
+    assert short.branches(pool[0]) == (1, 1, 0)
+
+
+def test_disjoint_cuts_keep_ordered_hits_and_guard_non_ok_outside_subset():
+    bound = slots(64, **{"63": {"semantic_kind": "size_or_index", "slice_role": "direct_fault"}})
+    rows = [sparse_state(64, {63: value}) for value in (-1, 5000, 0, 100)]
+    rows.append(sparse_state(64, {}, unavailable=((63, 1),)))
+    captures = Captures(rows, bound, {"two-hit-target": (0, 1)}, {"normal": (2, 3)})
+    pool = captures.rank()
+    outcomes = {captures.branches(atom) for atom in pool}
+    # Both atoms fire on the same case, but at different ordered witnesses.
+    assert (1, 0, 0, 0, 0) in outcomes
+    assert (0, 1, 0, 0, 0) in outcomes
+    assert all(2 not in vector for vector in outcomes)
+    # Availability on an omitted hit must still guard every generated value read.
+    assert captures.branches("o63 < 0")[-1] == 2
+    assert len(captures.screened) <= 8 * 32
+
+
+def _sum_captures():
+    bound = slots(64, **{str(index): {"semantic_kind": "size_or_index", "slice_role": "direct_fault"}
+                        for index in (0, 2, 63)})
+    triples = list(product((1, 2, 3), repeat=3))
+    triples.extend((((1 << 63) - 1, 1, 0), (-(1 << 63), -1, 0)))
+    rows = [sparse_state(64, dict(zip((0, 2, 63), triple))) for triple in triples]
+    expected = parse_candidate("ERM generic", "o0 + o2 > o63", observation_count=64)
+    branches = [predicates.evaluate_cached_branch(expected.parsed, row) for row in rows]
+    targets = {f"target:{index}": (index,) for index, branch in enumerate(branches) if branch == 1}
+    normals = {f"normal:{index}": (index,) for index, branch in enumerate(branches) if branch == 0}
+    for index, reason in ((0, 1), (2, 2), (63, 3)):
+        rows.append(sparse_state(64, {0: 100, 2: 100, 63: 0}, unavailable=((index, reason),)))
+    return Captures(rows, bound, targets, normals), tuple(branches) + (0, 0, 0)
+
+
+def test_group_sum_wrap_and_all_nullable_guards_match_space_contract():
+    captures, expected = _sum_captures()
+    pool = captures.rank(groups=((0, 2, 63),), limit=64)
+    assert expected in {captures.branches(atom) for atom in pool}
+    space = Space("ERM generic", {"all": list(captures.states)},
+                  SearchLimits(max_atoms=1), slots=captures.slots, groups=((0, 2, 63),))
+    for atom in pool:
+        assert space.predict(((atom,),))["all"] == captures.branches(atom)
+    # Operand depth one cannot introduce sums, masks, or scaled operands.
+    shallow = captures.rank(groups=((0, 2, 63),), operand_depth=1, limit=64)
+    assert expected not in {captures.branches(atom) for atom in shallow}
+
+
+def test_scaled_relation_uses_signed_wrap_and_operand_depth_budget():
+    bound = slots(2, **{str(index): {"semantic_kind": "size_or_index"} for index in range(2)})
+    rows = [state(pair) for pair in product((1, 2, 3, (1 << 63) - 1), (2, 4, 8))]
+    captures = Captures(rows, bound, {}, {})
+    expected = captures.branches("o0 * 4 > o1")
+    captures.targets = {f"target:{index}": (index,) for index, branch in enumerate(expected) if branch}
+    captures.normals = {f"normal:{index}": (index,) for index, branch in enumerate(expected) if not branch}
+    assert expected[-3:] == (0, 0, 0)  # Signed wrapping, not positive host multiplication.
+    pool = captures.rank()
+    assert expected in {captures.branches(atom) for atom in pool}
+    shallow = captures.rank(operand_depth=1, fallback=("o0 * 4 > o1",))
+    assert expected not in {captures.branches(atom) for atom in shallow}
+
+
+def test_pointer_hints_and_mixed_types_do_not_fit_absolute_addresses():
+    base = 1 << 44
+    bound = slots(4, **{"0": {"semantic_kind": "pointer", "slice_role": "direct_fault"},
+                        "1": {"semantic_kind": "pointer", "slice_role": "direct_fault"},
+                        "2": {"semantic_kind": "size_or_index"},
+                        "3": {"semantic_kind": "enum_or_flags"}})
+    rows = [state((base, base, 4, 1)), state((base + 256, base + 256, 8, 2)),
+            state((base + 512, base + 1024, 6, 1)), state((base + 2048, base + 4096, 6, 2))]
+    captures = Captures(rows, bound, {"a": (0,), "b": (1,)}, {"c": (2,), "d": (3,)})
+    pool = captures.rank(groups=((0, 1, 2, 3),), fallback=(
+        f"o0 == {base}", f"o0 < {base + 1024}", "o0 / 4 > o2", "o2 > o3", "o3 * 4 > o2"))
+    assert (1, 1, 0, 0) in {captures.branches(atom) for atom in pool}
+    # Preserve only pointer equality/NULL relationships, reversing unrelated
+    # ordering and relocating each address. An absolute cut or pointer/size
+    # comparison would change behavior despite unchanged permitted facts.
+    relocated = [state((base * 2, base * 2, 4, 1)),
+                 state((base * 2 + 256, base * 2 + 256, 8, 2)),
+                 state((base * 3, base * 2, 6, 1)),
+                 state((base * 4, base * 3, 6, 2))]
+    for atom in pool:
+        assert captures.branches(atom, relocated) == captures.branches(atom)
+
+
+def test_late_address_like_value_restricts_revision_local_type():
+    base = 1 << 44
+    rows = [state((value,)) for value in range(18)] + [state((base,)), state((base + 4096,))]
+    captures = Captures(rows, slots(1), {"target": (18,)}, {"normal": tuple(range(18)) + (19,)})
+    pool = captures.rank(fallback=(f"o0 == {base}", f"o0 < {base + 1}"))
+    assert pool
+    relocated = [*rows[:18], state((base * 2,)), state((base * 2 + 4096,))]
+    for atom in pool:
+        assert captures.branches(atom, relocated) == captures.branches(atom)
+
+
+def test_compression_exclusion_and_new_evidence_split_high_slot_classes():
+    bound = slots(64)
+    rows = [sparse_state(64, {62: 7, 63: 7}), sparse_state(64, {62: 2, 63: 2})]
+    before = Captures(rows, bound, {"a": (0,)}, {"normal": (1,)})
+    initial = before.rank(fallback=("o62 > 2", "o63 > 2", "o62 > 2"))
+    assert len({before.signature(atom) for atom in initial}) == len(initial)
+    assert initial == before.rank(fallback=("o62 > 2", "o63 > 2", "o62 > 2"))
+    after = Captures([*rows, sparse_state(64, {62: 2, 63: 9})], bound,
+                     {"a": (0,), "new": (2,)}, {"normal": (1,)})
+    revised = after.rank()
+    signatures = {after.signature(atom) for atom in revised}
+    assert after.signature("o62 > 2") in signatures
+    assert after.signature("o63 > 2") in signatures
+    assert after.signature("o62 > 2") != after.signature("o63 > 2")
+    assert revised == after.rank()
+    excluded = after.signature(revised[0])
+    residual = after.rank(exclude=(excluded,))
+    assert excluded not in {after.signature(atom) for atom in residual}
+    # Ranking on a new residual subset uses the same full-state signature space.
+    residual = after.rank(targets={"new": (2,)}, exclude=(excluded,))
+    assert all(after.branches(atom)[2] == 1 for atom in residual)
+
+
+def test_full_state_compression_includes_traps_not_only_ones_or_case_sets():
+    bound = slots(2, **{"0": {"semantic_kind": "size_or_index"},
+                        "1": {"semantic_kind": "size_or_index"}})
+    captures = Captures([state((4, 2)), state((0, 0)), state((0, 1))], bound,
+                        {"target": (0,)}, {"normal": (2,)})
+    safe = "o0 / (o1 + 1) > 0"
+    trapping = "o0 / o1 > 0"
+    assert captures.signature(safe)[0] == captures.signature(trapping)[0]
+    assert captures.signature(safe)[1] != captures.signature(trapping)[1]
+    pool = captures.rank(fallback=(safe, trapping), operand_depth=3)
+    signatures = {captures.signature(atom) for atom in pool}
+    assert captures.signature(safe) in signatures
+    assert captures.signature(trapping) in signatures
+
+
+def test_invariant_filter_is_revision_local_and_empty_targets_have_no_atoms():
+    bound = slots(1)
+    unchanged = Captures([state((7,)), state((7,))], bound,
+                         {"target": (0,)}, {"normal": (1,)})
+    assert unchanged.rank(fallback=("o0 > 0",)) == ()
+    changed = Captures([state((7,)), state((2,))], bound,
+                       {"target": (0,)}, {"normal": (1,)})
+    assert any(changed.branches(atom) == (1, 0) for atom in changed.rank())
+    assert changed.rank(targets={"empty": ()}) == ()
+    assert changed.rank(targets={}) == ()
+    # An observed status change is variation even with identical zero payloads.
+    unavailable = Captures([state((0,), status=(1,)), state((0,))], bound,
+                           {"target": (0,)}, {"normal": (1,)})
+    assert any(unavailable.branches(atom) == (1, 0) for atom in unavailable.rank())
+
+
+def test_malformed_fallback_and_hostile_groups_have_bounded_screen_cost():
+    bound = slots(64, **{"63": {"semantic_kind": "size_or_index"}})
+    captures = Captures([sparse_state(64, {63: 9}), sparse_state(64, {63: 2})], bound,
+                        {"target": (0,)}, {"normal": (1,)})
+    groups_seen = 0
+
+    def groups():
+        nonlocal groups_seen
+        while True:
+            groups_seen += 1
+            yield [63, True, -1, "63", 64, *range(64)] * 100
+
+    fallback_seen = 0
+
+    def fallback():
+        nonlocal fallback_seen
+        while True:
+            fallback_seen += 1
+            yield "o64 > 0" if fallback_seen % 2 else "o63 > 0 trailing"
+
+    pool = captures.rank(limit=3, groups=groups(), fallback=fallback())
+    assert pool
+    assert len(pool) <= 3
+    assert len(captures.screened) <= 24
+    assert groups_seen <= 128
+    assert fallback_seen <= 24
+    assert all(1 in captures.branches(atom) for atom in pool)
+    with pytest.raises(ValueError, match="64"):
+        captures.rank(slots=slots(65))
+
+
+def test_cancellation_propagates_instead_of_returning_partial_pool():
+    captures = Captures([state((9,)), state((2,))], slots(1),
+                        {"target": (0,)}, {"normal": (1,)})
+    calls = 0
+
+    def check():
+        nonlocal calls
+        calls += 1
+        if calls == 12:
+            raise InterruptedError("cancelled")
+
+    with pytest.raises(InterruptedError, match="cancelled"):
+        captures.rank(check=check)

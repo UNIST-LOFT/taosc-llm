@@ -73,6 +73,20 @@ def test_resume_preserves_all_old_bytes_and_payload_identity(tmp_path):
     assert len(segments(directory)) == 3
 
 
+@pytest.mark.parametrize("field", ["atom_policy_version", "atom_policy_implementation"])
+def test_resume_rejects_changed_observation_atom_policy_without_rewriting(tmp_path, field):
+    directory = tmp_path / "search"
+    identity = {**IDENTITY, "atom_policy_version": "stratified-v2-1",
+                "atom_policy_implementation": "a" * 64}
+    with Journal(directory, identity) as journal:
+        journal.append("checkpoint", {"revision": 1})
+    old = snapshot(directory)
+    with pytest.raises(JournalError, match="atom policy changed; start a fresh output"):
+        with Journal(directory, {**identity, field: "changed"}, resume=True):
+            pytest.fail("changed atom semantics must not resume")
+    assert snapshot(directory) == old
+
+
 def test_append_does_not_share_nested_event_data_with_the_caller(tmp_path):
     directory = tmp_path / "search"
     data = {"revision": {"owners": ["case-1"]}}

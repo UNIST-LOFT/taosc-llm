@@ -172,8 +172,8 @@ class PreparedDataset:
                 return row
         raise ValueError(f"unknown dataset case: {case_id}")
 
-    def observation_binding(self) -> dict:
-        """Authenticate the frozen full plan identity, independently of BRCH CRC."""
+    def _observation_metadata(self) -> tuple[dict, dict]:
+        """Bind synthesis metadata to the exact plan used by the cached runtime."""
         def load():
             for name in ("brobs_plan.inc", "br-observation.h", self.binary + ".brcached.brobs.json"):
                 if name not in self.manifest["artifacts"]:
@@ -185,8 +185,22 @@ class PreparedDataset:
                 raise ValueError("runtime manifest family mismatch")
             if self.manifest.get("observation") != binding:
                 raise ValueError("dataset observation plan identity mismatch")
-            if observation_plan.load_observation_binding(self.workdir) != binding:
-                raise ValueError("frozen observation plan identity mismatch")
+            name = "observation-plan.json"
+            path = self.workdir / name
+            record = self.manifest["artifacts"].get(name)
+            if record is None:
+                if os.path.lexists(path) or binding["count"]:
+                    raise ValueError("frozen observation plan missing from dataset inventory")
+                metadata = {"slots": [], "cooccurrence_groups": []}
+            else:
+                if self._verify(record) != path:
+                    raise ValueError("invalid frozen observation plan path")
+                plan, expected = observation_plan.load_observation_plan(
+                    path, original_sha256=self.manifest["artifacts"][self.binary + ".orig"]["sha256"],
+                    patch_location=self.manifest["patch"]["location"])
+                if expected != binding:
+                    raise ValueError("frozen observation plan identity mismatch")
+                metadata = {"slots": plan["slots"], "cooccurrence_groups": plan.get("cooccurrence_groups", [])}
             environment = observation_plan.artifact_observation_environment(
                 self.artifact(self.binary + ".brcached"),
                 original=self.artifact(self.binary + ".orig"))
@@ -194,8 +208,16 @@ class PreparedDataset:
                     or int(environment.get("BINRADAR_BROBS_COUNT", "-1")) != binding["count"]
                     or int(environment.get("BINRADAR_BROBS_CRC32", "-1"), 0) != binding["plan_crc32"]):
                 raise ValueError("runtime observation plan identity mismatch")
-            return binding
-        return dict(self._memo("observation-binding", None, load))
+            return binding, metadata
+        return self._memo("observation-metadata", None, load)
+
+    def observation_binding(self) -> dict:
+        """Authenticate the frozen full plan identity, independently of BRCH CRC."""
+        return dict(self._observation_metadata()[0])
+
+    def observation_plan(self) -> dict:
+        """Owned slot and cooccurrence hints; the private analyzer report is not model input."""
+        return deepcopy(self._observation_metadata()[1])
 
     def validate_descriptor(self, descriptor: str):
         parsed = predicates.parse_predicate_descriptor(descriptor)

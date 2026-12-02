@@ -136,13 +136,13 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                     replay_socket: Path | None = None,
                     cache_dir: Path | None = None, poc: dict | None = None,
                     references: dict[str, str] | None = None) -> SynthesisContext:
-    from .dataset import PreparedDataset, load_dataset, read_json
+    from .dataset import PreparedDataset, load_dataset
     from .family import grammar_contract
     from .analysis import analysis_inventory
     from .cases import case_records
     from .evidence import oracle_reference, poc_diagnostic
     from .poc import poc_observation
-    from .presentation import poc_example, sample_cases
+    from .presentation import observation_inventory, poc_example, sample_cases
     if not isinstance(dataset, PreparedDataset):
         dataset = load_dataset(Path(dataset))
     if type(workers) is not int or not 1 <= workers <= 32:
@@ -158,7 +158,8 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
         analysis = analysis_inventory(validated)
         for view in [*analysis.get("windows", []), *analysis.get("references", {}).values()]:
             view.pop("next_offset", None)
-        original_poc = poc_example(validated, poc) if poc and poc.get("case") else {}
+        records = case_records(validated)
+        original_poc = poc_example(validated, poc, records=records) if poc and poc.get("case") else {}
         if not original_poc and poc and poc.get("note"):
             original_poc["warning"] = poc["note"]
         diagnostic = poc_diagnostic(validated)
@@ -180,10 +181,9 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                          if validated.manifest['patch']['destination'] == 0 else {})},
             "grammar_contract": grammar_contract(validated.patch_format,
                 observation_count=validated.observation_binding()["count"]),
-            "observation_slots": (read_json(validated.artifact("observation-plan.json"))["slots"]
-                if "observation-plan.json" in validated.manifest["artifacts"] else []),
+            "observation_slots": observation_inventory(validated, records),
             "analysis": analysis, "original_poc": original_poc,
-            "examples": sample_cases(validated, case_records(validated)),
+            "examples": sample_cases(validated, records),
             "targets": {domain: {key: target[key] for key in ("address", "source", "image", "offset")
                                   if target.get(key) is not None}
                         for domain, target in targets.items() if target is not None},

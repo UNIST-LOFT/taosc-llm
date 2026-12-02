@@ -148,6 +148,18 @@ def _bind_selection(args, expected=None) -> dict:
     return selection
 
 
+def _selected_observation_plan(path: Path, selection: dict) -> dict:
+    from binradar.observation_plan import load_observation_plan
+
+    concrete = selection["concrete"]
+    plan, binding = load_observation_plan(path, original_sha256=concrete["original_sha256"],
+                                          patch_location=int(selection["patch_location"], 16))
+    if plan.get("concrete_source") != {"identity_sha256": concrete["identity"]["sha256"],
+                                       "minimizer_sha256": concrete["minimizer_sha256"]}:
+        raise ValueError("observation plan does not bind the selected concrete producer; regenerate with --concrete-run")
+    return {"analysis_status": plan["analysis_status"], "binding": binding}
+
+
 def _synthesis_options(args) -> None:
     if args.stop_after == "synthesis":
         if args.mode == "manual" and args.predicate is None:
@@ -163,18 +175,24 @@ def _preflight(args) -> None:
     if args.dataset is None and os.path.lexists(args.workdir / "patch-selection.json"):
         selection = _bind_selection(args)
         if selection["selection"] == "single":
+            if args.observation_plan is not None:
+                raise ValueError("an explicit observation plan cannot be applied to a selected Single artifact")
             if args.binradar_run is not None or args.replay_socket is not None:
                 raise ValueError("selected Single verification cannot reuse ERM mutation/replay runs")
             if args.generation_timeout == 0:
                 raise ValueError("selected Single verification requires a finite --generation-timeout")
             return None
+        if args.observation_plan is not None:
+            args._admitted_plan = _selected_observation_plan(args.observation_plan, selection)
+    elif args.plan_observations or args.observation_plan is not None:
+        raise ValueError("observation planning/import requires an authenticated taosc-llm-patch workdir")
     _synthesis_options(args)
     if args.dataset is not None:
         from .dataset import load_dataset
         dataset = load_dataset(args.dataset)
         if args.mode == "manual" and args.stop_after == "synthesis":
             from .family import parse_candidate
-            parse_candidate(dataset.patch_format, args.predicate)
+            parse_candidate(dataset.patch_format, args.predicate, observation_count=dataset.observation_binding()["count"])
     else:
         patch_format = None
         subject = args.workdir if getattr(args, "_patch_selection", None) else args.subject
@@ -215,7 +233,7 @@ def _preflight(args) -> None:
                 raise ValueError("external replay endpoint must be ready before reuse")
     if args.mode == "provider" and args.stop_after == "synthesis":
         _provider_preflight(args)
-    if args.dataset is None and args.stop_after != "generation":
+    if args.dataset is None and args.stop_after not in ("observations", "generation"):
         rea = args.rea or os.environ.get("TAOSC_LLM_REA")
         if rea:
             executable = shutil.which(rea)
@@ -259,6 +277,8 @@ def _resume_record(root: Path, args) -> dict:
     if (not isinstance(saved, dict) or not isinstance(record.get("dataset"), str)
             or any(name not in saved for name in ("execution_workers", *_SEARCH_OPTIONS))):
         raise ValueError("runner resume metadata is incomplete")
+    if not args._search_policy_explicit and (saved.get("plan_observations") or saved.get("observation_plan")):
+        args.search_policy = saved["search_policy"]
     for name in ("execution_workers", *_SEARCH_OPTIONS):
         if getattr(args, name) != saved[name]:
             raise ValueError(f"resume must preserve --{name.replace('_', '-')}")
@@ -385,6 +405,39 @@ class Experiment:
             shutil.copy2(self.args.workdir / relative, target)
         return private
 
+    def _prepare_observations(self, selection: dict, workdir: Path, concrete: Path) -> None:
+        """Plan against original-only evidence; activate only in our cache-build copy."""
+        from .preparation import _copy
+
+        args = self.args
+        source = args.observation_plan or self.root / "observation-analysis" / "observation-plan.json"
+        record = self.record["observation_plan"] = {"source": "generated" if args.plan_observations else "supplied",
+                                                  "path": str(source)}
+        self.persist()
+        if args.plan_observations:
+            self.stage("plan-observations", _python(
+                "binradar.plan_observations", "--binary", workdir / (selection["binary"] + ".orig"),
+                "--patch-location", selection["patch_location"], "--fault-reference", hex(selection["target"]["fault_addr"]),
+                "--concrete-run", concrete, "--output-dir", source.parent), cwd=workdir)
+            summary = _read_json(self.log / "plan-observations.json")
+            if (summary.get("plan") != str(source) or source.is_symlink() or not source.is_file()
+                    or not isinstance(summary.get("analysis_status"), str)
+                    or type(summary.get("slots")) is not int or not 0 <= summary["slots"] <= 64):
+                raise StageFailure("planner returned no complete observation analysis")
+            record.update(analysis_status=summary["analysis_status"], slots=summary["slots"])
+            self.persist()
+            if args.stop_after == "observations":
+                return  # A diagnostic-only analysis is reportable, never an active runtime plan.
+        frozen = _copy(source, workdir, "observation-plan.json")
+        details = _selected_observation_plan(workdir / frozen["path"], selection)
+        if args.observation_plan is not None and details != args._admitted_plan:
+            raise ValueError("observation plan changed since preflight")
+        if args.mode == "manual" and args.stop_after == "synthesis":
+            from .family import parse_candidate
+            parse_candidate(selection["patch_format"], args.predicate, observation_count=details["binding"]["count"])
+        record.update(**details, file_sha256=frozen["sha256"], slots=details["binding"]["count"])
+        self.persist()
+
     def prepare(self) -> Path | None:
         args = self.args
         workdir, subject = args.workdir, args.subject
@@ -393,11 +446,15 @@ class Experiment:
             workdir = subject = self._copy_selection(selection, "preparation-workdir")
             self.record["preparation_workdir"] = str(workdir)
         concrete = args.concrete_run or self.root / "concrete"
-        mutation = None if args.concrete_only else args.binradar_run or self.root / "binradar"
+        mutation = None if args.concrete_only or args.stop_after == "observations" else args.binradar_run or self.root / "binradar"
         self.record["sources"] = {"concrete_run": str(concrete),
                                   "binradar_run": str(mutation) if mutation else None,
                                   "owns_concrete": args.concrete_run is None,
                                   "owns_binradar": mutation is not None and args.binradar_run is None}
+        if args.plan_observations or args.observation_plan is not None:
+            self._prepare_observations(selection, workdir, concrete)
+            if args.stop_after == "observations":
+                return None
         rea = self.resolve_rea() if args.stop_after != "generation" else None
         if args.concrete_run is None:
             self.stage("prepare-concrete", _python("binradar.binradar_setup", "--generate-concrete",
@@ -606,6 +663,8 @@ class Experiment:
         args = self.args
         selection = getattr(args, "_patch_selection", None)
         if selection is not None and selection["selection"] == "single":
+            if args.plan_observations:
+                self.record["observation_plan"] = {"source": "not_applicable", "reason": "selected-single"}
             return self.verify_single(selection)
         dataset = args.dataset if args.dataset is not None else self.prepare()
         if dataset is None:

@@ -72,7 +72,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     for name, help_text in path_options.items():
         parser.add_argument(f"--{name}", type=Path, help=help_text)
     parser.add_argument("--concrete-only", action="store_true")
-    parser.add_argument("--stop-after", choices=("generation", "dataset", "warm", "synthesis"), default="synthesis")
+    observations = parser.add_mutually_exclusive_group()
+    observations.add_argument("--plan-observations", action="store_true",
+                              help="run the offline planner on the selected ERM's concrete corpus before building its cache")
+    observations.add_argument("--observation-plan", type=Path,
+                              help="use an explicit planner output bound to the selected ERM and its concrete producer")
+    parser.add_argument("--stop-after", choices=("observations", "generation", "dataset", "warm", "synthesis"), default="synthesis")
     parser.add_argument("--run-prefix", type=_prefix,
                         help="default taosc-llm-no-llm-out (no-llm), otherwise taosc-llm-out")
     parser.add_argument("--run-id", type=_run_id,
@@ -111,6 +116,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     search_names += ("search_policy",)
     args = parser.parse_args(argv)
 
+    if args.stop_after == "observations":
+        if args.observation_plan is not None:
+            parser.error("--stop-after observations generates a new plan; omit --observation-plan")
+        args.plan_observations = True
+    observation_workflow = args.plan_observations or args.observation_plan is not None
+    if observation_workflow and (args.dataset is not None or args.binradar_run is not None or args.resume):
+        parser.error("observation planning/import requires fresh preparation, not --dataset, --binradar-run or --resume")
+    if observation_workflow and args.concrete_only and args.stop_after == "generation":
+        parser.error("no cached runtime to activate; use --stop-after observations or dataset")
     if args.output is not None and (args.run_prefix is not None or args.run_id is not None):
         parser.error("--output conflicts with explicitly supplied --run-prefix/--run-id")
     if args.dataset is not None:
@@ -134,6 +148,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--execution-workers must be between 1 and 32")
     if args.generation_timeout < 0:
         parser.error("--generation-timeout must be nonnegative whole seconds")
+    if args.stop_after == "observations" and (args.forkserver_child_timeout is not None or args.binradar_representative_budget is not None):
+        parser.error("--stop-after observations does not launch a forkserver")
     if args.binradar_representative_budget is not None:
         if not 0 <= args.binradar_representative_budget <= 2147483647:
             parser.error("--binradar-representative-budget must be in 0..2147483647")
@@ -154,6 +170,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         if args.output is None and args.run_id in (None, "n"):
             parser.error("--resume requires --output or a non-n --run-id")
 
+    args._search_policy_explicit = args.search_policy is not None
+    if observation_workflow and args.mode == "no-llm" and args.search_policy is None:
+        args.search_policy = "stratified-v2"
     for name in search_names:
         if getattr(args, name) is None:
             setattr(args, name, getattr(limits, name))
@@ -173,7 +192,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     args.subject = _absolute(args.subject if args.subject is not None else args.cwd, args.cwd)
     args._workdir_explicit = args.workdir is not None
     args.workdir = _absolute(args.workdir if args.workdir is not None else Path("workdir-0.1.24"), args.subject)
-    for name in ("dataset", "concrete_run", "binradar_run", "replay_socket", "output", "provider_env", "pi_sdk_root"):
+    for name in ("dataset", "concrete_run", "binradar_run", "replay_socket", "output", "provider_env", "pi_sdk_root", "observation_plan"):
         value = getattr(args, name)
         if value is not None:
             setattr(args, name, _absolute(value, args.cwd))

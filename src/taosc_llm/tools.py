@@ -55,8 +55,9 @@ def tool_definitions():
         ("list_cases", "Up to three target-crash and three normal examples, not an exhaustive listing. Candidate-outcome/activation filters and candidate_outcome similarity require a returned result_id. baseline_outcome means the same-case neutral p0 outcome, not original POC. same_as uses explicit known features and excludes its reference case.",
          {"domain": choice(("system", "function", "all")), "result_id": identifier,
           "filters": filters, "same_as": same_as}, []),
-        ("get_case", "Inspect one case and its captured registers; state_id reads captured stack bytes.",
-         {"case_id": identifier, "result_id": identifier, "state_id": identifier, "cursor": cursor}, ["case_id"]),
+        ("get_case", "Inspect captured registers and up to 16 distinguishing observation values plus non-OK statuses. include_all_obs=true returns every bound slot on each existing state page; state_id reads captured stack bytes.",
+         {"case_id": identifier, "result_id": identifier, "state_id": identifier, "cursor": cursor,
+          "include_all_obs": {"type": "boolean"}}, ["case_id"]),
         ("evaluate_predicate", "Check existing captures only; return missed target crashes and regressions. Does not execute.",
          {"predicate": predicate}, ["predicate"]),
         ("test_candidate", "Host evaluation, including execution when needed; return missed target crashes and regressions.",
@@ -83,6 +84,9 @@ def _validate(value, schema):
     elif kind == "integer":
         if type(value) is not int or not schema.get("minimum", 0) <= value <= schema.get("maximum", 2**53 - 1):
             raise ToolError("invalid_arguments", "integer argument is outside its bounds")
+    elif kind == "boolean":
+        if type(value) is not bool:
+            raise ToolError("invalid_arguments", "invalid boolean argument")
     elif kind == "array":
         if not isinstance(value, list) or not schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", 128):
             raise ToolError("invalid_arguments", "invalid array argument")
@@ -122,7 +126,7 @@ def _page(context, scope, records, cursor):
     return result
 
 
-def _candidate(dataset, expression, *, observation_count=None):
+def _candidate(dataset, expression, *, observation_count):
     from .family import parse_candidate
     if not isinstance(expression, str) or not expression.strip() or len(expression.encode()) > MAX_EXPRESSION:
         raise ToolError("invalid_predicate", "predicate exceeds expression bound")
@@ -139,7 +143,7 @@ def _known_result(context, result_id):
     return context._results[result_id]
 
 
-def _case_examples(context, dataset, args):
+def _case_examples(context, dataset, args, *, check=None):
     from .cases import case_records, select_cases
     from .presentation import sample_cases
     evaluation = _known_result(context, args["result_id"]) if args.get("result_id") else None
@@ -150,24 +154,26 @@ def _case_examples(context, dataset, args):
             raise ToolError("invalid_arguments", "candidate_outcome and activation require result_id; "
                             "call evaluate_predicate or test_candidate, then use its returned result_id")
     try:
-        records = select_cases(dataset, case_records(dataset, evaluation), args.get("domain", "all"),
+        population = case_records(dataset, evaluation)
+        records = select_cases(dataset, population, args.get("domain", "all"),
                                args.get("filters", {}), args.get("same_as"))
     except KeyError as error:
         raise ToolError("out_of_scope", str(error)) from None
     except ValueError as error:
         raise ToolError("invalid_arguments", str(error)) from None
-    result = sample_cases(dataset, records, predicate=(evaluation or {}).get("predicate"))
+    result = sample_cases(dataset, records, predicate=(evaluation or {}).get("predicate"),
+                          check=check, population=population)
     for examples in result.values():
         for example in examples:
             context._evidence_ids.add(example["case_id"])
     return result
 
 
-def _result(context, dataset, result_id):
+def _result(context, dataset, result_id, *, check=None):
     from .presentation import feedback
     result = _known_result(context, result_id)
     return {"result_id": result_id, "predicate": result.get("predicate"),
-            "mode": result.get("evaluation_mode", "recorded"), **feedback(dataset, result)}
+            "mode": result.get("evaluation_mode", "recorded"), **feedback(dataset, result, check=check)}
 
 
 def _resolve_case(dataset, case_id):
@@ -178,7 +184,7 @@ def _resolve_case(dataset, case_id):
         raise ToolError("out_of_scope", "use a returned case_id") from None
 
 
-def _case_detail(context, dataset, args):
+def _case_detail(context, dataset, args, *, check=None):
     from binradar import binradar_taosc_predicates as predicates
     from .evaluation import _snapshots
     from .evidence import project_case
@@ -199,12 +205,14 @@ def _case_detail(context, dataset, args):
     result = {"case": compact_case(dataset, report, predicate=evaluation.get("predicate"))}
     capture = (evaluated if evaluated is not None else case).get("capture")
     scope = case["id"] + ":" + (result_id or "neutral")
+    include_all = args.get('include_all_obs', False)
+    state_scope = 'states:' + scope + ':all_obs:' + str(include_all)
     state_id = args.get("state_id")
     if capture is None or capture.get("complete") is not True or (result_id and report["activation"]["status"] == "unknown"):
         if state_id is not None:
             raise ToolError("out_of_scope", "state is not captured for this observation")
         if args.get("cursor") is not None:
-            _offset(context, "states:" + scope, args["cursor"])
+            _offset(context, state_scope, args["cursor"])
             raise ToolError("invalid_cursor", "no state continuation")
         result["note"] = "No captured registers for this observation."
         return result
@@ -213,6 +221,20 @@ def _case_detail(context, dataset, args):
     except (ValueError, OSError, KeyError, TypeError):
         raise ToolError("not_available", "capture failed validation") from None
     result["basis"] = "candidate_capture" if result_id else "neutral_capture"
+    from .cases import case_records, _prepare_observations, _project_observations
+    selected = ()
+    if dataset.observation_binding()['count']:
+        records = case_records(dataset, evaluation if result_id else None)
+        record = {'case': case, 'evaluated': evaluated, 'report': report, 'states': states}
+        records = [item for item in records if item['report']['case_id'] != case['id']]
+        records.append(record)
+        _prepare_observations(dataset, records, evaluation.get('predicate'), check=check)
+        selected = record['_obs_slots']
+        result['observation_view'] = {'total_slots': dataset.observation_binding()['count'],
+                                      'include_all_obs': include_all}
+        if record.get('_obs_contrast'):
+            result['observation_view']['same_register_contrast'] = record['_obs_contrast']
+            context._evidence_ids.add(record['_obs_contrast']['case_id'])
 
     def project(index):
         state = states[index]
@@ -222,10 +244,7 @@ def _case_detail(context, dataset, args):
                  "registers": {name: str(predicates.wrap64(state.registers[position]))
                                for name, position in predicates.REGISTER_TO_VAR.items()}}
         if state.observation_status:
-            value["observations"] = {f"o{slot}": {"status": status,
-                "valid": status == 0, "value": str(predicates.wrap64(state.observation_values[slot]))
-                if status == 0 else None}
-                for slot, status in enumerate(state.observation_status)}
+            value['observations'] = _project_observations(state, selected, include_all=include_all)
         if state.clamps:
             value["clamps"] = [[str(begin), str(end)] for begin, end in state.clamps]
         if state.is_CWE805 and state.stack:
@@ -233,7 +252,7 @@ def _case_detail(context, dataset, args):
         return value
 
     if state_id is None:
-        page = _page(context, "states:" + scope, range(len(states)), args.get("cursor"))
+        page = _page(context, state_scope, range(len(states)), args.get("cursor"))
         page["items"] = [project(index) for index in page["items"]]
         result["states"] = page
         return result
@@ -306,7 +325,8 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             # A rejected expression cannot read evidence, publish a result or
             # execute a target. Successful parsing grants no trust: below we
             # still authenticate the whole dataset and parse its bound family.
-            _candidate(context.dataset, args["predicate"])
+            _candidate(context.dataset, args["predicate"],
+                       observation_count=context.projection['grammar_contract']['observations']['count'])
         scope = (context.dataset.validation() if operation_check is None
                  else context.dataset.validation(check=operation_check))
         with scope as dataset:
@@ -320,11 +340,11 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             elif name == "get_function_analysis":
                 result = _analysis(context, dataset, args)
             elif name == "list_cases":
-                result = _case_examples(context, dataset, args)
+                result = _case_examples(context, dataset, args, check=operation_check)
             elif name == "get_case":
-                result = _case_detail(context, dataset, args)
+                result = _case_detail(context, dataset, args, check=operation_check)
             elif name == "get_candidate_result":
-                result = _result(context, dataset, args["result_id"])
+                result = _result(context, dataset, args["result_id"], check=operation_check)
             else:
                 from .evaluation import evaluate_dataset
                 candidate = _candidate(dataset, args["predicate"],
@@ -337,7 +357,7 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                     operation_check()
                 result_id = context.reference(digest(canonical(evaluation)), kind="r")
                 context._results[result_id] = evaluation
-                result = _result(context, dataset, result_id)
+                result = _result(context, dataset, result_id, check=operation_check)
         return {**base, "ok": True, **result}
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}
@@ -352,7 +372,11 @@ def validate_proposal(context: SynthesisContext, value):
     if type(proposal["schema_version"]) is not int or proposal["schema_version"] != 1 or proposal["context_id"] != context.context_id:
         raise ValueError("invalid proposal identity")
     if proposal["decision"] == "candidate":
-        _candidate(context.dataset, proposal["predicate"])
+        _candidate(context.dataset, proposal["predicate"],
+                   observation_count=context.projection['grammar_contract']['observations']['count'])
+        with context.dataset.validation() as dataset:
+            _candidate(dataset, proposal['predicate'],
+                       observation_count=dataset.observation_binding()['count'])
     elif proposal["decision"] != "abstain" or proposal["predicate"] is not None:
         raise ValueError("invalid proposal decision")
     evidence = proposal["evidence_ids"]

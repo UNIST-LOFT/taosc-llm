@@ -107,6 +107,13 @@ def test_normalization_preserves_lexical_symlink_parents(tmp_path, monkeypatch):
     ["--forkserver-child-timeout", "10", "--concrete-only", "--concrete-run", "concrete"],
     ["--concrete-timeout", "-1"],
     ["--search-policy", "unknown-policy"],
+    ["--plan-observations", "--observation-plan", "plan"],
+    ["--plan-observations", "--dataset", "data"],
+    ["--observation-plan", "plan", "--binradar-run", "mutation"],
+    ["--observation-plan", "plan", "--resume", "--output", "search"],
+    ["--observation-plan", "plan", "--stop-after", "observations"],
+    ["--plan-observations", "--concrete-only", "--stop-after", "generation"],
+    ["--stop-after", "observations", "--binradar-representative-budget", "1"],
 ])
 def test_invalid_combinations_do_not_create_output(tmp_path, monkeypatch, argv):
     monkeypatch.chdir(tmp_path)

@@ -664,6 +664,62 @@ def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
     assert "contradicts" in capsys.readouterr().err and not other.exists()
 
 
+@pytest.mark.parametrize("defect", [None, "empty", "corpus", "original", "site", "diagnostic", "unbound", "symlink"])
+def test_external_observations_bind_selected_erm_before_cache_build(
+        tmp_path, monkeypatch, capsys, selected_contract, defect):
+    from taosc_llm import runner
+    from taosc_llm.dataset import sha256
+
+    work = selected_contract["workdir"]
+    selected = selected_contract["selection"]
+    selected.update(selection="erm", patch_format="ERM generic")
+    selected.pop("publication")
+    (work / "patch-format").write_text("ERM generic")
+    selected["artifacts"]["patch-format"]["sha256"] = sha256(work / "patch-format")
+    original = sha256(work / "fixture.orig")
+    producer = sha256(work / selected["concrete_run"] / "minimizer.sbsv")
+    selected["concrete"] = {"original_sha256": original, "minimizer_sha256": producer, "identity": {"sha256": "a" * 64}}
+    (work / "patch-selection.json").write_text(json.dumps(selected))
+    monkeypatch.setattr(runner.Experiment, "prepare", selected_contract["prepare"])
+    plan = {"schema_version": 1, "analysis_status": "ok", "patch_location": selected["patch_location"],
+            "artifact_orig_sha256": original, "concrete_source": {"minimizer_sha256": producer, "identity_sha256": "a" * 64},
+            "slots": [{"kind": "reg", "id": 0, "root": {"kind": "reg", "reg": "rdx"}, "width": 8, "signed": True}]}
+    if defect == "corpus":
+        plan["concrete_source"]["minimizer_sha256"] = "f" * 64
+    elif defect == "unbound":
+        del plan["concrete_source"]
+    elif defect == "site":
+        plan["patch_location"] = "0x401005"
+    elif defect == "original":
+        plan["artifact_orig_sha256"] = "f" * 64
+    elif defect in ("empty", "diagnostic"):
+        plan.update(slots=[], analysis_status="no_additional_separating_slot" if defect == "empty" else "no_contrastive_pairs")
+    source, output = tmp_path / "custom.plan", tmp_path / "result"
+    source.write_text(json.dumps(plan))
+    if defect == "symlink":
+        link = tmp_path / "linked.plan"
+        link.symlink_to(source)
+        source = link
+    # Stop this unit at the expensive build; assert on the actual admitted bytes,
+    # not a fabricated capture, runtime sidecar or repair outcome.
+    def at_build(experiment, name, *args, **kwargs):
+        assert name == "prepare-cached"
+        assert (Path(experiment.record["preparation_workdir"]) / "observation-plan.json").read_bytes() == source.read_bytes()
+        raise runner.StageFailure("captured build input")
+    monkeypatch.setattr(runner.Experiment, "stage", at_build)
+    monkeypatch.setattr(runner, "_python", lambda *args: list(args))
+    assert main(["--workdir", str(work), "--output", str(output), "--observation-plan", str(source),
+                 "--stop-after", "generation"]) == 1
+    if defect in (None, "empty"):
+        record = json.loads(capsys.readouterr().out)
+        assert record["error"] == "captured build input"
+        assert record["observation_plan"]["binding"]["count"] == len(plan["slots"])
+        assert record["observation_plan"]["file_sha256"] == sha256(source)
+    else:
+        assert not output.exists()
+    assert not (work / "observation-plan.json").exists()
+
+
 def test_selected_single_copy_failure_keeps_publication_and_records_failed_verification(
         tmp_path, capsys, monkeypatch, selected_contract):
     from taosc_llm import runner
@@ -694,7 +750,15 @@ def test_selected_single_rejects_incompatible_runtime_options_before_output(
     assert "selected Single verification" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("stop", ["generation", "dataset", "warm"])
+def test_selected_single_rejects_supplied_plan_before_reading_it(tmp_path, capsys, selected_contract):
+    output = tmp_path / 'run'
+    assert main(['--workdir', str(selected_contract['workdir']), '--observation-plan', str(tmp_path / 'missing'),
+                 '--output', str(output)]) == 1
+    assert 'selected Single artifact' in capsys.readouterr().err
+    assert not output.exists() and not selected_contract['calls']
+
+
+@pytest.mark.parametrize("stop", ["observations", "generation", "dataset", "warm"])
 def test_selected_single_explicit_stop_keeps_unverified_publication(
         tmp_path, capsys, selected_contract, stop):
     contract = selected_contract
