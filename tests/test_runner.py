@@ -720,6 +720,111 @@ def test_external_observations_bind_selected_erm_before_cache_build(
     assert not (work / "observation-plan.json").exists()
 
 
+@pytest.fixture
+def observation_contract(tmp_path, monkeypatch, selected_contract):
+    """Real planner subprocess boundary; no native analysis or runtime evidence."""
+    from taosc_llm import runner
+    from taosc_llm.dataset import sha256
+
+    contract = selected_contract
+    work = contract["workdir"]
+    selected = contract["selection"]
+    selected.update(selection="erm", patch_format="ERM generic", target={"fault_addr": 0x401020})
+    selected.pop("publication")
+    (work / "patch-format").write_text("ERM generic")
+    selected["artifacts"]["patch-format"]["sha256"] = sha256(work / "patch-format")
+    selected["concrete"] = {"original_sha256": sha256(work / "fixture.orig"),
+                            "minimizer_sha256": sha256(work / selected["concrete_run"] / "minimizer.sbsv"),
+                            "identity": {"sha256": "a" * 64}}
+    (work / "patch-selection.json").write_text(json.dumps(selected))
+    contract.update(planner_code=0, planner_status="no_contrastive_pairs", planner_payload=None)
+    monkeypatch.setattr(runner.Experiment, "prepare", contract["prepare"])
+
+    def command(module, *values):
+        assert module == "binradar.plan_observations"
+        values = list(map(str, values))
+        contract["calls"].append((module, values))
+        output = Path(values[values.index("--output-dir") + 1])
+        source = output / "observation-plan.json"
+        plan = {"schema_version": 1, "analysis_status": contract["planner_status"], "slots": [],
+                "patch_location": selected["patch_location"], "artifact_orig_sha256": selected["concrete"]["original_sha256"],
+                "fault_reference": values[values.index("--fault-reference") + 1],
+                "concrete_source": {"minimizer_sha256": selected["concrete"]["minimizer_sha256"],
+                                    "identity_sha256": "a" * 64}}
+        payload = contract["planner_payload"] or json.dumps(plan)
+        summary = {"analysis_status": plan["analysis_status"], "slots": 0, "plan": str(source)}
+        script = ("from pathlib import Path; "
+                  f"p=Path({str(source)!r}); p.parent.mkdir(); p.write_text({payload!r}); "
+                  f"print({json.dumps(summary)!r}); raise SystemExit({contract['planner_code']})")
+        return [sys.executable, "-c", script]
+
+    monkeypatch.setattr(runner, "_python", command)
+    return contract
+
+
+@pytest.mark.parametrize("extra,timeout,fault", [
+    ([], 900, 0x401020),
+    (["--observation-timeout", "180.5", "--observation-fault-reference", "0x401030"], 180.5, 0x401030),
+])
+def test_generated_observation_forwarding_preserves_selected_oracle(
+        tmp_path, capsys, observation_contract, extra, timeout, fault):
+    contract = observation_contract
+    work, output = contract["workdir"], tmp_path / "plan-run"
+    before = (work / "patch-selection.json").read_bytes()
+    assert main(["--workdir", str(work), "--stop-after", "observations", "--output", str(output), *extra]) == 0
+    record = json.loads(capsys.readouterr().out)
+    command = contract["calls"][0][1]
+    assert float(command[command.index("--timeout") + 1]) == timeout
+    assert command[command.index("--fault-reference") + 1] == hex(fault)
+    assert command[command.index("--concrete-run") + 1] == str(work / contract["selection"]["concrete_run"])
+    assert command[command.index("--patch-location") + 1] == contract["selection"]["patch_location"]
+    plan = record["observation_plan"]
+    assert plan["timeout"] == timeout and plan["fault_reference"] == hex(fault)
+    assert plan["analysis_status"] == "no_contrastive_pairs" and plan["slots"] == 0
+    assert json.loads(Path(plan["path"]).read_text())["fault_reference"] == hex(fault)
+    assert record["patch_selection"]["target"]["fault_addr"] == 0x401020
+    assert (work / "patch-selection.json").read_bytes() == before
+    assert not (work / "observation-plan.json").exists() and "dataset" not in record
+
+
+@pytest.mark.parametrize("status", ["no_contrastive_pairs", "unsupported-tcg-semantics", "timeout"])
+@pytest.mark.parametrize("stop", ["observations", "generation"])
+def test_generated_diagnostics_never_activate_runtime(
+        tmp_path, capsys, observation_contract, status, stop):
+    contract = observation_contract
+    contract["planner_status"] = status
+    expected = 0 if stop == "observations" else 1
+    assert main(["--workdir", str(contract["workdir"]), "--plan-observations",
+                 "--stop-after", stop, "--output", str(tmp_path / "run")]) == expected
+    record = json.loads(capsys.readouterr().out)
+    assert record["observation_plan"]["analysis_status"] == status
+    assert len(record["attempts"][-1]["stages"]) == 1
+    assert not (contract["workdir"] / "observation-plan.json").exists()
+    assert "binding" not in record["observation_plan"]
+    if expected:
+        assert "diagnostic-only" in record["error"]
+
+
+@pytest.mark.parametrize("payload", [None, "not JSON"])
+def test_failed_planner_retains_published_diagnostic_without_suppressing_failure(
+        tmp_path, capsys, observation_contract, payload):
+    contract = observation_contract
+    contract.update(planner_code=1, planner_status="execution_error", planner_payload=payload)
+    output = tmp_path / "run"
+    assert main(["--workdir", str(contract["workdir"]), "--stop-after", "observations",
+                 "--output", str(output)]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record["status"] == "failed" and "plan-observations failed (exit 1)" in record["error"]
+    assert record["attempts"][-1]["stages"][-1]["exit_code"] == 1
+    diagnostic = record["observation_plan"]
+    if payload is None:
+        assert diagnostic["analysis_status"] == "execution_error" and diagnostic["slots"] == 0
+    else:
+        assert "diagnostic_error" in diagnostic and "analysis_status" not in diagnostic
+    assert "binding" not in diagnostic and "dataset" not in record
+    assert json.loads((output / "run.json").read_text()) == record
+
+
 def test_selected_single_copy_failure_keeps_publication_and_records_failed_verification(
         tmp_path, capsys, monkeypatch, selected_contract):
     from taosc_llm import runner
@@ -762,8 +867,10 @@ def test_selected_single_rejects_supplied_plan_before_reading_it(tmp_path, capsy
 def test_selected_single_explicit_stop_keeps_unverified_publication(
         tmp_path, capsys, selected_contract, stop):
     contract = selected_contract
+    overrides = (["--observation-timeout", "1", "--observation-fault-reference", "0x401030"]
+                 if stop == "observations" else [])
     assert main(arguments(contract["subject"], contract["workdir"], tmp_path / "run") + [
-        "--stop-after", stop]) == 0
+        "--stop-after", stop, *overrides]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["publication_status"] == "published"
     assert result["verified"] is False and result["binradar_verification"] == "not_run"

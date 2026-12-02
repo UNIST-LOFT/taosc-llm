@@ -193,6 +193,50 @@ def test_valid_source_and_stage_selections(argv):
         assert path is None or path.is_absolute()
 
 
+@pytest.mark.parametrize("planning", [["--plan-observations"], ["--stop-after", "observations"]])
+def test_generated_observation_options_defaults_and_inclusive_bounds(planning):
+    defaults = parse_args(planning)
+    assert defaults.observation_timeout == 900
+    assert defaults.observation_fault_reference is None
+    explicit = parse_args([*planning, "--observation-timeout", "3600",
+                           "--observation-fault-reference", "ffffffffffffffff"])
+    assert explicit.observation_timeout == 3600
+    assert explicit.observation_fault_reference == 2**64 - 1
+    fractional = parse_args([*planning, "--observation-timeout", "0.125",
+                             "--observation-fault-reference", "0x1"])
+    assert fractional.observation_timeout == 0.125
+    assert fractional.observation_fault_reference == 1
+
+
+@pytest.mark.parametrize("planning", [[], ["--observation-plan", "plan"],
+                                      ["--dataset", "dataset"], ["--resume", "--output", "run"]])
+@pytest.mark.parametrize("override", [["--observation-timeout", "60"],
+                                     ["--observation-fault-reference", "0x401010"]])
+def test_observation_overrides_require_generated_planning(tmp_path, monkeypatch, planning, override):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        parse_args([*planning, *override])
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("option,value", [
+    ("observation-timeout", "0"), ("observation-timeout", "-1"),
+    ("observation-timeout", "3600.001"), ("observation-timeout", "nan"),
+    ("observation-timeout", "inf"), ("observation-timeout", "-inf"),
+    ("observation-fault-reference", "0"), ("observation-fault-reference", "-1"),
+    ("observation-fault-reference", "10000000000000000"),
+    ("observation-fault-reference", "0x10000000000000000"),
+    ("observation-fault-reference", "not-a-pc"), ("observation-fault-reference", "1.5"),
+])
+def test_generated_observation_option_bounds(tmp_path, monkeypatch, option, value):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--plan-observations", "--" + option, value])
+    assert exc.value.code == 2
+    assert list(tmp_path.iterdir()) == []
+
+
 def _args(base, *extra):
     return parse_args(["--workdir", str(base), *extra])
 

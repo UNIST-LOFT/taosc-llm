@@ -908,12 +908,46 @@ build needed for synthesis. Fresh observation-enabled no-LLM runs use
 keeps `balanced`: pass `--search-policy stratified-v2` to opt in. Resume reuses
 the frozen dataset/journal, never the planner or the original plan argument.
 
+In `benchmarks/loftix` (batch) or a subject directory, the tracked post-selection
+recipe forwards `TAOSC_LLM_OBSERVATION_TIMEOUT` through the runner, for example
+`TAOSC_LLM_OBSERVATION_TIMEOUT=1800 just post-patch plan`. Use a fresh plan-run path
+when retrying; the existing output is never overwritten. From a subject,
+`just binradar-plan-observations WORKDIR FRESH_PLAN_RUN 1800` is equivalent.
+See [batch arguments and retained logs](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#continue-from-taosc-llm-patch).
+
+Generated planning accepts `--observation-timeout SECONDS`: positive finite
+seconds, at most 3600, default **900** for the **entire planner invocation**, not
+per worker. It uses the native tracer, not the QASAN probe; the numerical default
+matches `BINRADAR_PROBE_TRACER_TIMEOUT`, but neither probe setting overrides this
+independent planner budget. The runner passes it explicitly as planner `--timeout`.
+`--stage-timeout` defaults to 0 (disabled); an explicit value remains an independent
+outer cap and can intentionally terminate planning sooner. GNU Parallel adds no
+batch job timeout. Generation/readiness, REA and cleanup budgets do not shorten the
+default planner execution allowance. Failed workers are diagnostic;
+a failed case's two seeds are excluded together, and remaining cases can still
+supply admissible analysis within the budget. Total-budget expiry publishes
+`timeout` with no slots; unsupported completed traces still veto activation.
+An actual operational planner error still fails the runner. A published diagnostic's status is retained in
+`run.json.observation_plan` even when the planner exits nonzero.
+
 The planner samples target and normal **original** inputs from the selected
-producer. It tries the selected representative's concrete fault PC as the native
-tracer reference; both domains must actually agree for that run. If the native
-reference is independently known to differ, use standalone
+producer. By default it tries `selection.target.fault_addr`, the selected
+representative's concrete fault PC, as the native tracer reference. If the native
+PC is independently known to differ, pass `--observation-fault-reference HEX_PC`
+(a positive uint64 hexadecimal PC, optional `0x` prefix) when generating the plan:
+
+```sh
+taosc-llm-run --workdir X-patch --stop-after observations --output FRESH_PLAN_RUN \
+  --observation-timeout 1800 --observation-fault-reference 0x401030
+```
+
+Neither option is accepted without `--plan-observations` or
+`--stop-after observations`, including when importing `--observation-plan`.
+They are unused for the selected-Single bypass. The native reference must
+actually reproduce on replay; no automatic QASAN/native address relabeling occurs.
+This override does not retarget the concrete or mutation oracle. The standalone
 [`binradar-plan-observations --concrete-run ... --fault-reference ...`](../../agent-docs/memo/extended-observation/1_TRACER_ANALYSIS.md#implemented-command)
-and supply its output. This does not retarget the concrete or mutation oracle.
+remains available with an explicit native reference.
 Fresh planner output binds SHA-256 of `original-identity.json` and `minimizer.sbsv`;
 the runner also checks original ELF, selected site, full runtime plan and status.
 These digests detect mismatches; they are not a signature proving who wrote a plan.
@@ -1147,7 +1181,8 @@ execution; caller-owned runs/servers are never signalled, restarted or shut down
 | `--binradar-representative-budget` | subject/default | Optional cap on actual mutation-generation representative replies; 0 unlimited. Requires owned mutation generation. |
 | `--ready-timeout` | 0 | Optional external wall cap covering startup/PROBE/generation until ready. 0 adds no outer deadline. |
 | `--concrete-timeout` | 0 | Optional external concrete wall cap **from launch**, including PROBE and MINIMIZER drain; monitored even while waiting for ready. |
-| `--stage-timeout` | 0 | Optional external wall cap per setup/dataset/warm/synthesis stage; does not bound producer completion. |
+| `--observation-timeout` | 900 s | Whole generated planner budget, including preparation, model discovery, collection and analysis; positive finite ≤3600. |
+| `--stage-timeout` | 0 | Optional external wall cap per planning/setup/dataset/warm/synthesis stage; does not bound producer completion. An explicit smaller cap also overrides the planner's internal allowance. |
 | `--graceful-timeout` | 10 s | Grace before TERM/KILL escalation; positive. |
 | `--search-timeout` | 10800 s | Persistent no-LLM search admission budget, not whole-program wall time. |
 

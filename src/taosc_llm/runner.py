@@ -415,10 +415,30 @@ class Experiment:
                                                   "path": str(source)}
         self.persist()
         if args.plan_observations:
-            self.stage("plan-observations", _python(
-                "binradar.plan_observations", "--binary", workdir / (selection["binary"] + ".orig"),
-                "--patch-location", selection["patch_location"], "--fault-reference", hex(selection["target"]["fault_addr"]),
-                "--concrete-run", concrete, "--output-dir", source.parent), cwd=workdir)
+            fault_reference = (args.observation_fault_reference if args.observation_fault_reference is not None
+                               else selection["target"]["fault_addr"])
+            record.update(timeout=args.observation_timeout, fault_reference=hex(fault_reference))
+            self.persist()
+            try:
+                self.stage("plan-observations", _python(
+                    "binradar.plan_observations", "--binary", workdir / (selection["binary"] + ".orig"),
+                    "--patch-location", selection["patch_location"], "--fault-reference", hex(fault_reference),
+                    "--timeout", args.observation_timeout,
+                    "--concrete-run", concrete, "--output-dir", source.parent), cwd=workdir)
+            except StageFailure:
+                # A published diagnostic is useful even when the planner failed.
+                # It never admits slots or changes the operational failure exit.
+                if not source.is_symlink() and source.is_file():
+                    try:
+                        diagnostic = _read_json(source)
+                        slots = diagnostic.get("slots")
+                        if (isinstance(diagnostic.get("analysis_status"), str)
+                                and isinstance(slots, list) and len(slots) <= 64):
+                            record.update(analysis_status=diagnostic["analysis_status"], slots=len(slots))
+                    except (OSError, ValueError) as error:
+                        record["diagnostic_error"] = str(error)
+                    self.persist()
+                raise
             summary = _read_json(self.log / "plan-observations.json")
             if (summary.get("plan") != str(source) or source.is_symlink() or not source.is_file()
                     or not isinstance(summary.get("analysis_status"), str)

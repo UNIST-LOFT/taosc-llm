@@ -31,6 +31,23 @@ def _positive_seconds(value: str) -> float:
     return number
 
 
+def _observation_seconds(value: str) -> float:
+    number = _positive_seconds(value)
+    if number > 3600:
+        raise argparse.ArgumentTypeError("must not exceed 3600 seconds")
+    return number
+
+
+def _fault_reference(value: str) -> int:
+    try:
+        number = int(value, 16)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a hexadecimal native fault PC") from error
+    if not 0 < number < 2**64:
+        raise argparse.ArgumentTypeError("must be a positive uint64 hexadecimal native fault PC")
+    return number
+
+
 def _prefix(value: str) -> str:
     if not value or value in (".", "..") or "/" in value or "\\" in value or "\x00" in value:
         raise argparse.ArgumentTypeError("must be a nonempty simple basename")
@@ -77,6 +94,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                               help="run the offline planner on the selected ERM's concrete corpus before building its cache")
     observations.add_argument("--observation-plan", type=Path,
                               help="use an explicit planner output bound to the selected ERM and its concrete producer")
+    parser.add_argument("--observation-timeout", type=_observation_seconds,
+                        help="total generated planner invocation seconds, positive finite <=3600 (default 900)")
+    parser.add_argument("--observation-fault-reference", type=_fault_reference,
+                        help="explicit native fault PC for generated plans; default: selected concrete target PC")
     parser.add_argument("--stop-after", choices=("observations", "generation", "dataset", "warm", "synthesis"), default="synthesis")
     parser.add_argument("--run-prefix", type=_prefix,
                         help="default taosc-llm-no-llm-out (no-llm), otherwise taosc-llm-out")
@@ -104,7 +125,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--concrete-timeout", type=_seconds, default=0.0,
                         help="optional concrete wall cap from launch, including PROBE and minimizer drain; default 0")
     parser.add_argument("--stage-timeout", type=_seconds, default=0.0,
-                        help="optional setup/dataset/warm/synthesis wall cap; default 0, independent of generation")
+                        help="optional planning/setup/dataset/warm/synthesis wall cap; default 0, independent of generation")
     parser.add_argument("--graceful-timeout", type=_positive_seconds, default=10.0)
     parser.add_argument("--search-timeout", type=_positive_seconds)
     limits = SearchLimits()
@@ -120,6 +141,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         if args.observation_plan is not None:
             parser.error("--stop-after observations generates a new plan; omit --observation-plan")
         args.plan_observations = True
+    if not args.plan_observations and (args.observation_timeout is not None or args.observation_fault_reference is not None):
+        parser.error("--observation-timeout and --observation-fault-reference require generated planning "
+                     "(--plan-observations or --stop-after observations)")
+    if args.observation_timeout is None:
+        args.observation_timeout = 900.0
     observation_workflow = args.plan_observations or args.observation_plan is not None
     if observation_workflow and (args.dataset is not None or args.binradar_run is not None or args.resume):
         parser.error("observation planning/import requires fresh preparation, not --dataset, --binradar-run or --resume")
