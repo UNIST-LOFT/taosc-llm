@@ -664,7 +664,7 @@ def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
     assert "contradicts" in capsys.readouterr().err and not other.exists()
 
 
-@pytest.mark.parametrize("defect", [None, "empty", "corpus", "original", "site", "diagnostic", "unbound", "symlink"])
+@pytest.mark.parametrize("defect", [None, "empty", "partial-empty", "corpus", "original", "site", "diagnostic", "unbound", "symlink"])
 def test_external_observations_bind_selected_erm_before_cache_build(
         tmp_path, monkeypatch, capsys, selected_contract, defect):
     from taosc_llm import runner
@@ -692,8 +692,10 @@ def test_external_observations_bind_selected_erm_before_cache_build(
         plan["patch_location"] = "0x401005"
     elif defect == "original":
         plan["artifact_orig_sha256"] = "f" * 64
-    elif defect in ("empty", "diagnostic"):
-        plan.update(slots=[], analysis_status="no_additional_separating_slot" if defect == "empty" else "no_contrastive_pairs")
+    elif defect in ("empty", "partial-empty", "diagnostic"):
+        plan.update(slots=[], analysis_status="no_contrastive_pairs" if defect == "diagnostic" else "no_additional_separating_slot")
+        if defect == "partial-empty":
+            plan.update(analysis_completeness="partial", discovery_complete=False, unresolved_origins=[])
     source, output = tmp_path / "custom.plan", tmp_path / "result"
     source.write_text(json.dumps(plan))
     if defect == "symlink":
@@ -710,7 +712,7 @@ def test_external_observations_bind_selected_erm_before_cache_build(
     monkeypatch.setattr(runner, "_python", lambda *args: list(args))
     assert main(["--workdir", str(work), "--output", str(output), "--observation-plan", str(source),
                  "--stop-after", "generation"]) == 1
-    if defect in (None, "empty"):
+    if defect in (None, "empty", "partial-empty"):
         record = json.loads(capsys.readouterr().out)
         assert record["error"] == "captured build input"
         assert record["observation_plan"]["binding"]["count"] == len(plan["slots"])
@@ -763,7 +765,7 @@ def observation_contract(tmp_path, monkeypatch, selected_contract):
 
 
 @pytest.mark.parametrize("extra,timeout,fault", [
-    ([], 900, 0x401020),
+    ([], 1800, 0x401020),
     (["--observation-timeout", "180.5", "--observation-fault-reference", "0x401030"], 180.5, 0x401030),
 ])
 def test_generated_observation_forwarding_preserves_selected_oracle(

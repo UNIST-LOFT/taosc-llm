@@ -196,7 +196,7 @@ def test_valid_source_and_stage_selections(argv):
 @pytest.mark.parametrize("planning", [["--plan-observations"], ["--stop-after", "observations"]])
 def test_generated_observation_options_defaults_and_inclusive_bounds(planning):
     defaults = parse_args(planning)
-    assert defaults.observation_timeout == 900
+    assert defaults.observation_timeout == 1800
     assert defaults.observation_fault_reference is None
     explicit = parse_args([*planning, "--observation-timeout", "3600",
                            "--observation-fault-reference", "ffffffffffffffff"])

@@ -95,7 +95,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     observations.add_argument("--observation-plan", type=Path,
                               help="use an explicit planner output bound to the selected ERM and its concrete producer")
     parser.add_argument("--observation-timeout", type=_observation_seconds,
-                        help="total generated planner invocation seconds, positive finite <=3600 (default 900)")
+                        help="total generated planner invocation seconds, positive finite <=3600 (default 1800)")
     parser.add_argument("--observation-fault-reference", type=_fault_reference,
                         help="explicit native fault PC for generated plans; default: selected concrete target PC")
     parser.add_argument("--stop-after", choices=("observations", "generation", "dataset", "warm", "synthesis"), default="synthesis")
@@ -145,7 +145,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--observation-timeout and --observation-fault-reference require generated planning "
                      "(--plan-observations or --stop-after observations)")
     if args.observation_timeout is None:
-        args.observation_timeout = 900.0
+        args.observation_timeout = 1800.0
     observation_workflow = args.plan_observations or args.observation_plan is not None
     if observation_workflow and (args.dataset is not None or args.binradar_run is not None or args.resume):
         parser.error("observation planning/import requires fresh preparation, not --dataset, --binradar-run or --resume")

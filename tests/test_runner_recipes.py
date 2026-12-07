@@ -48,7 +48,7 @@ def recipe_environment(tmp_path, monkeypatch):
     return subject, capture
 
 
-@pytest.mark.parametrize("timeout,explicit,expected", [(None, False, "900"), ("180.5", False, "180.5"),
+@pytest.mark.parametrize("timeout,explicit,expected", [(None, False, "1800"), ("180.5", False, "180.5"),
                                                        ("180", True, "2.5")])
 def test_subject_post_patch_planning_reaches_runner_timeout(
         recipe_environment, monkeypatch, timeout, explicit, expected):

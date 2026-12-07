@@ -916,17 +916,24 @@ when retrying; the existing output is never overwritten. From a subject,
 See [batch arguments and retained logs](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#continue-from-taosc-llm-patch).
 
 Generated planning accepts `--observation-timeout SECONDS`: positive finite
-seconds, at most 3600, default **900** for the **entire planner invocation**, not
-per worker. It uses the native tracer, not the QASAN probe; the numerical default
-matches `BINRADAR_PROBE_TRACER_TIMEOUT`, but neither probe setting overrides this
-independent planner budget. The runner passes it explicitly as planner `--timeout`.
+seconds, at most 3600, default **1800** for the **entire planner invocation**, not
+per worker. It uses the native tracer, not QASAN; neither probe timeout overrides
+this independent budget. The runner passes it explicitly as planner `--timeout`.
 `--stage-timeout` defaults to 0 (disabled); an explicit value remains an independent
-outer cap and can intentionally terminate planning sooner. GNU Parallel adds no
-batch job timeout. Generation/readiness, REA and cleanup budgets do not shorten the
-default planner execution allowance. Failed workers are diagnostic;
-a failed case's two seeds are excluded together, and remaining cases can still
-supply admissible analysis within the budget. Total-budget expiry publishes
-`timeout` with no slots; unsupported completed traces still veto activation.
+outer cap and can terminate planning sooner. GNU Parallel adds no batch job
+timeout. Collection reserves `min(60, timeout/4)` seconds of the same budget for
+analysis: normally collection stops by 1740 s, with 60 s reserved within 1800 s.
+The planner bounds first-pass stragglers and retries timeouts only after fresh
+cases; target workers are protected from slow normal replays. See the linked
+contract for per-case limits, explicit overrides and retry admission.
+Failed pairs provide no evidence; other complete pairs remain usable. Hard expiry
+preserves certified analyzer checkpoints with partial diagnostics; without a
+usable checkpoint it publishes empty `timeout`. Scoped unknown effects exclude
+only affected origins. An unresolved-only result can be diagnostic K=0
+(`no_additional_separating_slot`), not a completeness claim. Truncation/capacity/
+process failures exclude the affected case; identity/storage/shared-tool errors
+still fail planning. See the
+[analysis/admission contract](../../agent-docs/memo/extended-observation/1_TRACER_ANALYSIS.md#22-partial-analysis-and-admission).
 An actual operational planner error still fails the runner. A published diagnostic's status is retained in
 `run.json.observation_plan` even when the planner exits nonzero.
 
@@ -1181,7 +1188,7 @@ execution; caller-owned runs/servers are never signalled, restarted or shut down
 | `--binradar-representative-budget` | subject/default | Optional cap on actual mutation-generation representative replies; 0 unlimited. Requires owned mutation generation. |
 | `--ready-timeout` | 0 | Optional external wall cap covering startup/PROBE/generation until ready. 0 adds no outer deadline. |
 | `--concrete-timeout` | 0 | Optional external concrete wall cap **from launch**, including PROBE and MINIMIZER drain; monitored even while waiting for ready. |
-| `--observation-timeout` | 900 s | Whole generated planner budget, including preparation, model discovery, collection and analysis; positive finite ≤3600. |
+| `--observation-timeout` | 1800 s | Whole generated planner budget, including preparation, model discovery, collection and analysis; positive finite ≤3600. |
 | `--stage-timeout` | 0 | Optional external wall cap per planning/setup/dataset/warm/synthesis stage; does not bound producer completion. An explicit smaller cap also overrides the planner's internal allowance. |
 | `--graceful-timeout` | 10 s | Grace before TERM/KILL escalation; positive. |
 | `--search-timeout` | 10800 s | Persistent no-LLM search admission budget, not whole-program wall time. |
