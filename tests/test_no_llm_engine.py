@@ -1588,3 +1588,307 @@ def test_rotation_reuses_owned_observation_but_final_selection_loads_proof(tmp_p
         assert loads == []
         engine._authenticate_best()
         assert engine.state["best_result"]["evaluation"] in loads
+
+
+class PayloadExecution(FiniteExecution):
+    """Small real journal dependencies expose checkpoint reference traversal."""
+
+    def _result(self, source):
+        result = super()._result(source)
+        result["diagnostic"] = self.journal.store_bytes((source.encode() + b"\0") * 1024)
+        return result
+
+
+@pytest.mark.parametrize("evaluations", [8, 32])
+def test_nonrevision_evaluations_do_not_grow_referenced_checkpoint_work(
+        tmp_path, monkeypatch, evaluations):
+    limits = SearchLimits(max_evaluations=64, max_atoms=4, operand_depth=1)
+    output, identity = tmp_path / "sparse", {"case": "sparse-checkpoint-work"}
+    with Journal(output, identity) as journal:
+        backend = PayloadExecution(journal, limits)
+        engine = SearchEngine(backend)
+        reads, load_bytes = [], journal._load_bytes
+
+        def counted_load(name, digest, *, recovered=None):
+            reads.append(name)
+            return load_bytes(name, digest, recovered=recovered)
+
+        monkeypatch.setattr(journal, "_load_bytes", counted_load)
+        references = []
+        for index in range(evaluations):
+            references.append(engine._run(((f"rax == {100 + index}",),)).reference)
+            reads.clear()
+            engine._save()
+            # The baseline and independent best archive remain authenticated;
+            # nonselected evaluations must not become checkpoint dependencies.
+            checkpoint_name = journal.events[-1]["data"]["state"]["path"].split("/")[-1]
+            dependencies = [name for name in reads if name != checkpoint_name]
+            if index == 0:
+                expected_reads = set(dependencies)
+            assert set(dependencies) == expected_reads
+            assert len(dependencies) == len(set(dependencies))
+        assert engine.state["prediction_history"] == []
+        assert engine.state["prediction_revision"] == 0
+        assert len(engine.state["processed_evaluations"]) == evaluations
+        result_names = {reference["path"].split("/")[-1] for reference in references}
+        assert result_names.intersection(reads) == {references[0]["path"].split("/")[-1]}
+        expected = engine.space.predict((("rax < 0",),))
+        engine._run((("rax == 100",),))
+        assert engine.space.predict((("rax < 0",),)) == expected
+    with Journal(output, identity, resume=True) as journal:
+        engine = SearchEngine(PayloadExecution(journal, limits))
+        assert engine.space.predict((("rax < 0",),)) == expected
+        assert len(engine.state["processed_evaluations"]) == evaluations
+        assert engine.state["prediction_history"] == []
+
+
+def sparse_membership_engine(journal, limits):
+    backend = FiniteExecution(journal, limits)
+    engine = SearchEngine(backend)
+    # First add a state already known globally, but new to this particular case.
+    backend.values = (2, -1, 0, 1, 2)
+    first = engine._run((("rax == 100",),))
+    backend.values = (23, -1, 0, 1, 2)
+    second = engine._run((("rax == 101",),))
+    backend.values = FiniteExecution.values
+    last = engine._run((("rax == 102",),))
+    engine._save()
+    return engine, first, second, last
+
+
+def test_sparse_resume_retains_authenticated_case_membership_and_distinct_states(tmp_path, monkeypatch):
+    limits = SearchLimits(max_atoms=8, operand_depth=1)
+    output, identity = tmp_path / "membership", {"case": "sparse-membership"}
+    with Journal(output, identity) as journal:
+        engine, first, second, last = sparse_membership_engine(journal, limits)
+        assert engine.state["prediction_history"] == [
+            {"evaluation": first.reference, "descriptor": first.result["descriptor"]},
+            {"evaluation": second.reference, "descriptor": second.result["descriptor"]}]
+        assert engine.state["processed_evaluations"] == [
+            tested.result["descriptor"] for tested in (first, second, last)]
+        probes = ((("rax == 2",),), (("rax == 23",),))
+        expected = [(engine.space.predict(probe), engine.space.branch_membership(probe),
+                     engine.space.prediction_signature(probe)) for probe in probes]
+        assert expected[0][1].fired == engine.space.case_mask({"system:0", "system:4"})
+        assert expected[1][1].fired == engine.space.case_mask({"system:0"})
+        assert expected[1][0]["system:0"] == (0,)
+    with Journal(output, identity, resume=True) as journal:
+        backend = FiniteExecution(journal, limits)
+        loaded, load = [], backend.load
+
+        def track_load(reference):
+            loaded.append(reference)
+            return load(reference)
+
+        monkeypatch.setattr(backend, "load", track_load)
+        engine = SearchEngine(backend)
+        assert first.reference in loaded and second.reference in loaded
+        assert last.reference not in loaded
+        for probe, expected_row in zip(probes, expected):
+            assert (engine.space.predict(probe), engine.space.branch_membership(probe),
+                    engine.space.prediction_signature(probe)) == expected_row
+        assert engine.state["prediction_revision"] == 2
+
+
+@pytest.mark.parametrize("corruption", [
+    "descriptor", "unprocessed", "duplicate", "reordered", "no_revision", "revision_count",
+    "old_layout", "boolean", "negative", "out_of_range", "foreign_case", "missing_case", "order_type"])
+def test_sparse_resume_rejects_invalid_history_and_compact_capture_state(tmp_path, corruption):
+    limits = SearchLimits(max_atoms=8, operand_depth=1)
+    output, identity = tmp_path / corruption, {"case": corruption}
+    with Journal(output, identity) as journal:
+        engine, first, second, last = sparse_membership_engine(journal, limits)
+        state = deepcopy(engine.state)
+        history = state["prediction_history"]
+        order = state["prediction_captures"]
+        if corruption == "descriptor":
+            history[0]["evaluation"] = second.reference
+        elif corruption == "unprocessed":
+            state["processed_evaluations"].remove(first.result["descriptor"])
+        elif corruption == "duplicate":
+            state["processed_evaluations"].append(first.result["descriptor"])
+        elif corruption == "reordered":
+            history.reverse()
+        elif corruption == "no_revision":
+            history.append({"evaluation": last.reference, "descriptor": last.result["descriptor"]})
+            state["prediction_revision"] += 1
+        elif corruption == "revision_count":
+            state["prediction_revision"] += 1
+        elif corruption == "old_layout":
+            state["prediction_history"] = [first.reference, second.reference, last.reference]
+            del state["prediction_captures"]
+        elif corruption == "missing_case":
+            del order["system:0"]
+        elif corruption == "order_type":
+            order["system:0"] = "0"
+        else:
+            order["system:0"] = [{"boolean": True, "negative": -1, "out_of_range": 999,
+                                  "foreign_case": order["system:1"][0]}[corruption]]
+        journal.append("checkpoint", {"state": journal.store(state)})
+    with Journal(output, identity, resume=True) as journal:
+        with pytest.raises(ValueError, match="checkpoint prediction"):
+            SearchEngine(FiniteExecution(journal, limits))
+
+
+def test_sparse_history_payload_corruption_is_not_hidden_by_latest_captures(tmp_path):
+    limits = SearchLimits(max_atoms=8, operand_depth=1)
+    output, identity = tmp_path / "corrupt", {"case": "corrupt-sparse-evidence"}
+    with Journal(output, identity) as journal:
+        engine, first, second, last = sparse_membership_engine(journal, limits)
+    payload = output / second.reference["path"]
+    data = payload.read_bytes()
+    payload.chmod(0o600)
+    payload.write_bytes(data.replace(b"101", b"109"))
+    payload.chmod(0o400)
+    with pytest.raises(ValueError, match="checksum"):
+        with Journal(output, identity, resume=True):
+            pass
+
+
+class OrderedCaptureExecution(ObservationExecution):
+    trace_inputs = ((-2, 2, -2), (2, -2), (0, 2), (0,))
+
+    def _result(self, source):
+        candidate = parse_candidate("ERM generic", source, observation_count=1)
+        rows = []
+        for index, values in enumerate(self.trace_inputs):
+            original = "target_crash" if index < 2 else "normal"
+            states = [CachedSnapshot(0, 0, (0,) * 16, observation_values=(value,),
+                                     observation_status=(0,), observation_plan_crc32=123) for value in values]
+            branches = evaluate_cached_predicate(candidate.parsed, states)
+            branch = 2 if 2 in branches else int(1 in branches)
+            report = observed_report(original, "normal" if branch == 1 else original, branch)
+            report["neutral_baseline"]["capture"]["total_hits"] = len(values)
+            rows.append({"case_id": f"system:{index}", "domain": "system",
+                         "trace": list(zip(values, branches)), "report": report})
+        return {"cases": rows, "predicate": source, "descriptor": candidate.descriptor}
+
+    def snapshots(self, result):
+        return {row["case_id"]: [CachedSnapshot(0, branch, (0,) * 16,
+                observation_values=(value,), observation_status=(0,), observation_plan_crc32=123)
+                for value, branch in row["trace"]] for row in result["cases"]}
+
+
+def test_nonrevision_ordered_captures_preserve_residual_and_full_vector_resume(tmp_path):
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=1, max_factors=2,
+                          operand_depth=1, beam_width=3, max_evaluations=24)
+    output, identity = tmp_path / "ordered", {"case": "ordered-sparse-resume"}
+    probe = (("valid(o0) && o0 < 0",),)
+    with Journal(output, identity) as journal:
+        engine = SearchEngine(OrderedCaptureExecution(journal, limits))
+        engine._start_draft("introduce", "system:0")
+        engine.state["draft"]["queue"] = [["valid(o0)"]]
+        engine._step_draft()
+        engine._accept_introduction(engine.state["draft"]["best"])
+        engine._start_draft("refine", "system:0", index=0)
+        initial_pool = engine._local_atoms(engine.state["draft"])
+        assert initial_pool
+        initial_vectors = engine.space.predict(probe)
+        signature = engine.space.prediction_signature(probe)
+        engine._save()
+    sequences = (
+        ((2,), (-2,), (2, 0), (0,)),
+        ((-2, 2, -2, -2), (2, -2, 2), (0, 2, 0), (0,)),
+        ((2, -2, -2), (-2, 2), (2, 0), (0,)),
+        OrderedCaptureExecution.trace_inputs)
+    for turn, traces in enumerate(sequences):
+        with Journal(output, identity, resume=True) as journal:
+            backend = OrderedCaptureExecution(journal, limits)
+            engine = SearchEngine(backend)
+            backend.trace_inputs = traces
+            tested = engine._run(((f"valid(o0) && o0 == {17 + turn}",),))
+            assert [row["trace"] for row in tested.result["cases"]] == [
+                [(value, 0) for value in values] for values in traces]
+            assert engine.state["prediction_revision"] == 0
+            assert engine.state["prediction_history"] == []
+            assert engine.space.prediction_signature(probe) == signature
+            expected = {f"system:{index}": tuple(int(value < 0) for value in values)
+                        for index, values in enumerate(traces)}
+            assert engine.space.predict(probe) == expected
+            assert (expected == initial_vectors) is (turn == len(sequences) - 1)
+            # Owner hit positions belong to the original complete proof trace.
+            # Shortened/repeated/reordered inputs must not borrow those hits.
+            local = engine._local_atoms(engine.state["draft"])
+            assert local == (initial_pool if turn == len(sequences) - 1 else ())
+            queue = engine._queue(engine.state["draft"])
+            work = deepcopy(engine.state["work_counts"])
+            engine._save()
+        with Journal(output, identity, resume=True) as journal:
+            backend = OrderedCaptureExecution(journal, limits)
+            engine = SearchEngine(backend)
+            assert backend.requests == []
+            assert engine.space.predict(probe) == expected
+            assert engine.space.prediction_signature(probe) == signature
+            assert engine._local_atoms(engine.state["draft"]) == local
+            assert engine._queue(engine.state["draft"]) == queue
+            assert engine.state["work_counts"] == work
+            assert engine._required() == {"system:0", "system:1"}
+            # A cached descriptor from an earlier ordered trace cannot rewind it.
+            engine._run((("valid(o0)",),))
+            assert engine.space.predict(probe) == expected
+
+
+@pytest.mark.parametrize("boundary", ["captures", "witnesses"])
+def test_nonrevision_interrupted_minimum_completes_proof_without_new_admission(tmp_path, monkeypatch, boundary):
+    limits = SearchLimits(max_atoms=4, max_factors=1, max_evaluations=2)
+    output, identity = tmp_path / boundary, {"case": "sparse-interrupted-minimum", "boundary": boundary}
+    atom = "rax * rax >= 4"
+    with Journal(output, identity) as journal:
+        backend = AdaptiveExecution(journal, limits)
+        engine = SearchEngine(backend)
+        engine._start_draft("introduce", "system:0")
+        engine.state["draft"]["queue"] = [[atom]]
+        owner = backend if boundary == "captures" else engine
+        name = "snapshots" if boundary == "captures" else "_witnesses"
+        operation = getattr(owner, name)
+        interrupted = False
+
+        def interrupt_once(*args, **kwargs):
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt
+            return operation(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, interrupt_once)
+        result = engine.run()
+        assert result["termination"] == "interrupted"
+        assert backend.evaluations == 1
+        assert engine.state["prediction_history"] == []
+        assert bool(engine.state["processed_evaluations"]) is (boundary == "witnesses")
+        assert engine.state["draft"]["attempt"] is not None
+        assert engine.state["clauses"] == []
+    with Journal(output, identity, resume=True) as journal:
+        backend = AdaptiveExecution(journal, limits)
+        engine = SearchEngine(backend)
+        result = engine.run()
+        assert result["termination"] == "observed-goals-met"
+        assert backend.evaluations == 1
+        assert backend.requests == [engine.best_evaluation["predicate"]]
+        assert engine._required() == {"system:0", "system:4"}
+        assert engine.state["work_counts"]["introduce"] == 1
+        assert result["verified"] is False
+        assert result["binradar_verification"] == "not_run"
+        assert result["admission"]["status"] == "eligible"
+
+
+def test_compact_prediction_state_never_substitutes_for_final_archive_authentication(tmp_path, monkeypatch):
+    with Journal(tmp_path / "final-proof", {"case": "sparse-final-proof"}) as journal:
+        backend = FiniteExecution(journal, SearchLimits(max_atoms=4))
+        engine = SearchEngine(backend)
+        tested = engine._run((("rax * rax >= 4",),))
+        engine._save()
+        assert engine.state["prediction_history"] == []
+        saved_order = engine.space.capture_order()
+        load = backend.load
+
+        def corrupt_archive(reference):
+            evaluated = load(reference)
+            if reference == tested.reference:
+                evaluated["descriptor"] = engine.baseline["descriptor"]
+            return evaluated
+
+        monkeypatch.setattr(backend, "load", corrupt_archive)
+        with pytest.raises(ValueError, match="archive expression/evidence mismatch"):
+            engine._authenticate_best()
+        assert engine.space.capture_order() == saved_order

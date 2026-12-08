@@ -56,6 +56,7 @@ class SearchEngine:
                       "blocked": [], "refine_index": 0, "refine_progress": False,
                       "draft": None, "revision": 0, "termination": None,
                       "prediction_history": [], "prediction_revision": 0,
+                      "prediction_captures": {},
                       "processed_evaluations": [], "atoms": [], "best_result": None,
                       "pending": [], "visited_branches": {}, "visited_work": {},
                       "branch_prediction_revision": 0, "exhausted_revision": None,
@@ -66,9 +67,11 @@ class SearchEngine:
                                       "lookahead_predictions": 0}}
         # The journal authenticates history; only the last complete state is
         # needed to restore the frontier.
+        restored = False
         for event in reversed(self.journal.events):
             if event["kind"] in ("checkpoint", "commit"):
                 self.state = self.journal.load(event["data"]["state"])
+                restored = True
                 break
         self.current = (self.baseline if self.state["evaluation"] == backend.baseline_ref
                         else backend.load(self.state["evaluation"]))
@@ -80,20 +83,38 @@ class SearchEngine:
         self.space = Space(self.family, backend.snapshots(self.baseline), self.limits, check=backend.check_operation,
                            crashes=self.population.crashes, normals=self.population.normals,
                            slots=plan.get("slots", ()), groups=plan.get("cooccurrence_groups", ()))
-        # Reconstruct the stable seen-state union in its original evidence order;
-        # retaining only the latest case trace would lose earlier observations.
-        if len(self.state["prediction_history"]) != len(self.state["processed_evaluations"]):
+        # Only union-changing evidence needs a heavyweight reference. Latest
+        # ordered traces are separate checkpoint-authenticated prediction inputs;
+        # their indices retain repetitions/order without retaining old results.
+        history = self.state["prediction_history"]
+        processed = self.state["processed_evaluations"]
+        if (not isinstance(processed, list)
+                or any(not isinstance(descriptor, str) or not descriptor for descriptor in processed)
+                or len(set(processed)) != len(processed)
+                or not isinstance(history, list)
+                or type(self.state["prediction_revision"]) is not int
+                or self.state["prediction_revision"] != len(history)
+                or "prediction_captures" not in self.state):
             raise ValueError("checkpoint prediction history mismatch")
+        positions = {descriptor: index for index, descriptor in enumerate(processed)}
         def prediction_history():
-            for reference, descriptor in zip(self.state["prediction_history"], self.state["processed_evaluations"]):
+            previous = -1
+            for row in history:
+                if (not isinstance(row, dict) or set(row) != {"evaluation", "descriptor"}
+                        or not isinstance(row["descriptor"], str)
+                        or positions.get(row["descriptor"], -1) <= previous):
+                    raise ValueError("checkpoint prediction history descriptor mismatch")
+                previous = positions[row["descriptor"]]
                 with backend.operation():
-                    evaluated = backend.load(reference)
-                    if evaluated["descriptor"] != descriptor:
+                    evaluated = backend.load(row["evaluation"])
+                    if evaluated["descriptor"] != row["descriptor"]:
                         raise ValueError("checkpoint prediction history descriptor mismatch")
                     yield backend.snapshots(evaluated)
-        self.space.update_history(prediction_history())
+        self.space.update_history(prediction_history(), require_revision=True)
+        if restored:
+            self.space.restore_capture_order(self.state["prediction_captures"])
         self._local_atom_cache = {}
-        self._local_atom_revision = self.space.revision
+        self._local_atom_revision = (self.space.revision, self.space.capture_revision)
         self._working = {canonical(self.state["evaluation"]): (self.current, self.score)}
         self._prediction_basis = None
         self._prediction_complete = False
@@ -288,6 +309,7 @@ class SearchEngine:
         retained.update(canonical(branch["evaluation"]) for branch in self.state["pending"])
         self._working = {key: value for key, value in self._working.items() if key in retained}
         self.state["atoms"] = list(self.space.atoms)
+        self.state["prediction_captures"] = self.space.capture_order()
         reference = self.journal.store(self.state)
         self.journal.append("commit" if commit else "checkpoint",
                             {"state": reference, **({"operation": commit} if commit else {})})
@@ -320,10 +342,11 @@ class SearchEngine:
                 self.space.update(snapshots)
                 if self.space.revision != revision:
                     self.state["prediction_revision"] += 1
+                    self.state["prediction_history"].append({
+                        "evaluation": reference, "descriptor": result["descriptor"]})
                     self.state.update(blocked=[], termination=None, exhausted_revision=None,
                                       early_index=self._early_cursor(),
                                       branch_prediction_revision=self.state["prediction_revision"])
-                self.state["prediction_history"].append(reference)
                 self.state["processed_evaluations"].append(result["descriptor"])
         return _Evaluation(score, result, reference, snapshots)
 
@@ -433,9 +456,10 @@ class SearchEngine:
     def _local_atoms(self, draft):
         if not self.space.observation_policy or self.family != "ERM generic":
             return ()
-        if self._local_atom_revision != self.space.revision:
+        revision = (self.space.revision, self.space.capture_revision)
+        if self._local_atom_revision != revision:
             self._local_atom_cache.clear()
-            self._local_atom_revision = self.space.revision
+            self._local_atom_revision = revision
         key = (self._branch_key(self.state), canonical(self.state["evaluation"]),
                draft["kind"], draft["index"])
         if key in self._local_atom_cache:

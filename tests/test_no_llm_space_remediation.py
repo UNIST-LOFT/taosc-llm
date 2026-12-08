@@ -114,30 +114,45 @@ def test_residual_cache_shares_global_screening_and_repeated_subsets(monkeypatch
     assert space.residual_atoms(targets={"other": (0,)}, normals={"normal": None}, captures=rows) == ()
 
 
-def test_portable_large_scalar_constants_are_not_all_treated_as_guest_addresses():
-    scalar = (1 << 32) + 123
+@pytest.mark.parametrize("scalar", [(1 << 32) + 123, (1 << 38) - 1, 1 << 39, (1 << 40) - 1])
+def test_portable_large_scalar_constants_are_not_all_treated_as_guest_addresses(scalar):
     pool = atoms(GENERIC, [row(scalar), row(scalar + 10)], SearchLimits(max_atoms=128))
     assert any(str(scalar) in atom for atom in pool)
-    raw = 0x20EA00000
+
+
+@pytest.mark.parametrize("raw", [0x20EA00000, 1 << 38, 0x4000840F70, 0x40008000F5, (1 << 39) - 17])
+def test_raw_guest_address_register_literals_are_not_proposed(raw):
     pool = atoms(GENERIC, [row(raw), row(raw + 16)], SearchLimits(max_atoms=128))
     assert not any(str(value) in atom for atom in pool for value in (raw - 1, raw, raw + 1, raw + 15, raw + 16, raw + 17))
     assert any("rax" in atom and "rbx" in atom for atom in pool)
 
 
-def test_raw_guest_address_slots_keep_portable_pointer_relations_and_explicit_sizes():
-    base = 0x20EA00000
+@pytest.mark.parametrize("scalar,excluded", [
+    ((2 << 32) - 1, 2 << 32), (3 << 32, (3 << 32) - 1),
+    ((1 << 38) - 1, 1 << 38), (1 << 39, (1 << 39) - 1),
+    ((1 << 40) - 1, 1 << 40), (1 << 47, (1 << 47) - 1),
+])
+def test_scalar_neighbor_proposals_cannot_reintroduce_guest_addresses(scalar, excluded):
+    pool = atoms(GENERIC, [row(scalar)], SearchLimits(max_atoms=128))
+    assert any(str(scalar) in atom for atom in pool)
+    assert not any(str(excluded) in atom for atom in pool)
+
+
+@pytest.mark.parametrize("base", [0x20EA00000, 0x4000840F70, 0x40008000F5])
+@pytest.mark.parametrize("semantic_kind", ["size_or_index", "enum_or_flags"])
+def test_raw_guest_address_slots_keep_portable_pointer_relations_and_explicit_sizes(base, semantic_kind):
     rows = {"target": [row(observed=base)], "normal": [row(observed=base + 16)]}
     space = Space(GENERIC, rows, SearchLimits(search_policy="stratified-v2", max_atoms=32),
                   slots=SLOTS, crashes=frozenset({"target"}), normals=frozenset({"normal"}))
     assert all(str(base) not in atom and str(base + 16) not in atom for atom in space.atoms)
-    size_slots = (dict(SLOTS[0], semantic_kind="size_or_index"),)
+    size_slots = (dict(SLOTS[0], semantic_kind=semantic_kind),)
     sizes = Space(GENERIC, rows, SearchLimits(search_policy="stratified-v2", max_atoms=32),
                   slots=size_slots, crashes=frozenset({"target"}), normals=frozenset({"normal"}))
     assert any(sizes.predict(((atom,),)) == {"target": (1,), "normal": (0,)} for atom in sizes.atoms)
 
 
-def test_portable_slot_equality_survives_guest_address_relocation():
-    base = 0x20EA00000
+@pytest.mark.parametrize("base", [0x20EA00000, 0x4000840F70])
+def test_portable_slot_equality_survives_guest_address_relocation(base):
     slots = tuple(dict(SLOTS[0], id=index, rva=4096 + 8 * index, semantic_kind="pointer")
                   for index in range(2))
     target = replace(row(observed=base), observation_values=(base, base), observation_status=(0, 0))

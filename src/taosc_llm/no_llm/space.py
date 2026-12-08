@@ -70,7 +70,7 @@ def _constants(observed: dict[int, None]) -> tuple[str, ...]:
     portable = tuple(value for value in observed if not _address_literal(value))
     boundaries = ([min(portable), max(portable), *portable] if portable else [])
     neighbors = [neighbor for value in boundaries for neighbor in (value - 1, value + 1)
-                 if _MIN64 <= neighbor <= _MAX64]
+                 if _MIN64 <= neighbor <= _MAX64 and not _address_literal(neighbor)]
     fixed = ("0", "1", "-1", "min64", "max64", *predicates.CONSTANTS)
     evidence = iter(str(value) for value in dict.fromkeys([*boundaries, *neighbors]))
     return tuple(dict.fromkeys(_round_robin([evidence, iter(fixed)])))
@@ -342,17 +342,19 @@ class Space:
         self._cache_limit = max(32, min(4096, limits.max_atoms + limits.beam_width * limits.max_clauses))
         self.atoms: tuple[str, ...] = ()
         self.revision = 0
+        self.capture_revision = 0
         self.update(snapshots_by_case)
 
     def update(self, snapshots_by_case: dict[str, list[predicates.CachedSnapshot]]) -> None:
         """Add prediction inputs and replace only the latest ordered capture."""
         self.update_history((snapshots_by_case,))
 
-    def update_history(self, history: Iterable[dict[str, list[predicates.CachedSnapshot]]]) -> None:
-        """Union an ordered authenticated history with one atom-pool rebuild.
+    def update_history(self, history: Iterable[dict[str, list[predicates.CachedSnapshot]]],
+                       *, require_revision: bool = False) -> None:
+        """Union authenticated history with one rebuild; optionally require sparse batches.
 
         Candidate captures can stop at their first jump. They never replace the
-        neutral/multihit states used for scheduling. Neither union membership nor
+        neutral/multihit union used for scheduling. Neither union membership nor
         an ordered prediction authenticates an execution or an ownership proof.
         """
         updated = dict(self._snapshots)
@@ -362,42 +364,49 @@ class Space:
         indices = dict(getattr(self, "_indices", {}))
         unions = dict(getattr(self, "_union_indices", {}))
         union_members = dict(getattr(self, "_union_members", {}))
-        changed = False
-        captures = ((case, rows) for batch in history for case, rows in sorted(batch.items()))
-        for case, supplied in captures:
-            if self._check is not None:
-                self._check()
-            rows = tuple(supplied)
-            selected = []
-            prior = unions.get(case, ())
-            members = union_members.get(case, frozenset())
-            added, added_members = [], None
-            for turn, state in enumerate(rows):
-                if self._check is not None and turn % 256 == 0:
+        changed = order_changed = False
+        for batch in history:
+            batch_changed = False
+            for case, supplied in sorted(batch.items()):
+                if self._check is not None:
                     self._check()
-                key = self._state_key(state)
-                position = distinct.get(key)
-                if position is None:
-                    if not own_states:
-                        flattened, distinct = list(flattened), dict(distinct)
-                        own_states = True
-                    position = distinct[key] = len(flattened)
-                    flattened.append(state)
-                selected.append(position)
-                if position not in members and (added_members is None or position not in added_members):
-                    if added_members is None:
-                        added_members = set()
-                    added_members.add(position)
-                    added.append(position)
-            if case not in unions or added:
-                changed = True
-                unions[case] = prior + tuple(added)
-                union_members[case] = members.union(added)
-            updated[case] = rows
-            indices[case] = tuple(selected)
+                rows = tuple(supplied)
+                selected = []
+                prior = unions.get(case, ())
+                members = union_members.get(case, frozenset())
+                added, added_members = [], None
+                for turn, state in enumerate(rows):
+                    if self._check is not None and turn % 256 == 0:
+                        self._check()
+                    key = self._state_key(state)
+                    position = distinct.get(key)
+                    if position is None:
+                        if not own_states:
+                            flattened, distinct = list(flattened), dict(distinct)
+                            own_states = True
+                        position = distinct[key] = len(flattened)
+                        flattened.append(state)
+                    selected.append(position)
+                    if position not in members and (added_members is None or position not in added_members):
+                        if added_members is None:
+                            added_members = set()
+                        added_members.add(position)
+                        added.append(position)
+                if case not in unions or added:
+                    changed = batch_changed = True
+                    unions[case] = prior + tuple(added)
+                    union_members[case] = members.union(added)
+                selected = tuple(selected)
+                order_changed |= indices.get(case) != selected
+                updated[case] = rows
+                indices[case] = selected
+            if require_revision and not batch_changed:
+                raise ValueError("checkpoint prediction history did not advance revision")
         if self.revision and not changed:
-            # Ordered evidence may change without changing prediction behavior.
+            # Ordered traces can change residual/witness scheduling without new
+            # union members. Invalidate only trace-dependent local pool caches.
             self._snapshots, self._indices = updated, indices
+            self.capture_revision += int(order_changed)
             return
         cwe = self.patch_format == "ERM CWE-805"
         # Keep an ordinal even for a known case without captures. Missing or
@@ -485,7 +494,38 @@ class Space:
         self._residual_cache = OrderedDict()
         self._global_signatures = global_signatures
         self._global_predictions = dict(zip(self.atoms, global_signatures))
+        self.capture_revision += int(order_changed)
         self.revision += 1
+
+    def capture_order(self):
+        """Borrow immutable trace indices for checkpoint-authenticated scheduling."""
+        return self._indices
+
+    def restore_capture_order(self, order):
+        """Restore latest prediction traces, never actual vectors or witnesses.
+
+        Sparse history authenticates the state union and per-case membership;
+        the journal authenticates this compact scheduling state. Generic states
+        may share an index despite different non-predicate bytes or branch IDs.
+        """
+        if not isinstance(order, dict) or order.keys() != self._union_indices.keys():
+            raise ValueError("checkpoint prediction capture cases mismatch")
+        indices, snapshots = {}, {}
+        for case, supplied in order.items():
+            if self._check is not None:
+                self._check()
+            if not isinstance(supplied, list):
+                raise ValueError("invalid checkpoint prediction capture order")
+            members = self._union_members[case]
+            for turn, position in enumerate(supplied):
+                if self._check is not None and turn % 256 == 0:
+                    self._check()
+                if type(position) is not int or position not in members:
+                    raise ValueError("invalid checkpoint prediction capture index")
+            indices[case] = tuple(supplied)
+            snapshots[case] = tuple(self._flat[position] for position in supplied)
+        self.capture_revision += int(indices != self._indices)
+        self._indices, self._snapshots = indices, snapshots
 
     def _state_key(self, state):
         return (state.registers, state.clamps, state.observation_values,

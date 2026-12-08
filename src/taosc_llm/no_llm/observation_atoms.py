@@ -76,11 +76,14 @@ def _populations(states, targets, normals, check):
 def _address_literal(value):
     """Search policy, not pointer typing: QEMU arena or high user addresses.
 
-    The 8–12 GiB guest arena covers the observed 0x20ea... literals. Do not
-    classify every >32-bit scalar as a pointer. Explicit size/enum metadata wins
-    in typed slot search; relational pointer operands never need these literals.
+    The 8–12 GiB arena and QEMU's 256–512 GiB mmap/stack/DSO arena cover
+    observed guest literals. Do not classify every >32-bit scalar as a pointer.
+    Explicit size/enum metadata wins in typed slot search; relational pointer
+    operands never need these literals.
     """
-    return (2 << 32) <= value < (3 << 32) or (1 << 40) <= value < (1 << 47)
+    return ((2 << 32) <= value < (3 << 32)
+            or (1 << 38) <= value < (1 << 39)
+            or (1 << 40) <= value < (1 << 47))
 
 
 def _type(name, slot, distinct, address_like):
