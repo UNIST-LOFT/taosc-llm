@@ -783,3 +783,175 @@ def test_operation_stop_interrupts_contended_pool_lock_without_releasing_owner(t
                 evaluation.fcntl.flock(contender, evaluation.fcntl.LOCK_EX | evaluation.fcntl.LOCK_NB)
     with evaluation._lock(path, operation_check=lambda: None):
         assert path.is_file()
+
+
+def evaluate_with_failures(dataset, cache, failures, predicate='rax != 0', *, case_ids=None,
+                           execute=True):
+    from taosc_llm.family import parse_candidate
+    with dataset.validation() as view:
+        candidate = None if predicate is None else parse_candidate(view.patch_format, predicate)
+        descriptor = 'p0' if candidate is None else candidate.descriptor
+        return evaluation._evaluate(view, candidate, descriptor, case_ids=case_ids,
+                                    workers=1, execute=execute, cache_dir=cache,
+                                    include_poc=False, execution_failures=failures)
+
+
+def test_exact_concrete_timeout_repeat_remains_unavailable_without_execution(dataset, tmp_path, monkeypatch):
+    calls = []
+    def timeout(ds, case, descriptor, directory):
+        calls.append((case['id'], descriptor))
+        raise evaluation.ExecutionUnavailable('timeout')
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    failures = evaluation._ExecutionFailures()
+    cache = tmp_path / 'cache'
+    first = evaluate_with_failures(dataset, cache, failures)
+    executed = calls.copy()
+    second = evaluate_with_failures(dataset, cache, failures)
+    assert len(executed) == 2
+    assert calls == executed
+    for result in (first, second):
+        row = result['cases'][0]
+        for record in (row, row['neutral_baseline']):
+            assert record['status'] == 'unavailable'
+            assert record['reason'] == 'timeout'
+            assert record['ignored'] is True
+            assert record['branches'] is None
+            assert record.get('capture') is None
+            assert record.get('outcome') is None
+        assert row['report']['candidate']['outcome'] == 'unknown'
+        assert result['quality']['counts']['improved'] == 0
+    assert second['cases'][0]['timeout_memoized'] is True
+    offline = evaluate_with_failures(dataset, cache, failures, execute=False)
+    assert offline['cases'][0]['reason'] == 'capture-unavailable'
+    assert not offline['cases'][0].get('timeout_memoized')
+
+
+@pytest.mark.parametrize('change', ['descriptor', 'timeout', 'default-timeout', 'artifact',
+                                    'context', 'case', 'input', 'source', 'observation',
+                                    'environment', 'oracle', 'runtime', 'plan'])
+def test_timeout_memo_requires_exact_fresh_execution_identity(dataset, tmp_path, monkeypatch, change):
+    calls = []
+    runtime = {'qemu': 'fixture', 'qasan_library': 'one', 'oracle': 'qasan-main-v2'}
+    monkeypatch.setattr(evaluation, 'execution_identity', lambda: dict(runtime))
+    def timeout(ds, case, descriptor, directory):
+        calls.append((case['id'], descriptor))
+        raise evaluation.ExecutionUnavailable('timeout')
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    failures = evaluation._ExecutionFailures()
+    cache = tmp_path / 'cache'
+    evaluate_with_failures(dataset, cache, failures)
+    count = len(calls)
+    predicate = 'rax != 0'
+    settings = dataset.execution_environment()
+    if change == 'descriptor':
+        predicate = 'rax > 0'
+    elif change == 'timeout':
+        dataset.execution_environment = lambda: {**settings, 'BINRADAR_QEMU_EXEC_TIMEOUT': '7'}
+    elif change == 'default-timeout':
+        monkeypatch.setattr(evaluation.binradar_utils, 'QEMU_EXEC_TIMEOUT_DEFAULT', 7.0)
+    elif change == 'artifact':
+        artifact = dataset.artifact('harmless.brcached')
+        artifact.write_bytes(b'new harmless artifact')
+        dataset.manifest['artifacts'][artifact.name]['sha256'] = sha256(artifact)
+    elif change == 'context':
+        dataset.dataset_id = 'different-context'
+    elif change == 'case':
+        dataset.rows[0]['id'] = 'system:9'
+    elif change == 'input':
+        (dataset.root / 'input').write_bytes(b'changed harmless input')
+        dataset.rows[0]['input_sha256'] = sha256(dataset.root / 'input')
+    elif change == 'source':
+        dataset.rows[0]['source'] = {'version': 2}
+    elif change == 'observation':
+        dataset.rows[0]['observation'] = {'exit': 'ok', 'concrete-oracle': 'qasan-main-v2'}
+    elif change == 'environment':
+        dataset.execution_environment = lambda: {**settings, 'TEST_CMD': 'changed @@'}
+    elif change == 'oracle':
+        dataset.manifest['oracles']['concrete_reference'] = 44
+    elif change == 'runtime':
+        runtime['qasan_library'] = 'two'
+    else:
+        binding = dataset.observation_binding()
+        dataset.observation_binding = lambda: {**binding, 'plan_sha256': '1' * 64}
+    result = evaluate_with_failures(dataset, cache, failures, predicate)
+    assert len(calls) == count + (1 if change == 'descriptor' else 2)
+    assert result['cases'][0]['status'] == 'unavailable'
+    assert result['cases'][0]['reason'] == 'timeout'
+    assert not result['cases'][0].get('timeout_memoized')
+
+
+def test_timeout_prefix_cannot_represent_a_different_candidate(dataset, tmp_path, monkeypatch):
+    # A deadline can leave matching-looking prefix bytes. They are not a commit.
+    partial = capture(dataset, values=(1,), branches=(0,))
+    partial.update(complete=False, reason='capture-truncated')
+    dataset.rows[0]['capture'] = partial
+    calls = []
+    def timeout(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        raise evaluation.ExecutionUnavailable('timeout')
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    failures = evaluation._ExecutionFailures()
+    cache = tmp_path / 'cache'
+    first = evaluate_with_failures(dataset, cache, failures, 'rax != 0')
+    second = evaluate_with_failures(dataset, cache, failures, 'rax > 0')
+    assert len(calls) == 3  # Exact neutral timeout skips; distinct candidate executes.
+    assert calls[-1] != calls[-2]
+    for result in (first, second):
+        row = result['cases'][0]
+        assert row['status'] == 'unavailable'
+        assert row['reason'] == 'timeout'
+        assert row['branches'] is None
+        assert row.get('capture') is None
+        assert row['offline_reference'] is None
+    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    assert not list(root.glob('*.representatives.json'))
+
+
+def test_timeout_failure_memory_does_not_survive_a_new_host_operation(dataset, tmp_path, monkeypatch):
+    calls = []
+    def timeout(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        raise evaluation.ExecutionUnavailable('timeout')
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    cache = tmp_path / 'cache'
+    first = evaluation.evaluate_dataset(dataset, 'rax != 0', cache_dir=cache, include_poc=False)
+    second = evaluation.evaluate_dataset(dataset, 'rax != 0', cache_dir=cache, include_poc=False)
+    assert len(calls) == 4
+    assert first['cases'][0]['status'] == second['cases'][0]['status'] == 'unavailable'
+    assert not second['cases'][0].get('timeout_memoized')
+    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    assert not list(root.glob('*.representatives.json'))
+
+
+def test_timeout_memo_eviction_reexecutes_unavailable_case(dataset, tmp_path, monkeypatch):
+    calls = []
+    dataset.rows += [{**dataset.rows[0], 'id': f'system:{index}'} for index in (1, 2)]
+    def timeout(ds, case, descriptor, directory):
+        calls.append(case['id'])
+        raise evaluation.ExecutionUnavailable('timeout')
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    failures = evaluation._ExecutionFailures(capacity=2)
+    cache = tmp_path / 'cache'
+    evaluate_with_failures(dataset, cache, failures, None)
+    result = evaluate_with_failures(dataset, cache, failures, None, case_ids=['system:0'])
+    assert calls == ['system:0', 'system:1', 'system:2', 'system:0']
+    assert result['cases'][0]['reason'] == 'timeout'
+    assert not result['cases'][0].get('timeout_memoized')
+
+
+def test_unsupported_execution_is_not_a_timeout_memo(dataset, tmp_path, monkeypatch):
+    calls = []
+    def unsupported(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        raise evaluation.ExecutionUnavailable('unsupported-external-state')
+    monkeypatch.setattr(evaluation, 'execute_capture', unsupported)
+    failures = evaluation._ExecutionFailures()
+    cache = tmp_path / 'cache'
+    evaluate_with_failures(dataset, cache, failures)
+    result = evaluate_with_failures(dataset, cache, failures)
+    assert len(calls) == 4
+    row = result['cases'][0]
+    assert row['status'] == 'unavailable'
+    assert row['reason'] == 'unsupported-external-state'
+    assert row['ignored'] is True
+    assert not row.get('timeout_memoized')

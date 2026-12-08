@@ -553,3 +553,108 @@ def test_saved_evaluation_authenticates_predicate_report_binding(prepared, tmp_p
         backend = Backend(prepared, journal, SearchLimits())
         with pytest.raises(ValueError):
             backend.load(journal.store(result))
+
+
+def test_evaluate_snapshot_operation_does_not_repeat_authentication(prepared, tmp_path, monkeypatch):
+    source = offline_result(prepared, tmp_path / "cache")
+    monkeypatch.setattr(evaluation, "_evaluate", lambda *args, **kwargs: deepcopy(source))
+    with Journal(tmp_path / "search", {"case": "evaluate-snapshots"}) as journal:
+        backend = Backend(prepared, journal, SearchLimits())
+        with backend.operation():
+            result, reference = backend.evaluate("0")
+            monkeypatch.setattr(backend, "_validate_result", lambda *args, **kwargs:
+                                pytest.fail("fresh evaluation authenticated twice"))
+            monkeypatch.setattr(journal, "load", lambda *args:
+                                pytest.fail("fresh owned result loaded twice"))
+            states = backend.snapshots(result)
+            assert states["function:2"][0].branch == 0
+            states.clear()
+            assert backend.load_snapshots(reference)["function:2"][0].branch == 0
+            assert backend.load(reference) is result
+
+
+def test_load_snapshot_operation_authenticates_once(prepared, tmp_path, monkeypatch):
+    result = offline_result(prepared, tmp_path / "cache")
+    with Journal(tmp_path / "search", {"case": "load-snapshots"}) as journal:
+        backend = Backend(prepared, journal, SearchLimits())
+        with prepared.validation() as view:
+            reference = journal.store(backend._preserve(result, view))
+        loads, validations = [], []
+        load, validate = journal.load, backend._validate_result
+        def counted_load(reference):
+            loads.append(reference)
+            return load(reference)
+        def counted_validate(*args, **kwargs):
+            validations.append(True)
+            return validate(*args, **kwargs)
+        monkeypatch.setattr(journal, "load", counted_load)
+        monkeypatch.setattr(backend, "_validate_result", counted_validate)
+        with backend.operation():
+            restored = backend.load(reference)
+            assert backend.snapshots(restored)["function:2"][0].branch == 0
+            assert backend.load_snapshots(reference)["function:2"][0].branch == 0
+        assert len(loads) == len(validations) == 1
+        backend.load_snapshots(reference)
+        assert len(loads) == len(validations) == 2
+
+
+@pytest.mark.parametrize("damage", ["branches", "report"])
+def test_operation_cache_does_not_trust_mutated_caller_results(prepared, tmp_path, monkeypatch, damage):
+    source = offline_result(prepared, tmp_path / "cache")
+    monkeypatch.setattr(evaluation, "_evaluate", lambda *args, **kwargs: deepcopy(source))
+    with Journal(tmp_path / "search", {"case": "mutable-result"}) as journal:
+        backend = Backend(prepared, journal, SearchLimits())
+        with backend.operation():
+            result, reference = backend.evaluate("0")
+            if damage == "branches":
+                result["cases"][0]["branches"] = [1]
+            else:
+                result["cases"][0]["report"]["branch_comparison"]["status"] = "different"
+            with pytest.raises(ValueError):
+                backend.snapshots(result)
+            restored = backend.load(reference)
+            assert restored is not result
+            assert restored["cases"][0]["branches"] == [0]
+            assert backend.snapshots(restored)["function:2"][0].branch == 0
+
+
+@pytest.mark.parametrize("change", ["runtime", "timeout", "replay"])
+def test_saved_evaluation_rejects_changed_execution_context(prepared, tmp_path, monkeypatch, change):
+    candidate = parse_candidate(prepared.patch_format, "0")
+    with prepared.validation() as view:
+        result = evaluation._evaluate(view, candidate, candidate.descriptor,
+                                      case_ids=["function:2"], workers=1, execute=False,
+                                      cache_dir=tmp_path / "cache", include_poc=False)
+    with Journal(tmp_path / "search", {"case": "fresh-execution-context"}) as journal:
+        backend = Backend(prepared, journal, SearchLimits())
+        with prepared.validation() as view:
+            result = backend._preserve(result, view)
+        if change == "runtime":
+            monkeypatch.setattr(evaluation, "execution_identity", lambda: {"qemu": "changed-runtime"})
+        elif change == "timeout":
+            monkeypatch.setattr(evaluation.binradar_utils, "QEMU_EXEC_TIMEOUT_DEFAULT", 7.0)
+        else:
+            result["replay"] = {"context": "changed-replay-context"}
+        reference = journal.store(result)
+        backend.result_refs[candidate.descriptor] = reference
+        with pytest.raises(ValueError, match="journal evaluation identity mismatch"):
+            backend.evaluate("0")
+        with backend.restoration():
+            with pytest.raises(ValueError, match="journal evaluation identity mismatch"):
+                backend.load(reference)
+        assert backend.evaluations == 0
+
+
+def test_evaluate_snapshot_authentication_expires_before_next_operation(prepared, tmp_path, monkeypatch):
+    source = offline_result(prepared, tmp_path / "cache")
+    monkeypatch.setattr(evaluation, "_evaluate", lambda *args, **kwargs: deepcopy(source))
+    with Journal(tmp_path / "search", {"case": "fresh-result-tamper"}) as journal:
+        backend = Backend(prepared, journal, SearchLimits())
+        with backend.operation():
+            result, _ = backend.evaluate("0")
+            assert backend.snapshots(result)["function:2"][0].branch == 0
+        path = Path(result["cases"][0]["capture"]["path"])
+        path.chmod(0o600)
+        path.write_bytes(b"tampered after evaluation")
+        with pytest.raises(ValueError):
+            backend.snapshots(result)

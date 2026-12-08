@@ -195,4 +195,6 @@ def execution_identity() -> dict:
             'qasan_library': sha256(library) if library.is_file() else None,
             'predicates': sha256(Path(predicates.__file__)),
             'verifier': sha256(Path(verifier.__file__)),
-            'execution': sha256(Path(__file__)), 'oracle': verifier.CONCRETE_ORACLE}
+            'execution': sha256(Path(__file__)),
+            'native': sha256(Path(__file__).with_name('native.py')),
+            'environment': native_environment(), 'oracle': verifier.CONCRETE_ORACLE}

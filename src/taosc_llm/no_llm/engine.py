@@ -25,6 +25,7 @@ class _Ranking(NamedTuple):
     targets: int
     required: int
     normals: int
+    introduce: bool
 
 
 class _Evaluation(NamedTuple):
@@ -54,7 +55,7 @@ class SearchEngine:
         self.state: dict = {"clauses": [], "evaluation": backend.baseline_ref, "phase": "cover",
                       "blocked": [], "refine_index": 0, "refine_progress": False,
                       "draft": None, "revision": 0, "termination": None,
-                      "prediction_evidence": {}, "prediction_revision": 0,
+                      "prediction_history": [], "prediction_revision": 0,
                       "processed_evaluations": [], "atoms": [], "best_result": None,
                       "pending": [], "visited_branches": {}, "visited_work": {},
                       "branch_prediction_revision": 0, "exhausted_revision": None,
@@ -76,11 +77,28 @@ class SearchEngine:
         if self.limits.search_policy == "stratified-v2":
             with backend.dataset.validation(check=backend.check_operation) as validated:
                 plan = validated.observation_plan()
-        self.space = Space(self.family, self._restore_predictions(), self.limits, check=backend.check_operation,
+        self.space = Space(self.family, backend.snapshots(self.baseline), self.limits, check=backend.check_operation,
                            crashes=self.population.crashes, normals=self.population.normals,
                            slots=plan.get("slots", ()), groups=plan.get("cooccurrence_groups", ()))
+        # Reconstruct the stable seen-state union in its original evidence order;
+        # retaining only the latest case trace would lose earlier observations.
+        if len(self.state["prediction_history"]) != len(self.state["processed_evaluations"]):
+            raise ValueError("checkpoint prediction history mismatch")
+        def prediction_history():
+            for reference, descriptor in zip(self.state["prediction_history"], self.state["processed_evaluations"]):
+                with backend.operation():
+                    evaluated = backend.load(reference)
+                    if evaluated["descriptor"] != descriptor:
+                        raise ValueError("checkpoint prediction history descriptor mismatch")
+                    yield backend.snapshots(evaluated)
+        self.space.update_history(prediction_history())
         self._local_atom_cache = {}
         self._local_atom_revision = self.space.revision
+        self._working = {canonical(self.state["evaluation"]): (self.current, self.score)}
+        self._prediction_basis = None
+        self._prediction_complete = False
+        self._true_descriptor = (parse_candidate(self.family, "1").descriptor
+                                 if self.family == "ERM generic" else None)
         if self.state["atoms"]:
             if set(self.state["atoms"]) != set(self.space.atoms):
                 raise ValueError("checkpoint atom corpus mismatch")
@@ -93,6 +111,7 @@ class SearchEngine:
             evaluated = backend.load(branch["evaluation"])
             score = Score.from_evaluation(self.population, evaluated)
             self._scores[canonical(branch["evaluation"])] = score
+            self._working[canonical(branch["evaluation"])] = (evaluated, score)
             self._validate_branch(branch, evaluated, score)
         self.best_score = Score.from_evaluation(self.population, self.baseline)
         self.best_evaluation = self.baseline
@@ -100,25 +119,6 @@ class SearchEngine:
         if self.state["best_result"] is not None:
             self._authenticate_best()
         self._validate_learning()
-
-    def _restore_predictions(self):
-        snapshots = self.backend.snapshots(self.baseline)
-        references = self.state["prediction_evidence"]
-        if not references:
-            references.update({case: self.backend.baseline_ref for case in snapshots})
-            return snapshots
-        # Keep the baseline fallback and read each distinct durable evaluation
-        # only once for this capture reconstruction, never across operations.
-        loaded = {canonical(self.backend.baseline_ref): dict(snapshots)}
-        for case, reference in references.items():
-            self.backend.check_operation()
-            key = canonical(reference)
-            if key not in loaded:
-                loaded[key] = self.backend.load_snapshots(reference)
-            if case not in loaded[key]:
-                raise ValueError("checkpoint prediction capture missing")
-            snapshots[case] = loaded[key][case]
-        return snapshots
 
     @staticmethod
     def _operator_families(program):
@@ -282,6 +282,11 @@ class SearchEngine:
             raise ValueError("checkpoint neutral expression mismatch")
 
     def _save(self, *, commit=None):
+        # These owned observations schedule rotations only. Durable proof loads,
+        # resume and final selection still authenticate their dependencies.
+        retained = {canonical(self.state["evaluation"])}
+        retained.update(canonical(branch["evaluation"]) for branch in self.state["pending"])
+        self._working = {key: value for key, value in self._working.items() if key in retained}
         self.state["atoms"] = list(self.space.atoms)
         reference = self.journal.store(self.state)
         self.journal.append("commit" if commit else "checkpoint",
@@ -299,26 +304,27 @@ class SearchEngine:
             parse_candidate(self.family, expression)
         except ValueError:
             return None
-        result, reference = self.backend.evaluate(expression)
-        score = Score.from_evaluation(self.population, result)
-        self._scores[canonical(reference)] = score
-        self._learn(clauses, result, score, reference)
-        self._archive(clauses, result, score, reference)
-        # At most one entry per admitted descriptor (bounded by the evaluation
-        # budget). Reusing an old outcome must not roll prediction state back to
-        # that descriptor's earlier capture or restart an exhausted frontier.
-        snapshots = None
-        if result["descriptor"] not in self.state["processed_evaluations"]:
-            snapshots = self.backend.snapshots(result)
-            revision = self.space.revision
-            self.space.update(snapshots)
-            if self.space.revision != revision:
-                self.state["prediction_revision"] += 1
-                self.state.update(blocked=[], termination=None, exhausted_revision=None,
-                                  early_index=self._early_cursor(),
-                                  branch_prediction_revision=self.state["prediction_revision"])
-            self.state["prediction_evidence"].update({case: reference for case in snapshots})
-            self.state["processed_evaluations"].append(result["descriptor"])
+        with self.backend.operation():
+            result, reference = self.backend.evaluate(expression)
+            score = Score.from_evaluation(self.population, result)
+            self._scores[canonical(reference)] = score
+            self._working[canonical(reference)] = (result, score)
+            self._learn(clauses, result, score, reference)
+            self._archive(clauses, result, score, reference)
+            # Consume each descriptor once. Reused outcomes cannot rewind the
+            # latest traces or the stable union, or reopen exhausted work.
+            snapshots = None
+            if result["descriptor"] not in self.state["processed_evaluations"]:
+                snapshots = self.backend.snapshots(result)
+                revision = self.space.revision
+                self.space.update(snapshots)
+                if self.space.revision != revision:
+                    self.state["prediction_revision"] += 1
+                    self.state.update(blocked=[], termination=None, exhausted_revision=None,
+                                      early_index=self._early_cursor(),
+                                      branch_prediction_revision=self.state["prediction_revision"])
+                self.state["prediction_history"].append(reference)
+                self.state["processed_evaluations"].append(result["descriptor"])
         return _Evaluation(score, result, reference, snapshots)
 
     def _witnesses(self, prefix, factors, result, owners, *, captures=None):
@@ -361,9 +367,47 @@ class SearchEngine:
         normals = self.space.case_mask(self.population.normals)
         if draft["kind"] == "introduce":
             targets = self.space.case_mask(self.population.crashes - self.score.covered)
-            return _Ranking(clauses, (), targets, required, normals)
+            return _Ranking(clauses, (), targets, required, normals, True)
         index = draft["index"]
-        return _Ranking(clauses[:index], clauses[index + 1:], required, required, normals)
+        return _Ranking(clauses[:index], clauses[index + 1:], required, required, normals, False)
+
+    def _redundant_introduction(self, prefix, factors):
+        # Ordered identities are permanent: revisiting a clause cannot change
+        # its value, and anything after a literal true clause is unreachable.
+        # Earlier traps remain intact; X || true is NOT generally true.
+        if factors in prefix:
+            return True
+        if self.family == "ERM generic" and any(clause in ((), ("1",)) for clause in prefix):
+            return True
+        if not prefix or self.population.gaps:
+            return False
+        # Complete traces only: a timeout or an incomplete captured prefix can
+        # conceal the very state on which this semantic alternative differs.
+        if self._prediction_basis is not self.current:
+            self._prediction_basis = self.current
+            self._prediction_complete = False
+            for item in self.current["cases"]:
+                self.backend.check_operation()
+                report = item["report"]
+                if (report["candidate"].get("outcome") == "unknown"
+                        or report["candidate"].get("capture", {}).get("status") not in ("complete", "zero_hits")
+                        or report.get("activation", {}).get("status") not in ("fired", "not_fired", "zero_hits")):
+                    break
+            else:
+                self._prediction_complete = True
+        if not self._prediction_complete:
+            return False
+        program = prefix + (factors,)
+        signature = self.space.prediction_signature(program)
+        if signature is None:
+            return False
+        if signature == self.space.prediction_signature(prefix):
+            return True
+        # The already evaluated always-repair seed also absorbs a trap-free
+        # predicted X || true. Keep the full trap bits, not only firing cases.
+        return (self.family == "ERM generic"
+                and self._true_descriptor in self.state["processed_evaluations"]
+                and signature == self.space.prediction_signature(((),)))
 
     def _rank(self, factors, draft):
         proposal = self._proposal(tuple(factors), self._ranking(draft))
@@ -371,6 +415,8 @@ class SearchEngine:
 
     def _proposal(self, factors, ranking):
         try:
+            if ranking.introduce and self._redundant_introduction(ranking.before, factors):
+                return None
             fired, trapped, signature = self.space.branch_membership(ranking.before + (factors,) + ranking.after)
         except ValueError:
             return None
@@ -739,8 +785,7 @@ class SearchEngine:
         if index is None:
             return self.state["exhausted_revision"] is None
         branch = pending[index]
-        evaluated = self.backend.load(branch["evaluation"])
-        score = Score.from_evaluation(self.population, evaluated)
+        evaluated, score = self._working[canonical(branch["evaluation"])]
         previous = self._branch()
         pending.pop(index)
         pending.append(previous)
@@ -755,18 +800,19 @@ class SearchEngine:
         return True
 
     def _accept_introduction(self, best):
-        current = self.backend.load(best["evaluation"])
-        score = Score.from_evaluation(self.population, current)
-        prefix = _clauses(self.state["clauses"])
-        expected = parse_candidate(self.family, compose(self.family, prefix + (tuple(best["factors"]),)))
-        owners = new_owners(self.score, score)
-        if (current["descriptor"] != expected.descriptor or not owners
-                or owners != frozenset(best["owners"])
-                or not self._required() <= score.covered):
-            raise ValueError("draft introduction does not establish owners")
-        witnesses = self._witnesses(prefix, best["factors"], current, owners)
-        if witnesses is None or witnesses != best["witnesses"]:
-            raise ValueError("draft introduction does not establish owners")
+        with self.backend.operation():
+            current = self.backend.load(best["evaluation"])
+            score = Score.from_evaluation(self.population, current)
+            prefix = _clauses(self.state["clauses"])
+            expected = parse_candidate(self.family, compose(self.family, prefix + (tuple(best["factors"]),)))
+            owners = new_owners(self.score, score)
+            if (current["descriptor"] != expected.descriptor or not owners
+                    or owners != frozenset(best["owners"])
+                    or not self._required() <= score.covered):
+                raise ValueError("draft introduction does not establish owners")
+            witnesses = self._witnesses(prefix, best["factors"], current, owners)
+            if witnesses is None or witnesses != best["witnesses"]:
+                raise ValueError("draft introduction does not establish owners")
         self._commit_introduction(best, current, score)
 
     def _commit_introduction(self, best, current, score):
@@ -779,6 +825,7 @@ class SearchEngine:
         self.state["evaluation"] = best["evaluation"]
         self.current = current
         self.score = score
+        self._working[canonical(best["evaluation"])] = (current, score)
         self._remember_proofs(self.state["clauses"], best["evaluation"])
         self.state.update(draft=None, blocked=[], phase="cover", exhausted_revision=None,
                           early_draft=None, early_index=0,
@@ -820,13 +867,16 @@ class SearchEngine:
         local_program = prefix + replacement
         local = self._run(local_program)
         owners = frozenset(clause["owners"])
-        if local is None or not owners <= local.score.covered:
+        modified = program[:index] + replacement + program[index + 1:]
+        if (local is None or not owners <= local.score.covered
+                or (self._observed_goals_met() and modified != local_program
+                    and parse_candidate(self.family, compose(self.family, modified)).descriptor
+                    != self.best_evaluation["descriptor"])):
             return False
         witnesses = self._witnesses(prefix, factors, local.result, clause["owners"], captures=local.snapshots)
         if witnesses is None:
             return False
         self.backend.check_operation()
-        modified = program[:index] + replacement + program[index + 1:]
         tested = local if modified == local_program else self._run(modified)
         if tested is None or not preserves(owners, local.score, self._required(), tested.score):
             return False
@@ -860,7 +910,9 @@ class SearchEngine:
         factors = draft["queue"][draft["offset"]]
         program = _clauses(self.state["clauses"])
         work = self._work_key(self.state, draft)
-        if self.state["visited_work"].get(work, -1) >= self.state["prediction_revision"]:
+        if (draft["attempt"] is None and draft["kind"] == "introduce"
+                and self._redundant_introduction(program, tuple(factors))
+                or self.state["visited_work"].get(work, -1) >= self.state["prediction_revision"]):
             self._consume_proposal(draft)
             self._save()
             return
@@ -936,21 +988,51 @@ class SearchEngine:
         saved = self.state["best_result"]
         if saved is None:
             return
-        evaluated = self.backend.load(saved["evaluation"])
-        score = Score.from_evaluation(self.population, evaluated)
-        self._validate_archive(saved, evaluated, score)
-        if candidate_admission(evaluated)["status"] != "eligible":
-            raise ValueError("checkpoint archive rejected predicate trap")
-        self.backend.check_operation()
-        self.best_score, self.best_evaluation = score, evaluated
-        self.best_sets = score.selection
-        self._scores[canonical(saved["evaluation"])] = score
+        with self.backend.operation():
+            evaluated = self.backend.load(saved["evaluation"])
+            score = Score.from_evaluation(self.population, evaluated)
+            self._validate_archive(saved, evaluated, score)
+            if candidate_admission(evaluated)["status"] != "eligible":
+                raise ValueError("checkpoint archive rejected predicate trap")
+            self.backend.check_operation()
+            self.best_score, self.best_evaluation = score, evaluated
+            self.best_sets = score.selection
+            self._scores[canonical(saved["evaluation"])] = score
+
+    def _observed_goals_met(self):
+        score = self.best_score
+        return (self.best_sets is not None
+                and self.population.crashes <= score.covered and not score.regressions
+                and not score.target_failures and score.complete(self.population))
+
+    def _pending_minimum_proof(self):
+        """Recognize only the counted operation that produced the archive.
+
+        An interruption may land after archiving execution but before its
+        capture/witness bookkeeping. Replay that operation's authenticated
+        results, never a new proposal or a pending alternative branch.
+        """
+        draft = self.state["draft"]
+        if draft is None or draft["attempt"] is None:
+            return False
+        factors = tuple(draft["queue"][draft["offset"]])
+        program = _clauses(self.state["clauses"])
+        descriptor = self.best_evaluation["descriptor"]
+        if draft["kind"] == "introduce":
+            expected = compose(self.family, program + (factors,))
+            return parse_candidate(self.family, expected).descriptor == descriptor
+        clause = self.state["clauses"][draft["index"]]
+        local_program = tuple(tuple(row) for row in clause["prefix"]) + (factors,)
+        local = parse_candidate(self.family, compose(self.family, local_program)).descriptor
+        if local == descriptor:
+            return True
+        modified = program[:draft["index"]] + (factors,) + program[draft["index"] + 1:]
+        return (local in self.state["processed_evaluations"]
+                and parse_candidate(self.family, compose(self.family, modified)).descriptor == descriptor)
 
     def _exhaustion_reason(self):
         score = self.best_score
-        if (self.best_sets is not None
-                and self.population.crashes <= score.covered and not score.regressions
-                and not score.target_failures and score.complete(self.population)):
+        if self._observed_goals_met():
             return "observed-goals-met"
         if score.ignored or self.population.gaps:
             return "evidence-unavailable"
@@ -971,6 +1053,18 @@ class SearchEngine:
                 self.state["termination"] = "no-target-cases" if not self.population.gaps else "evidence-unavailable"
                 self._save()
             while self.state["termination"] is None:
+                if self._observed_goals_met():
+                    # Cancellation still wins; an attained authenticated minimum
+                    # does not need another evaluation admission or rotation.
+                    with self.backend.restoration():
+                        self.backend.check_operation()
+                        if self._pending_minimum_proof():
+                            with self.backend.operation():
+                                self._step_scheduled_draft()
+                            continue
+                    self.state["termination"] = "observed-goals-met"
+                    self._save()
+                    break
                 self.backend.check()
                 if self.state["exhausted_revision"] is not None:
                     if not self._rotate():
@@ -979,7 +1073,8 @@ class SearchEngine:
                     continue
                 if self.state["draft"] is not None or self.state["cover_draft"] is not None:
                     self._step_scheduled_draft()
-                    self._rotate()
+                    if not self._observed_goals_met():
+                        self._rotate()
                 elif self.state["phase"] == "cover":
                     outstanding = sorted(self.population.crashes - self.score.covered - set(self.state["blocked"]))
                     if outstanding and len(self.state["clauses"]) < self.limits.max_clauses:

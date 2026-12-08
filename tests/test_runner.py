@@ -594,8 +594,9 @@ def test_selected_concrete_handoff_refuses_explicit_other_source(
 
 @pytest.mark.parametrize("stop", ["generation", "dataset"])
 @pytest.mark.parametrize("reuse_mutation", [False, True])
+@pytest.mark.parametrize("mode", ["no-llm", "manual"])
 def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
-        tmp_path, capsys, monkeypatch, selected_contract, stop, reuse_mutation):
+        tmp_path, capsys, monkeypatch, selected_contract, stop, reuse_mutation, mode):
     contract = selected_contract
     workdir = contract["workdir"]
     selection = contract["selection"]
@@ -630,6 +631,11 @@ def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
             (private / "brpatches.json").write_text("rebuilt predicate manifest")
         else:
             assert name == "dataset" and command[0] == "setup_main"
+            if mode == "no-llm":
+                assert command[command.index("--analysis-provider") + 1] == "none"
+                assert "--rea" not in command
+            else:
+                assert command[command.index("--rea") + 1] == sys.executable
             assert command[command.index("--config") + 1] == str(private / "config.env")
             assert command[command.index("--workdir") + 1] == str(private)
             assert command[command.index("--concrete-run") + 1] == str(workdir / "out/br-gen-con")
@@ -647,8 +653,17 @@ def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
         extra = ["--binradar-run", str(mutation)]
     before = {str(path.relative_to(workdir)): path.read_bytes()
               for path in workdir.rglob("*") if path.is_file()}
+    rea = sys.executable
+    if mode == "no-llm":
+        rea = "/unavailable/rea"
+        monkeypatch.setenv("TAOSC_LLM_REA", rea)
+        def forbidden_rea(*args):
+            pytest.fail("no-LLM preparation must not resolve or install REA")
+        monkeypatch.setattr(runner.Experiment, "resolve_rea", forbidden_rea)
+    else:
+        extra.extend(("--predicate", "1"))
     assert main(["--workdir", str(workdir), "--output", str(tmp_path / "run"),
-                 "--rea", sys.executable, "--stop-after", stop, *extra]) == 0
+                 "--mode", mode, "--rea", rea, "--stop-after", stop, *extra]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["sources"]["concrete_run"] == str(workdir / "out/br-gen-con")
     assert result["sources"]["owns_concrete"] is False

@@ -930,6 +930,8 @@ def test_complete_replay_capture_is_available_to_standard_state_reader(
         with dataset.validation() as view:
             saved = backend._preserve({
                 "dataset_id": dataset.dataset_id,
+                "candidate_id": evaluation._digest({
+                    "base": evaluation._execution_context(view), "descriptor": candidate.descriptor}),
                 "observation": dataset.observation_binding(),
                 "predicate": candidate.expression, "descriptor": candidate.descriptor,
                 "cases": [{**result, "report": project_case(
@@ -956,6 +958,8 @@ def test_vector_reuse_keeps_neutral_descriptor_and_original_selector(tmp_path, r
         with dataset.validation() as view:
             saved = backend._preserve({
                 "dataset_id": dataset.dataset_id,
+                "candidate_id": evaluation._digest({
+                    "base": evaluation._execution_context(view), "descriptor": candidate.descriptor}),
                 "observation": dataset.observation_binding(),
                 "predicate": candidate.expression, "descriptor": candidate.descriptor,
                 "cases": [{**result, "report": project_case(

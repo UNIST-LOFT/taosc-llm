@@ -206,6 +206,20 @@ def test_execution_identity_binds_qasan_preload_bytes(tmp_path, monkeypatch):
     assert execution.execution_identity()['qasan_library'] is None
 
 
+def test_execution_identity_binds_allowed_native_environment(tmp_path, monkeypatch):
+    qemu = tmp_path / 'afl-qemu-trace'
+    qemu.write_bytes(b'host tracer')
+    qemu.with_name('libqasan.so').write_bytes(b'host preload')
+    monkeypatch.setattr(execution.paths, 'QASAN_QEMU_BIN', str(qemu))
+    monkeypatch.setenv('PATH', '/first/host/path')
+    first = execution.execution_identity()
+    monkeypatch.setenv('PATH', '/second/host/path')
+    second = execution.execution_identity()
+    assert first['qemu'] == second['qemu']
+    assert first['qasan_library'] == second['qasan_library']
+    assert first['environment']['PATH'] != second['environment']['PATH']
+
+
 @pytest.mark.parametrize('original', [False, True])
 def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, original):
     dataset = FixtureDataset(tmp_path)

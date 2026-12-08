@@ -219,6 +219,12 @@ behavior, and logging/capture before exit, with PIE and non-PIE artifacts.
 
 ## Non-LLM branch-selection synthesis
 
+The no-LLM runner prepares static views with `--analysis-provider none`: it never
+discovers, installs or starts REA, even if `--rea`/`TAOSC_LLM_REA` is supplied.
+Direct `taosc-llm-setup` accepts the same opt-out; views are explicitly unavailable,
+not fabricated. Manual/provider preparation keeps its Ghidra path, and existing
+datasets remain unchanged.
+
 ```sh
 uv run --project utils/taosc-llm taosc-llm-no-llm \
   --dataset DATASET --output NEW_RESULT --execution-workers 4

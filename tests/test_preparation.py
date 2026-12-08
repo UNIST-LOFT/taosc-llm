@@ -103,6 +103,28 @@ def test_prepares_original_rows_and_revision_isolation(tmp_path, family):
         prepare_dataset(config, work, run, None, output=first.root)
 
 
+def test_explicit_no_analysis_prepares_without_rea(tmp_path, monkeypatch, capsys):
+    from taosc_llm.cli import setup_main
+
+    config, work, run = preparation_inputs(tmp_path)
+    monkeypatch.setenv("TAOSC_LLM_REA", "/unexpected/rea")
+    def forbidden(*args, **kwargs):
+        pytest.fail("disabled static analysis must not discover or launch REA")
+    monkeypatch.setattr(analysis, "ReaSession", forbidden)
+    monkeypatch.setattr(analysis.shutil, "which", forbidden)
+    output = tmp_path / "dataset"
+    assert setup_main(["--config", str(config), "--workdir", str(work),
+                       "--concrete-run", str(run), "--output", str(output),
+                       "--rea", "/explicit/rea", "--analysis-provider", "none"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "prepared"
+    dataset = load_dataset(output)
+    assert dataset.case("system:0")["input_sha256"] == hashlib.sha256(b"case bytes").hexdigest()
+    records = dataset.manifest["analysis"]
+    assert records and all(row["availability"] == "unavailable" and row["backend"] == "none"
+                           and "disabled" in row["reason"] for row in records)
+    assert analysis.analysis_inventory(dataset)["procedures"] == []
+
+
 def test_unterminated_row_is_unavailable_not_zero_hit(tmp_path):
     config, work, run = preparation_inputs(tmp_path)
     path = run / "minimizer.sbsv"

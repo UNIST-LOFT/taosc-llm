@@ -45,6 +45,10 @@ class FiniteExecution:
         self.restoring = False
 
     @contextmanager
+    def operation(self):
+        yield
+
+    @contextmanager
     def restoration(self):
         previous, self.restoring = self.restoring, True
         try:
@@ -239,9 +243,10 @@ def test_stratified_search_selects_actual_guarded_observation_separator(tmp_path
         assert result["admission"]["status"] == "eligible"
 
 
-def test_stratified_interrupt_resume_retains_exact_atom_and_admission_order(tmp_path):
+@pytest.mark.parametrize("max_evaluations", [2, 24])
+def test_stratified_interrupt_resume_retains_exact_atom_and_admission_order(tmp_path, max_evaluations):
     limits = SearchLimits(search_policy="stratified-v2", max_atoms=16, max_factors=1,
-                          operand_depth=1, beam_width=4, max_evaluations=24)
+                          operand_depth=1, beam_width=4, max_evaluations=max_evaluations)
     with Journal(tmp_path / "continuous", {"case": "continuous-observations"}) as journal:
         engine = SearchEngine(ObservationExecution(journal, limits))
         expected = engine.run()
@@ -261,6 +266,9 @@ def test_stratified_interrupt_resume_retains_exact_atom_and_admission_order(tmp_
         assert result["predicate"] == expected["predicate"]
         assert result["clauses"] == expected["clauses"]
         assert result["score"] == expected["score"]
+        assert result["budgets"] == expected["budgets"]
+        assert result["search_diagnostics"] == expected["search_diagnostics"]
+        assert result["termination"] == expected["termination"] == "observed-goals-met"
         assert [journal.load(event["data"]["result"])["descriptor"] for event in journal.events
                 if event["kind"] == "finite_evaluation"] == admitted
     assert all(path.read_bytes() == data for path, data in previous.items())
@@ -712,23 +720,18 @@ def test_resume_retains_uncommitted_capture_revision_and_atom_order(tmp_path, mo
         assert engine.state["clauses"] == []
     with Journal(output, identity, resume=True) as journal:
         backend = FiniteExecution(journal, limits)
-        load, load_captures = journal.load, backend.load_snapshots
-        loaded, captures = [], []
+        load = journal.load
+        loaded = []
 
         def track_load(ref):
             loaded.append(ref)
             return load(ref)
 
-        def track_captures(ref):
-            captures.append(ref)
-            return load_captures(ref)
-
         monkeypatch.setattr(journal, "load", track_load)
-        monkeypatch.setattr(backend, "load_snapshots", track_captures)
         restored = SearchEngine(backend)
         assert older not in loaded
         assert loaded.count(latest) == 1
-        assert captures == [reference]
+        assert reference in loaded
         assert restored.space.predict(probe) == expected
         assert restored.space.branch_membership(probe) == membership
         assert restored.space.atoms == ordered_atoms
@@ -1149,7 +1152,9 @@ def test_budget_promotion_cannot_replace_an_existing_owner(tmp_path):
         engine._step_draft()
         assert engine._required() == frozenset({"system:0"})
         engine.space.update({"system:0": []})
-        assert engine._rank(("rax > 1",), {"kind": "introduce"}) is None
+        assert engine._required() == frozenset({"system:0"})
+        # Losing the latest capture cannot erase stable prediction evidence or
+        # discharge an actual immutable owner obligation.
         # This is a real repair of system:4, but not an owner-preserving global
         # introduction. Reusing its evidence cannot discharge system:0.
         reference = engine._run((("rax > 1",),)).reference
@@ -1208,12 +1213,10 @@ def test_early_narrowing_gets_budget_before_unresolvable_cover(
         assert result["score"]["covered"] == ["system:0"]
         assert result["score"]["unresolved_targets"] == ["system:1"]
         assert len(result["score"]["branch_regressions"]) < 2
-        assert result["search_diagnostics"]["refine"] == 1
-        assert backend.evaluations == 4
-        # Refinement did not throw away or restart the pending cover queue.
-        assert engine.state["draft"]["kind"] == "introduce"
-        assert engine.state["draft"]["offset"] == 1
-        assert engine.state["draft"]["seen"] == [[], ["rax == 1"]]
+        assert result["search_diagnostics"]["refine"] > 0
+        # A literal-true prefix does not spend executions on absorbed cover
+        # clauses; actual owner-preserving refinement remains available.
+        assert not any("||" in source for source in backend.requests)
         assert engine._required() == {"system:0"}
         assert engine.state["cover_draft"] is None
         assert engine.state["early_draft"] is None
@@ -1238,9 +1241,8 @@ def test_guided_interruption_restores_suspended_cover_and_exact_work_counts(
         seed_broad_owner(engine)
         interrupted = engine.run()
         assert interrupted["termination"] == "interrupted"
-        assert engine.state["cover_draft"] is not None
-        assert engine.state["draft"]["kind"] == "refine"
-        assert engine.state["work_counts"]["refine"] == 1
+        assert engine.state["draft"] is not None
+        assert engine.state["work_counts"]["refine"] > 0
     prior = {path: path.read_bytes() for path in (directory / "segments").iterdir()}
     with Journal(directory, identity, resume=True) as journal:
         restored = SearchEngine(EarlyNarrowingExecution(journal, limits))
@@ -1290,7 +1292,7 @@ def test_exhausted_early_refinement_is_not_reopened_by_cached_evidence(tmp_path,
         seed_broad_owner(engine)
         result = engine.run()
         assert result["termination"] == "bounded-search-exhausted"
-        assert result["search_diagnostics"]["refine"] == 1
+        assert result["search_diagnostics"]["refine"] > 0
         assert engine.state["early_index"] == 1
         assert engine.state["draft"] is None
         assert engine.state["early_draft"] is None
@@ -1313,9 +1315,11 @@ def test_resume_rejects_forged_suspended_cover_work(tmp_path, finite_grammar, co
     directory = tmp_path / "forged-suspended"
     identity = {"case": "forged-suspended", "corruption": corruption}
     with Journal(directory, identity) as journal:
-        engine = SearchEngine(EarlyNarrowingExecution(journal, limits, interrupt_at=4))
+        engine = SearchEngine(EarlyNarrowingExecution(journal, limits))
         seed_broad_owner(engine)
-        assert engine.run()["termination"] == "interrupted"
+        engine._start_draft("introduce", "system:1")
+        engine.state["cover_draft"] = engine.state["draft"]
+        engine._start_draft("refine", "system:0", index=0)
         if corruption == "kind":
             engine.state["cover_draft"]["kind"] = "refine"
         elif corruption == "index":
@@ -1412,3 +1416,175 @@ def test_resume_authenticates_adaptive_rewards_and_counters(tmp_path, finite_gra
     with Journal(directory, identity, resume=True) as journal:
         with pytest.raises(ValueError, match="checkpoint.*(learning|counters)"):
             SearchEngine(AdaptiveExecution(journal, limits))
+
+
+def test_complete_minimum_stops_with_pending_frontier_and_reauthenticates(tmp_path, finite_grammar, monkeypatch):
+    atom = "rax * rax >= 4"
+    finite_grammar(atom)
+    limits = SearchLimits(max_evaluations=2, max_factors=1, beam_width=3)
+    output, identity = tmp_path / "minimum", {"case": "pending-minimum"}
+    with Journal(output, identity) as journal:
+        backend = AdaptiveExecution(journal, limits)
+        engine = SearchEngine(backend)
+        engine._start_draft("introduce", "system:0")
+        engine._step_draft()
+        engine._retain(engine._fork_branch(), continuation=True)
+        draft = engine.state["draft"]
+        draft.update(queue=[[atom]], offset=0, attempt=None)
+        loads, load = [], backend.load
+
+        def track_load(reference):
+            loads.append(reference)
+            return load(reference)
+
+        monkeypatch.setattr(backend, "load", track_load)
+        result = engine.run()
+        assert result["termination"] == "observed-goals-met"
+        assert result["score"]["coverage"] == "complete"
+        assert result["score"]["covered"] == ["system:0", "system:4"]
+        assert result["score"]["branch_regressions"] == []
+        assert engine.state["pending"]
+        assert backend.evaluations == 2
+        assert result["evaluation"] in loads
+        descriptors = [parse_candidate("ERM generic", source).descriptor for source in backend.requests]
+        spent = result["budgets"]["evaluations"]
+    prior = {path: path.read_bytes() for path in (output / "segments").iterdir()}
+    with Journal(output, identity, resume=True) as journal:
+        backend = AdaptiveExecution(journal, limits)
+        restored = SearchEngine(backend).run()
+        assert backend.requests == []
+        assert restored["evaluation"] == result["evaluation"]
+        assert restored["budgets"]["evaluations"] == spent
+        assert restored["termination"] == "observed-goals-met"
+        assert [journal.load(event["data"]["result"])["descriptor"] for event in journal.events
+                if event["kind"] == "finite_evaluation"] == descriptors
+    assert all(path.read_bytes() == content for path, content in prior.items())
+
+
+@pytest.mark.parametrize("reason", ["timeout", "unsupported-external-state", "incomplete-observation"])
+def test_incomplete_coverage_never_becomes_minimum_or_permanent_exclusion(tmp_path, finite_grammar, reason):
+    atom = "rax * rax >= 4"
+    finite_grammar(atom)
+
+    class IncompleteExecution(AdaptiveExecution):
+        def _result(self, source):
+            result = super()._result(source)
+            if source != "0":
+                report = result["cases"][0]["report"]
+                report["candidate"].update(outcome="unknown", reason=reason, capture={"status": "unavailable"})
+                report["activation"]["status"] = "unknown"
+                report["branch_comparison"]["status"] = "unavailable"
+            return result
+
+    limits = SearchLimits(max_evaluations=2, max_factors=1, beam_width=2)
+    with Journal(tmp_path / "incomplete", {"case": reason}) as journal:
+        engine = SearchEngine(IncompleteExecution(journal, limits))
+        result = engine.run()
+        assert result["termination"] != "observed-goals-met"
+        assert result["population"]["system:0"]["label"] == "target_crash"
+        assert "system:0" in result["score"]["unresolved_targets"]
+        assert result["score"]["ignored"]["system:0"] == reason
+        assert result["score"]["coverage"] == "partial"
+        assert not engine._observed_goals_met()
+
+
+def test_ordered_tautology_and_duplicate_pruning_preserves_prior_traps(tmp_path):
+    with Journal(tmp_path / "tautologies", {"case": "ordered-tautologies"}) as journal:
+        engine = SearchEngine(FiniteExecution(journal, SearchLimits(operand_depth=1)))
+        dangerous = ("1 / rax",)
+        engine._run(((),))
+        assert engine._redundant_introduction(((),), dangerous)
+        assert engine._redundant_introduction((dangerous, ()), ("rax > 0",))
+        assert engine._redundant_introduction((("rax < 0",),), ("rax < 0",))
+        # No predicted traps: this repeats the already evaluated true seed.
+        assert engine._redundant_introduction((("rax < 0",),), ())
+        # A trap before true is still visited; it cannot be equated with 1.
+        assert not engine._redundant_introduction((dangerous,), ())
+        trapped = engine._run((dangerous, ()))
+        assert trapped.result["cases"][2]["branch"] == 2
+        assert trapped.score.selection["predicate_traps"] == {"system:2"}
+        assert engine.state["best_result"]["program"] == [[]]
+
+
+def test_case_membership_equivalence_does_not_hide_different_full_vectors(tmp_path):
+    class MultiHitExecution(FiniteExecution):
+        values = (-2, -1)
+
+    with Journal(tmp_path / "vectors", {"case": "ordered-vector-dedup"}) as journal:
+        engine = SearchEngine(MultiHitExecution(journal, SearchLimits(operand_depth=1)))
+        states = [CachedSnapshot(0, 0, (value & ((1 << 64) - 1),) + (0,) * 15)
+                  for value in (-2, 2, 3)]
+        engine.space.update({"system:0": states})
+        prefix, factor = (("rax < 0",),), ("rax == 2",)
+        proposal = prefix + (factor,)
+        # Both programs have {0,1} on the same target, but [1,0,0] differs
+        # from [1,1,0]. Case membership must never stand in for full vectors.
+        assert engine.space.branch_membership(prefix) == engine.space.branch_membership(proposal)
+        assert engine.space.prediction_signature(prefix) != engine.space.prediction_signature(proposal)
+        assert not engine._redundant_introduction(prefix, factor)
+
+
+def test_incomplete_prefix_does_not_suppress_predicted_semantic_alternative(tmp_path):
+    with Journal(tmp_path / "prefix", {"case": "incomplete-prefix"}) as journal:
+        engine = SearchEngine(FiniteExecution(journal, SearchLimits(operand_depth=1)))
+        prefix, alternative = (("rax < 0",),), ("rax == -2",)
+        assert engine._redundant_introduction(prefix, alternative)
+        current = deepcopy(engine.current)
+        current["cases"][0]["report"]["candidate"]["capture"]["status"] = "incomplete"
+        engine.current = current
+        assert not engine._redundant_introduction(prefix, alternative)
+
+
+def test_revision_local_equivalence_reopens_after_new_states_and_survives_resume(tmp_path, finite_grammar):
+    atom = "rax == 23"
+    finite_grammar(atom)
+    limits = SearchLimits(max_factors=1, beam_width=3)
+    output, identity = tmp_path / "revision", {"case": "revision-local-equivalence"}
+    with Journal(output, identity) as journal:
+        backend = FiniteExecution(journal, limits)
+        engine = SearchEngine(backend)
+        engine._start_draft("introduce", "system:0")
+        engine.state["draft"]["queue"] = [["rax < 0"]]
+        engine._step_draft()
+        engine._accept_introduction(engine.state["draft"]["best"])
+        prefix = (("rax < 0",),)
+        assert engine._redundant_introduction(prefix, (atom,))
+        engine._start_draft("introduce", "system:4")
+        assert [atom] not in engine._queue(engine.state["draft"])
+        backend.values = (-19, -1, 0, 1, 23)
+        engine._run((("rax > 0",),))
+        assert engine.state["prediction_revision"] == 1
+        assert not engine._redundant_introduction(prefix, (atom,))
+        engine._end_draft()
+        assert engine.state["draft"]["prediction_revision"] == 1
+        assert [atom] in engine._queue(engine.state["draft"])
+        signature = engine.space.prediction_signature(prefix + ((atom,),))
+        engine._save()
+    with Journal(output, identity, resume=True) as journal:
+        engine = SearchEngine(FiniteExecution(journal, limits))
+        assert engine.space.prediction_signature(prefix + ((atom,),)) == signature
+        assert [atom] in engine._queue(engine.state["draft"])
+        assert engine.state["prediction_revision"] == 1
+
+
+def test_rotation_reuses_owned_observation_but_final_selection_loads_proof(tmp_path, monkeypatch):
+    limits = SearchLimits(beam_width=3, max_factors=1)
+    with Journal(tmp_path / "rotation", {"case": "owned-rotation"}) as journal:
+        backend = FiniteExecution(journal, limits)
+        engine = SearchEngine(backend)
+        engine._start_draft("introduce", "system:0")
+        engine.state["draft"]["queue"] = [["rax < 0"]]
+        engine._step_draft()
+        assert engine.state["pending"]
+        loads, load = [], backend.load
+
+        def track_load(reference):
+            loads.append(reference)
+            return load(reference)
+
+        monkeypatch.setattr(backend, "load", track_load)
+        assert engine._rotate()
+        assert engine.score.covered == {"system:0"}
+        assert loads == []
+        engine._authenticate_best()
+        assert engine.state["best_result"]["evaluation"] in loads

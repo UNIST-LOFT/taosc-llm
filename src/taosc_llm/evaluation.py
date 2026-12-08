@@ -6,6 +6,7 @@ branch equivalence nor a normal process exit is a claim of repair verification.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -17,8 +18,10 @@ import os
 from pathlib import Path
 import re
 import tempfile
+from threading import Lock
 import time
 
+from binradar import binradar_utils
 from binradar.binradar_feedback_capture import read_case, read_header, unpack_branches
 from binradar.binradar_taosc_predicates import (
     evaluate_cached_predicate, load_runtime_predicates, parse_cached_snapshots,
@@ -109,6 +112,20 @@ def _descriptor(dataset, descriptor):
 
 def _capture_metadata(dataset):
     return _memo(dataset, 'capture-metadata', None, lambda: _read_capture_metadata(dataset))
+
+
+def _execution_context(dataset):
+    def read():
+        environment = dataset.execution_environment()
+        return {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
+                'observation': dataset.observation_binding(), 'environment': environment,
+                'family': dataset.patch_format, 'patch': dataset.manifest['patch'],
+                'oracles': dataset.manifest.get('oracles'), 'runtime': execution_identity(),
+                'evaluator': sha256(Path(__file__)),
+                'timeout': binradar_utils.parse_positive_timeout(
+                    'BINRADAR_QEMU_EXEC_TIMEOUT', environment.get(
+                        'BINRADAR_QEMU_EXEC_TIMEOUT', binradar_utils.QEMU_EXEC_TIMEOUT_DEFAULT))}
+    return _memo(dataset, 'execution-context', None, read)
 
 
 def _read_capture_metadata(dataset):
@@ -346,8 +363,31 @@ def _pool_descriptors(path, identity):
         return []
 
 
+class _ExecutionFailures:
+    """Host-operation-local timeout keys, never outcomes or branch prefixes."""
+
+    def __init__(self, capacity=4096):
+        self._capacity = capacity
+        self._keys = OrderedDict()
+        self._lock = Lock()
+
+    def __contains__(self, key):
+        with self._lock:
+            if key not in self._keys:
+                return False
+            self._keys.move_to_end(key)
+            return True
+
+    def add(self, key):
+        with self._lock:
+            self._keys[key] = None
+            self._keys.move_to_end(key)
+            if len(self._keys) > self._capacity:
+                self._keys.popitem(last=False)
+
+
 def _case_result(dataset, case, candidate, descriptor, execute, root, base_identity,
-                 metadata, producer, operation_check=None):
+                 metadata, producer, operation_check=None, execution_failures=None):
     if operation_check is not None:
         operation_check()
     base = {'case_id': case['id'], 'domain': case['domain'], 'source': 'unavailable',
@@ -357,7 +397,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
     if candidate is not None and candidate.required_stack_bytes > metadata.stack_bytes:
         return {**base, 'reason': 'candidate-stack-unavailable'}
     pool_identity = {**base_identity, 'input': case.get('input_sha256'), 'case': case['id'],
-                     'observation': case.get('observation'), 'source': case.get('source')}
+                     'case_observation': case.get('observation'), 'source': case.get('source')}
     identity = {**pool_identity, 'descriptor': descriptor}
     key = _digest(identity)
     record_path = root / (key + '.json')
@@ -435,6 +475,11 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             return base
         if operation_check is not None:
             operation_check()
+        failure_key = _digest({'identity': identity, 'case': case,
+                               'root': str(dataset.root), 'metadata': vars(metadata)})
+        if execution_failures is not None and failure_key in execution_failures:
+            return {**base, 'reason': 'timeout', 'ignored': True,
+                    'timeout_memoized': True, 'branches': None, 'capture': None}
         try:
             capture = execute_capture(dataset, case, descriptor, root / 'states')
             # Save actual executions even when BRCH is unavailable. Such entries
@@ -461,9 +506,14 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                     'outcome': capture['outcome'], 'capture': capture}
         except (OSError, ValueError, ExecutionUnavailable, KeyError) as error:
             reason = _reason(error)
+            if isinstance(error, ExecutionUnavailable) and reason == 'timeout':
+                if execution_failures is not None:
+                    execution_failures.add(failure_key)
+                return {**base, 'reason': reason, 'ignored': True,
+                        'branches': None, 'capture': None, 'outcome': None}
             return {**base, 'reason': reason,
                     **({'ignored': True} if isinstance(error, ExecutionUnavailable)
-                       and reason in ('timeout', 'unsupported-external-state') else {})}
+                       and reason == 'unsupported-external-state' else {})}
 
 
 def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_check=None):
@@ -493,7 +543,8 @@ def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_che
 
 
 def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cache_dir,
-              replay_socket=None, include_poc=True, operation_check=None):
+              replay_socket=None, include_poc=True, operation_check=None,
+              execution_failures=None):
     """Evaluate one candidate inside the caller's active validation scope.
 
     ``replay_socket`` selects the trusted live host bridge for **function**
@@ -550,11 +601,9 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
     root = cache_base / 'evaluation-v3' / _digest(dataset.dataset_id)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    base_identity = {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
-                     'observation': dataset.observation_binding(),
-                     'environment': dataset.execution_environment(), 'family': dataset.patch_format,
-                     'patch': dataset.manifest['patch'], 'oracles': dataset.manifest.get('oracles'),
-                     'runtime': execution_identity(), 'evaluator': sha256(Path(__file__))}
+    base_identity = _execution_context(dataset)
+    if execution_failures is None:
+        execution_failures = _memo(dataset, 'execution-failures', None, _ExecutionFailures)
     metadata = _capture_metadata(dataset)
     producer = (_producer_metadata(dataset, base_identity['runtime'])
                 if any(case['domain'] == 'system'
@@ -564,7 +613,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         # Finish the p0 operation before taking the candidate lock. Equal keys
         # (warming/neutral candidates) must never recursively acquire flock.
         return _case_result(dataset, case, None, 'p0', execute, root,
-                            base_identity, metadata, producer, operation_check)
+                            base_identity, metadata, producer, operation_check, execution_failures)
 
     def evaluate(case):
         if operation_check is not None:
@@ -573,7 +622,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         item = (dict(live[case['id']]) if case['id'] in live else
                 neutral.copy() if descriptor == 'p0' else
                 _case_result(dataset, case, candidate, descriptor, execute, root,
-                             base_identity, metadata, producer, operation_check))
+                             base_identity, metadata, producer, operation_check, execution_failures))
         item['neutral_baseline'] = neutral
         return item
     live = {}

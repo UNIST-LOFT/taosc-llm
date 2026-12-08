@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+import hashlib
 import time
 
 from .. import evaluation
@@ -49,6 +50,12 @@ class Backend:
         self.baseline_ref = None
         self.population = None
         self._restoring = False
+        self._operation_dataset = None
+        self._operation_results = {}
+        self._operation_loads = {}
+        # Negative observations belong to this host search invocation only.
+        # Every evaluation still authenticates its current full identity.
+        self._execution_failures = evaluation._ExecutionFailures()
         self._bound_socket = None
         unsettled_since = None
         for event in journal.events:
@@ -139,6 +146,48 @@ class Backend:
         self.evaluations += 1
         self.checkpoint_budget()
 
+    @contextmanager
+    def operation(self):
+        """Share authentication only for one host-owned scheduling operation."""
+        self.check_operation()
+        if self._operation_dataset is not None:
+            yield self._operation_dataset
+            return
+        with self.dataset.validation(check=self.check_operation) as dataset:
+            self._operation_dataset = dataset
+            try:
+                yield dataset
+            finally:
+                self._operation_dataset = None
+                self._operation_results.clear()
+                self._operation_loads.clear()
+
+    @staticmethod
+    def _result_key(result):
+        # Never use object identity as authority: callers receive mutable dicts.
+        return hashlib.sha256(canonical(result)).digest()
+
+    def _remember_result(self, result, snapshots, reference=None):
+        key = self._result_key(result)
+        self._operation_results[key] = snapshots
+        if reference is not None:
+            self._operation_loads[canonical(reference)] = (result, key)
+
+    def _prediction_snapshots(self, dataset, result):
+        """Collect already-authenticated evaluation states before path preservation."""
+        metadata = evaluation._capture_metadata(dataset)
+        output = {}
+        for item in result["cases"]:
+            self.check_operation()
+            for record in (item, item.get("neutral_baseline", {})):
+                capture = record.get("capture")
+                if capture and capture.get("complete") is True:
+                    states = evaluation._validated_snapshots(dataset, capture, metadata)
+                    if states:
+                        output[item["case_id"]] = states
+                    break
+        return output
+
     def _preserve(self, result, dataset):
         # Identity authentication and content storage have different keys. Equal
         # bytes never excuse a different selector/descriptor/provenance binding.
@@ -180,7 +229,11 @@ class Backend:
         from ..evidence import _project_case
         from ..poc import poc_case
         descriptor = result["descriptor"]
-        if (result["dataset_id"] != dataset.dataset_id
+        identity = {"base": evaluation._execution_context(dataset), "descriptor": descriptor}
+        if "replay" in result:
+            identity["replay"] = result["replay"]
+        if (result.get("candidate_id") != evaluation._digest(identity)
+                or result["dataset_id"] != dataset.dataset_id
                 or result.get("observation") != dataset.observation_binding()
                 or (descriptor == "p0" and result["predicate"] is not None)
                 or (descriptor != "p0" and parse_candidate(dataset.patch_format, result["predicate"],
@@ -188,7 +241,6 @@ class Backend:
             raise ValueError("journal evaluation identity mismatch")
         metadata = evaluation._capture_metadata(dataset)
         poc = poc_case(dataset)
-        active = self.population.active if snapshots is not None and self.population is not None else None
         seen = set()
         for item in result["cases"]:
             self.check_operation()
@@ -233,16 +285,20 @@ class Backend:
                     if (record.get("offline_branches") != predicted
                             or record.get("first_divergence") != divergence):
                         raise ValueError("journal offline vector mismatch")
-            if snapshots is not None and selected and (active is None or identifier in active):
+            if snapshots is not None and selected:
                 snapshots[identifier] = selected
         self.check_operation()
 
     def load(self, reference):
-        self.check_operation()
-        result = self.journal.load(reference)
-        with self.dataset.validation(check=self.check_operation) as dataset:
-            self._validate_result(dataset, result)
-        return result
+        with self.operation() as dataset:
+            saved = self._operation_loads.get(canonical(reference))
+            if saved is not None and self._result_key(saved[0]) == saved[1]:
+                return saved[0]
+            result = self.journal.load(reference)
+            output = {}
+            self._validate_result(dataset, result, snapshots=output)
+            self._remember_result(result, output, reference)
+            return result
 
     def baseline(self):
         if self.baseline_ref is not None:
@@ -251,7 +307,7 @@ class Backend:
         from ..execution import execute_original
         from ..evidence import _project_case
         self.check()
-        with self.dataset.validation(check=self.check_operation) as dataset:
+        with self.operation() as dataset:
             cases = {case["id"]: case for case in dataset.cases()}
             poc = poc_case(dataset)
             if poc is not None:
@@ -268,7 +324,8 @@ class Backend:
                 originals[case["id"]] = record
             result = evaluation._evaluate(dataset, None, "p0", case_ids=None, workers=self.workers,
                                           execute=True, cache_dir=self.cache_dir,
-                                          operation_check=self.check_operation)
+                                          operation_check=self.check_operation,
+                                          execution_failures=self._execution_failures)
             for item in result["cases"]:
                 self.check_operation()
                 case = cases[item["case_id"]]
@@ -282,8 +339,10 @@ class Backend:
                     hits = (case.get("observation") or {}).get("patch-hit")
                 if type(hits) is int:
                     item["original_patch_hits"] = hits
+            snapshots = self._prediction_snapshots(dataset, result)
             result = self._preserve(result, dataset)
             reference = self.journal.store(result)
+            self._remember_result(result, snapshots, reference)
             self.check_operation()
             self.journal.append("baseline", {"result": reference})
             self.baseline_ref = reference
@@ -299,16 +358,19 @@ class Backend:
                 raise ValueError("journal evaluation identity mismatch")
             return result, reference.copy()
         self.check()
-        with self.dataset.validation(check=self.check_operation) as dataset:
+        with self.operation() as dataset:
             if self.socket is not None:
                 self._connect_policy()
             self.admit_evaluation()
             result = evaluation._evaluate(dataset, candidate, candidate.descriptor,
                                           case_ids=None, workers=self.workers, execute=True,
                                           cache_dir=self.cache_dir, replay_socket=self.socket,
-                                          operation_check=self.check_operation)
+                                          operation_check=self.check_operation,
+                                          execution_failures=self._execution_failures)
+            snapshots = self._prediction_snapshots(dataset, result)
             result = self._preserve(result, dataset)
             reference = self.journal.store(result)
+            self._remember_result(result, snapshots, reference)
             self.check_operation()
             self.journal.append("evaluation", {"descriptor": candidate.descriptor, "result": reference})
             self.result_refs[candidate.descriptor] = reference
@@ -317,11 +379,17 @@ class Backend:
 
     def load_snapshots(self, reference):
         """Load and authenticate a saved result, returning only prediction states."""
-        self.check_operation()
-        return self.snapshots(self.journal.load(reference))
+        with self.operation():
+            return self.snapshots(self.load(reference))
 
     def snapshots(self, result):
-        output = {}
-        with self.dataset.validation(check=self.check_operation) as dataset:
-            self._validate_result(dataset, result, snapshots=output)
-        return output
+        with self.operation() as dataset:
+            key = self._result_key(result)
+            output = self._operation_results.get(key)
+            if output is None:
+                output = {}
+                self._validate_result(dataset, result, snapshots=output)
+                self._remember_result(result, output)
+            active = self.population.active if self.population is not None else None
+            return {identifier: states for identifier, states in output.items()
+                    if active is None or identifier in active}

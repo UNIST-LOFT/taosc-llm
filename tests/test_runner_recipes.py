@@ -70,6 +70,22 @@ def test_subject_post_patch_planning_reaches_runner_timeout(
     assert args[args.index("--stop-after") + 1] == "observations"
 
 
+@pytest.mark.parametrize("mode", ["no-llm", "provider"])
+def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
+    subject, capture = recipe_environment
+    result = subprocess.run(
+        ["just", "post-patch", mode, "selected work", "saved plan"],
+        cwd=subject, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0, result.stderr
+    args = json.loads(capture.read_text())
+    assert args[args.index("--mode") + 1] == mode
+    assert args[args.index("--observation-plan") + 1] == (
+        "saved plan/observation-analysis/observation-plan.json")
+    assert ("--rea" in args) == (mode == "provider")
+    assert ("--provider-env" in args) == (mode == "provider")
+
+
 def test_batch_post_patch_preserves_planning_timeout_environment(
         tmp_path, recipe_environment, monkeypatch):
     if shutil.which("parallel") is None:

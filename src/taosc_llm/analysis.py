@@ -161,15 +161,16 @@ def _resolve(payload: dict, digest: str, address: int, provider: str) -> tuple[i
 def prepare_analysis(root: Path, binary: Path, addresses: dict[str, int], *,
                      rea: str | None, provider: str, timeout: int = 900,
                      query_timeout: int = 120) -> list[dict]:
-    if provider != "ghidra":
-        raise ValueError("static preparation currently supports only the explicit ghidra provider")
+    if provider not in ("ghidra", "none"):
+        raise ValueError("static preparation supports ghidra or explicit none")
     if any(type(value) is not int or not 1 <= value <= 2147483 for value in (timeout, query_timeout)):
         raise ValueError("static analysis timeouts must be 1..2147483 integer seconds")
     # Destination zero selects exit(128), not code at virtual address zero.
     addresses = {role: address for role, address in addresses.items()
                  if role != "destination" or address != 0}
     root, binary = root.resolve(), binary.resolve()
-    executable = rea or os.environ.get("TAOSC_LLM_REA") or shutil.which("rea")
+    executable = (None if provider == "none"
+                  else rea or os.environ.get("TAOSC_LLM_REA") or shutil.which("rea"))
     if executable:
         executable = str(Path(executable).absolute()) if os.path.sep in executable else shutil.which(executable)
     cache = root / "analysis-cache"
@@ -246,7 +247,8 @@ def prepare_analysis(root: Path, binary: Path, addresses: dict[str, int], *,
                 publish(function_id, view, payload, reason, analysis_address, reused_from)
 
     try:
-        failure = "REA executable unavailable"
+        failure = ("static analysis disabled by host policy" if provider == "none"
+                   else "REA executable unavailable")
         if executable:
             session = ReaSession(executable, binary, artifact_hash, environment, cache, timeout, query_timeout)
             try:

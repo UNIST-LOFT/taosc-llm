@@ -234,8 +234,12 @@ def test_branch_membership_matches_vector_sets_through_revision():
     updated = {"a-first": (one,), "mixed": (two,)}
     space.update(updated)
     assert space.revision == prior_revision + 1
-    compare()
-    rebuilt = Space(GENERIC, rows | updated, limits, **labels)
+    # Membership ranks the union of neutral and later candidate states, while
+    # predict retains the latest actual ordered trace rather than a fake union.
+    assert space.predict(danger)["mixed"] == (0,)
+    assert space.branch_membership(danger).trapped == space.case_mask({"mixed", "alias"})
+    rebuilt = Space(GENERIC, rows, limits, **labels)
+    rebuilt.update(updated)
     assert space.branch_membership(danger) == rebuilt.branch_membership(danger)
 
 
@@ -398,7 +402,7 @@ def test_guided_atoms_share_the_existing_cap_and_leave_ordinary_slots(cap):
     assert len(set(descriptors)) == cap
 
 
-def test_boundary_revision_removes_stale_proposals_and_reconstructs_for_resume():
+def test_boundary_revision_retains_union_evidence_and_reconstructs_for_resume():
     limits = SearchLimits(max_atoms=64)
     labels = {"crashes": frozenset({"z-target"}), "normals": frozenset({"a-normal"})}
     rows = {"a-normal": [snapshot(rax=value) for value in range(3000, 3032)],
@@ -407,9 +411,9 @@ def test_boundary_revision_removes_stale_proposals_and_reconstructs_for_resume()
     assert "rax <= 2000" in space.atoms
     replacement = [snapshot(rax=1900)]
     space.update({"z-target": replacement})
-    assert "rax <= 1900" in space.atoms and "rax <= 2000" not in space.atoms
-    rebuilt = Space(GENERIC, {"z-target": replacement, "a-normal": rows["a-normal"]},
-                    limits, **labels)
+    assert "rax <= 1900" in space.atoms
+    rebuilt = Space(GENERIC, rows, limits, **labels)
+    rebuilt.update({"z-target": replacement})
     assert space.atoms == rebuilt.atoms
     assert space.predict((("rax <= 1900",),)) == rebuilt.predict((("rax <= 1900",),))
 

@@ -1,10 +1,12 @@
 """Revision-local generic proposals, ranked only by captured branch predictions.
 
 Metadata restricts vocabulary; it never supplies a value, an outcome, or proof of
-repair. Only ``predict`` evaluates a proposed expression. No state survives a call.
+repair. Only ``predict`` evaluates a proposed expression. Space may share bounded
+prediction caches and append-only value columns across ranking calls.
 """
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass
 from itertools import combinations, islice
 import re
@@ -71,18 +73,58 @@ def _populations(states, targets, normals, check):
     return result
 
 
+def _address_literal(value):
+    """Search policy, not pointer typing: QEMU arena or high user addresses.
+
+    The 8–12 GiB guest arena covers the observed 0x20ea... literals. Do not
+    classify every >32-bit scalar as a pointer. Explicit size/enum metadata wins
+    in typed slot search; relational pointer operands never need these literals.
+    """
+    return (2 << 32) <= value < (3 << 32) or (1 << 40) <= value < (1 << 47)
+
+
 def _type(name, slot, distinct, address_like):
     hint = str(slot.get("semantic_kind", "")).lower().removeprefix("kind_") if slot else ""
-    # Addresses are not established pointer types. Conservatively avoid fitting
-    # them anyway. Small integers alone never establish a pointer relationship.
-    if hint in ("pointer", "ptr", "address") or name in ("rsp", "rbp") or address_like:
+    if hint in ("pointer", "ptr", "address") or name in ("rsp", "rbp"):
         return "pointer"
     if hint == "size_or_index" or (slot and slot.get("kind") == "heap_meta"
                                    and slot.get("meta_op") != "is_live"):
         return "size"
-    if hint in ("enum_or_flags", "enum", "flags") or len(distinct) <= 16:
+    if hint in ("enum_or_flags", "enum", "flags"):
         return "enum"
-    return "scalar"
+    if address_like:
+        return "pointer"
+    return "enum" if len(distinct) <= 16 else "scalar"
+
+
+def _column(states, ordinal, slot_id, check, prior=None):
+    """Immutable append-only value/type evidence, shared by residual pools."""
+    if prior is None:
+        values, statuses, distinct = array("q"), bytearray(), set()
+        first, invariant, nullable, address_like = None, True, False, False
+    else:
+        old_values, old_statuses, distinct, invariant, nullable, address_like = prior
+        values, statuses, distinct = array("q", old_values), bytearray(old_statuses), set(distinct)
+        first = (statuses[0], values[0]) if values else None
+    for position in range(len(values), len(states)):
+        _poll(check, position)
+        state = states[position]
+        status = state.observation_status[slot_id] if slot_id is not None else 0
+        value = predicates.wrap64(state.observation_values[slot_id] if slot_id is not None
+                                  else state.registers[ordinal])
+        observed = status, value
+        if position == 0:
+            first = observed
+        elif observed != first:
+            invariant = False
+        values.append(value)
+        statuses.append(status)
+        nullable |= bool(status)
+        if not status:
+            if len(distinct) <= 16:
+                distinct.add(value)
+            address_like |= _address_literal(value) or any(begin <= value < end for begin, end in state.clamps)
+    return values, bytes(statuses), frozenset(distinct), invariant, nullable, address_like
 
 
 def _guard(expression, variables):
@@ -192,13 +234,16 @@ def _fallback(expression, variables, operand_depth):
 
 
 def rank_atoms(*, slots, groups, states, targets, normals, limit, predict,
-               fallback=(), exclude=(), operand_depth=2, check=None) -> tuple[str, ...]:
+               fallback=(), exclude=(), operand_depth=2, check=None, columns=None) -> tuple[str, ...]:
     """Return at most ``limit`` distinct full-state behaviors for generic ERM.
 
     ``predict`` must parse/validate the *whole* source with the bound slot count,
     then return packed little-bit-order ``(ones, traps)`` over all ``states``.
     Invalid/oversized proposals may raise ValueError; cancellation propagates.
     Subsets affect ranking only: guards and equivalence always use full states.
+    Optional ``columns`` belongs to one Space's append-only state index; it
+    caches compact value/status arrays and global type/availability evidence.
+    Do not share it between independent or reordered state populations.
 
     Screening uses six soft quotas (5/35/10/25/15/10 percent), at most 8*limit
     canonical predictions, top-16 compatible fallback pairs, 256 group edges and
@@ -215,6 +260,8 @@ def rank_atoms(*, slots, groups, states, targets, normals, limit, predict,
     capacity = 8 * limit
     pools = [_Pool(capacity) for _ in _WEIGHTS]
     target_masks, normal_masks = _populations(states, targets, normals, check)
+    relevant = [index for index, (target, normal) in enumerate(zip(target_masks, normal_masks)) if target or normal]
+    columns = {} if columns is None else columns
     variables = []
 
     def propose(tier, expression, used, score=(0, 0), preference=0):
@@ -229,36 +276,25 @@ def rank_atoms(*, slots, groups, states, targets, normals, limit, predict,
         slot_id = ordinal - len(_REGISTERS) if ordinal >= len(_REGISTERS) else None
         slot = slots[slot_id] if slot_id is not None else None
         role = _ROLES.get(slot.get("slice_role"), 3) if slot else 3
-        distinct, buckets = set(), {}
-        first, invariant, nullable, address_like = None, True, False, False
+        prior = columns.get(ordinal)
+        if prior is None or len(prior[0]) != len(states):
+            columns[ordinal] = _column(states, ordinal, slot_id, check, prior)
+        values, statuses, distinct, invariant, nullable, address_like = columns[ordinal]
+        buckets = {}
         ok_target = ok_normal = bad_target = bad_normal = 0
         c_and = n_and = _MASK64
         c_or = n_or = 0
         has_target = has_normal = False
-        for position, state in enumerate(states):
-            _poll(check, position)
-            status = state.observation_status[slot_id] if slot_id is not None else 0
-            value = predicates.wrap64(state.observation_values[slot_id] if slot_id is not None
-                                      else state.registers[ordinal])
-            observed = (status, value)
-            if position == 0:
-                first = observed
-            elif observed != first:
-                invariant = False
+        for turn, position in enumerate(relevant):
+            _poll(check, turn)
+            status, value = statuses[position], values[position]
             target, normal = target_masks[position], normal_masks[position]
             if status:
-                nullable = True
                 bad_target |= target
                 bad_normal |= normal
                 continue
-            if len(distinct) <= 16:
-                distinct.add(value)
-            # Address-like values occurring late must still restrict vocabulary.
-            address_like |= (1 << 40) <= value < (1 << 47)
             ok_target |= target
             ok_normal |= normal
-            if not (target or normal):
-                continue
             previous = buckets.get(value, (0, 0))
             buckets[value] = (previous[0] | target, previous[1] | normal)
             raw = value & _MASK64
@@ -430,11 +466,6 @@ def rank_atoms(*, slots, groups, states, targets, normals, limit, predict,
 
     excluded = set(exclude)
     representatives = {}
-    relevant = []
-    for index, (target, normal) in enumerate(zip(target_masks, normal_masks)):
-        _poll(check, index)
-        if target or normal:
-            relevant.append(index)
     for tier, (_, expression, role) in selected:
         _poll(check)
         try:

@@ -113,7 +113,8 @@ def setup_main(argv: list[str] | None = None) -> int:
     parser.add_argument("--binradar-run", type=Path, help="explicit BinRadar run containing committed patch-zero mutation evidence")
     parser.add_argument("--output", type=Path, help="prepared dataset output root")
     parser.add_argument("--rea", help="explicit local REA executable; never a shell command")
-    parser.add_argument("--analysis-provider", default="ghidra", help="local static analysis backend")
+    parser.add_argument("--analysis-provider", default="ghidra",
+                        help="local static analysis backend: ghidra or none (do not launch REA)")
     parser.add_argument("--analysis-timeout", type=_positive, default=900, metavar="SECONDS",
                         help="Ghidra initial analysis budget (default: 900 seconds)")
     parser.add_argument("--analysis-query-timeout", type=_positive, default=120, metavar="SECONDS",

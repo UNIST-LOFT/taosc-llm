@@ -233,7 +233,8 @@ def _preflight(args) -> None:
                 raise ValueError("external replay endpoint must be ready before reuse")
     if args.mode == "provider" and args.stop_after == "synthesis":
         _provider_preflight(args)
-    if args.dataset is None and args.stop_after not in ("observations", "generation"):
+    if (args.mode != "no-llm" and args.dataset is None
+            and args.stop_after not in ("observations", "generation")):
         rea = args.rea or os.environ.get("TAOSC_LLM_REA")
         if rea:
             executable = shutil.which(rea)
@@ -475,7 +476,8 @@ class Experiment:
             self._prepare_observations(selection, workdir, concrete)
             if args.stop_after == "observations":
                 return None
-        rea = self.resolve_rea() if args.stop_after != "generation" else None
+        rea = (self.resolve_rea()
+               if args.mode != "no-llm" and args.stop_after != "generation" else None)
         if args.concrete_run is None:
             self.stage("prepare-concrete", _python("binradar.binradar_setup", "--generate-concrete",
                                                    "-c", subject, "-w", workdir), cwd=subject, structured=False)
@@ -524,9 +526,13 @@ class Experiment:
             return None
         dataset = self.root / "dataset"
         command = _cli("setup_main", "--config", subject / "config.env", "--workdir", workdir,
-                       "--concrete-run", concrete, "--output", dataset, "--rea", rea,
+                       "--concrete-run", concrete, "--output", dataset,
                        "--analysis-timeout", args.analysis_timeout,
                        "--analysis-query-timeout", args.analysis_query_timeout)
+        if args.mode == "no-llm":
+            command.extend(("--analysis-provider", "none"))
+        else:
+            command.extend(("--rea", rea))
         if mutation is not None:
             command.extend(("--binradar-run", str(mutation)))
         self.stage("dataset", command, cwd=subject)
