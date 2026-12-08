@@ -155,7 +155,7 @@ def test_manual_failure_retains_unverified_run_record(tmp_path, monkeypatch, err
     assert json.loads(record.with_name("context.json").read_text())["context_id"] == result["context_id"]
 
 
-@pytest.mark.parametrize('mode', ['manual', 'provider', 'provider_entry'])
+@pytest.mark.parametrize('mode', ['manual', 'llm', 'llm_entry'])
 @pytest.mark.parametrize('occupied', ['run.json', 'context.json', 'legacy/run.json', 'symlink'])
 def test_existing_output_is_rejected_without_execution_or_overwrite(tmp_path, monkeypatch, mode, occupied):
     dataset = make_dataset(tmp_path / 'dataset')
@@ -184,7 +184,7 @@ def test_existing_output_is_rejected_without_execution_or_overwrite(tmp_path, mo
     with pytest.raises(FileExistsError):
         if mode == 'manual':
             synthesis.generate_manual(dataset, '0', output=output)
-        elif mode == 'provider_entry':
+        elif mode == 'llm_entry':
             synthesis.generate_with_pi(dataset, tmp_path / 'provider.env', output=output)
         else:
             provider = ProviderConfig(api_key='offline-only', base_url='https://example.invalid/v1', model='offline')
@@ -1071,7 +1071,7 @@ def test_manual_trap_cli_is_normal_quality_rejection(tmp_path, capfd):
     assert "candidate" not in result and "publication_status" not in result
 
 
-@pytest.mark.parametrize("mode", ["manual", "provider"])
+@pytest.mark.parametrize("mode", ["manual", "llm"])
 def test_failed_full_evaluation_never_publishes_even_first_proposal(tmp_path, monkeypatch, mode):
     dataset = make_dataset(tmp_path / "dataset")
     def forbidden(*args, **kwargs):
@@ -1081,7 +1081,7 @@ def test_failed_full_evaluation_never_publishes_even_first_proposal(tmp_path, mo
     from taosc_llm import evaluation
     monkeypatch.setattr(synthesis, "publish_candidate", forbidden)
     monkeypatch.setattr(evaluation, "evaluate_dataset", fail)
-    if mode == "provider":
+    if mode == "llm":
         context = prepare_context(dataset, run_dir=tmp_path / "result")
         provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
         async def model(current, *args):

@@ -76,7 +76,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="taosc-llm-run", allow_abbrev=False,
         description="Run generation, dataset preparation and bounded synthesis in a private run directory.",
     )
-    parser.add_argument("--mode", choices=("no-llm", "manual", "provider"), default="no-llm")
+    parser.add_argument("--mode", choices=("no-llm", "manual", "llm"), default="no-llm")
     parser.add_argument("--subject", type=Path)
     parser.add_argument("--workdir", type=Path)
     path_options = {
@@ -164,8 +164,8 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--replay-socket requires externally reused --binradar-run, --dataset or --resume, without --concrete-only")
     if args.predicate is not None and args.mode != "manual":
         parser.error("--predicate requires --mode manual")
-    if args.mode != "provider" and any((args.provider_env is not None, args.pi_sdk_root is not None, args.max_rounds is not None, args.session_feedback)):
-        parser.error("--provider-env, --pi-sdk-root, --max-rounds and --session-feedback require --mode provider")
+    if args.mode != "llm" and any((args.provider_env is not None, args.pi_sdk_root is not None, args.max_rounds is not None, args.session_feedback)):
+        parser.error("--provider-env, --pi-sdk-root, --max-rounds and --session-feedback require --mode llm")
     if args.mode != "no-llm" and (args.search_timeout is not None or any(getattr(args, name) is not None for name in search_names)):
         parser.error("search options require --mode no-llm")
     if args.max_rounds is not None and args.max_rounds > 16:
@@ -208,7 +208,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         SearchLimits(timeout=args.search_timeout, **{name: getattr(args, name) for name in search_names})
     except ValueError as exc:
         parser.error(str(exc))
-    if args.max_rounds is None and args.mode == "provider":
+    if args.max_rounds is None and args.mode == "llm":
         args.max_rounds = 4
     if args.run_prefix is None:
         args.run_prefix = "taosc-llm-no-llm-out" if args.mode == "no-llm" else "taosc-llm-out"
@@ -230,8 +230,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     if not args.resume and not selected and args.stop_after == "synthesis":
         if args.mode == "manual" and args.predicate is None:
             parser.error("manual synthesis requires --predicate")
-        if args.mode == "provider" and args.provider_env is None:
-            parser.error("provider synthesis requires explicit --provider-env")
+        if args.mode == "llm" and args.provider_env is None:
+            parser.error("LLM synthesis requires explicit --provider-env")
     return args
 
 

@@ -59,7 +59,7 @@ def provider(root, *, selected=1, cases=None, lifecycle="finished", exit_code=0)
     report = evaluation(cases=cases)
     save(root / "result" / "candidates" / str(selected) / "evaluation.json", report)
     save(root / "run.json", {
-        "schema_version": 1, "engine": "taosc-llm-run", "mode": "provider",
+        "schema_version": 1, "engine": "taosc-llm-run", "mode": "llm",
         "status": lifecycle, "exit_code": exit_code, "verified": False,
         "binradar_verification": "not_run", "result_directory": str(root / "result"),
         "synthesis": {"status": "unavailable", "selected_round": selected,
@@ -126,15 +126,15 @@ def no_llm(root, *, runner=False):
     return reference
 
 
-@pytest.mark.parametrize('mode', ['provider', 'manual'])
+@pytest.mark.parametrize('mode', ['llm', 'manual'])
 def test_historical_trapped_publication_keeps_raw_metrics_but_loses_final_admission(tmp_path, mode):
     trapped = case(outcome='normal')
     trapped['report']['activation'].update(status='trapped', repair_hits=1, trap_hits=1)
-    root = (provider(tmp_path / 'run', cases=[trapped]) if mode == 'provider'
+    root = (provider(tmp_path / 'run', cases=[trapped]) if mode == 'llm'
             else manual(tmp_path / 'run', cases=[trapped]))
     path = root / 'run.json'
     record = json.loads(path.read_text())
-    (record['synthesis'] if mode == 'provider' else record)['publication_status'] = 'published'
+    (record['synthesis'] if mode == 'llm' else record)['publication_status'] = 'published'
     save(path, record)
     original = path.read_bytes()
     row = collect(root)
@@ -157,7 +157,7 @@ def test_rejected_provider_proposal_collects_diagnostics_not_a_final_candidate(t
               'evaluation': evaluation(cases=[trapped])}
     save(result_root / 'run.json', result)
     if runner:
-        save(root / 'run.json', {'engine': 'taosc-llm-run', 'mode': 'provider',
+        save(root / 'run.json', {'engine': 'taosc-llm-run', 'mode': 'llm',
                                 'status': 'finished', 'exit_code': 0,
                                 'result_directory': str(result_root),
                                 'synthesis': {'status': 'no_candidate'}})
@@ -191,7 +191,7 @@ def test_selected_round_not_last_failed_candidate(tmp_path):
 
 def test_failed_provider_keeps_incumbent_without_outer_pointers(tmp_path):
     root = tmp_path / "failed"
-    save(root / "run.json", {"engine": "taosc-llm-run", "mode": "provider",
+    save(root / "run.json", {"engine": "taosc-llm-run", "mode": "llm",
                              "status": "failed", "exit_code": 1, "error": "provider failed"})
     save(root / "result" / "run.json", {
         "status": "infrastructure_error", "provider": {}, "rounds": [{"status": "build_failed"}],
@@ -455,14 +455,14 @@ def test_default_output_uses_exp_list_directory(tmp_path):
 @pytest.mark.parametrize("verbose", ["full", "compact"])
 def test_mode_filter_keeps_unknown_errors_but_excludes_other_modes(tmp_path, verbose):
     one = manual(tmp_path / "manual")
-    two = provider(tmp_path / "provider")
+    two = provider(tmp_path / "llm")
     missing = tmp_path / "missing"
     output = tmp_path / "filtered.json"
     assert main(["--run-dir", str(one), "--run-dir", str(two), "--run-dir", str(missing),
-                 "--mode", "provider", "--format", "json", "--verbose", verbose,
+                 "--mode", "llm", "--format", "json", "--verbose", verbose,
                  "--output", str(output)]) == 1
     rows = json.loads(output.read_text())["rows"]
-    assert [row["mode"] for row in rows] == ["provider", "unknown"]
+    assert [row["mode"] for row in rows] == ["llm", "unknown"]
 
 
 @pytest.mark.parametrize("verbose", ["full", "compact"])
@@ -499,7 +499,7 @@ def test_completed_runner_missing_synthesis_differs_from_intentional_dataset_sto
     stopped = tmp_path / "dataset-only"
     warmed = tmp_path / "warm-only"
     for root, stop in ((missing, "synthesis"), (stopped, "dataset"), (warmed, "warm")):
-        save(root / "run.json", {"engine": "taosc-llm-run", "mode": "provider",
+        save(root / "run.json", {"engine": "taosc-llm-run", "mode": "llm",
                                  "status": "finished", "exit_code": 0,
                                  "options": {"stop_after": stop}})
     assert collect(missing)["collection_status"] == "collection_error"
@@ -566,7 +566,7 @@ def test_fixed_single_collection_keeps_publication_separate_from_verification(
     workdir = tmp_path / "selected"
     selected = selected_single(workdir, schema_version=schema_version)
     root = tmp_path / "run"
-    save(root / "run.json", {"engine": "taosc-llm-run", "mode": "provider",
+    save(root / "run.json", {"engine": "taosc-llm-run", "mode": "llm",
                             "status": lifecycle, "exit_code": 0 if lifecycle == "finished" else 1,
                             "error": "native failure" if lifecycle != "finished" else None,
                             "patch_selection": selected, "selection_workdir": str(workdir),
@@ -587,8 +587,8 @@ def test_fixed_single_collection_keeps_publication_separate_from_verification(
     assert row["evaluation_source"] == str(workdir / "evaluation.json")
 
 
-@pytest.mark.parametrize("requested_mode", ["no-llm", "manual", "provider"])
-@pytest.mark.parametrize("collected_mode", ["single", "no-llm", "manual", "provider"])
+@pytest.mark.parametrize("requested_mode", ["no-llm", "manual", "llm"])
+@pytest.mark.parametrize("collected_mode", ["single", "no-llm", "manual", "llm"])
 def test_single_runner_cli_filters_actual_artifact_not_requested_synthesis_mode(
         tmp_path, requested_mode, collected_mode):
     workdir = tmp_path / "selected"
@@ -687,7 +687,7 @@ def test_current_erm_selection_reports_saved_candidate_without_runtime_authentic
     before = path.read_bytes()
     row = collect(root)
     assert row["collection_error"] is None
-    assert row["mode"] == "provider" and row["selected_round"] == 2
+    assert row["mode"] == "llm" and row["selected_round"] == 2
     assert row["candidate_known"] == row["candidate_unknown"] == 1
     assert row["candidate_normal"] == row["target_fixed"] == 1
     assert row["verified"] is False and row["binradar_verification"] == "not_run"

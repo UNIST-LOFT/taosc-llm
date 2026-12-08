@@ -36,8 +36,8 @@ def child_contract(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mode,outcome", [
     ("no-llm", "bounded-search-exhausted"), ("no-llm", "no-target-cases"), ("no-llm", "wall-time-reached"),
     ("manual", "rejected"), ("manual", "abstained"), ("manual", "refinement_exhausted"),
-    ("provider", "rejected"), ("provider", "abstained"), ("provider", "refinement_exhausted"),
-    ("manual", "reject_predicate_trap"), ("provider", "no_candidate"),
+    ("llm", "rejected"), ("llm", "abstained"), ("llm", "refinement_exhausted"),
+    ("manual", "reject_predicate_trap"), ("llm", "no_candidate"),
 ])
 def test_runner_records_completed_scoped_outcomes_without_quality_exit(
         tmp_path, capsys, child_contract, mode, outcome):
@@ -49,11 +49,12 @@ def test_runner_records_completed_scoped_outcomes_without_quality_exit(
     arguments = child_contract["arguments"] + ["--mode", mode]
     if mode == "manual":
         arguments += ["--predicate", "rax != 0"]
-    elif mode == "provider":
+    elif mode == "llm":
         arguments += ["--provider-env", str(tmp_path / "provider.env")]
     assert main(arguments) == 0
     record = json.loads(capsys.readouterr().out)
     assert record["status"] == "finished" and record["exit_code"] == 0
+    assert record["mode"] == record["options"]["mode"] == mode
     assert record["attempts"][-1]["status"] == "finished"
     assert record["warm"]["status"] == "reject_same_crash"
     assert record["warm"]["quality"]["status"] == "rejected"
@@ -102,7 +103,7 @@ def test_runner_zero_exit_does_not_establish_scoped_completion(capsys, child_con
 def test_runner_zero_provider_exit_requires_completed_status(tmp_path, capsys, child_contract, status):
     child_contract["synthesis"].update(status=status)
     assert main(child_contract["arguments"] + [
-        "--mode", "provider", "--provider-env", str(tmp_path / "provider.env")]) == 1
+        "--mode", "llm", "--provider-env", str(tmp_path / "provider.env")]) == 1
     record = json.loads(capsys.readouterr().out)
     assert record["status"] == "failed"
     assert "synthesis" not in record
@@ -309,7 +310,7 @@ def test_invalid_provider_configuration_is_private_and_early(tmp_path, capsys):
     provider.write_text(f"OPENAI_API_KEY={secret}\nOPENAI_BASE_URL=http://unsafe.example/v1\nOPENAI_MODEL=x\n")
     output = tmp_path / "result"
     assert main(arguments(directory, workdir, output) + [
-        "--mode", "provider", "--provider-env", str(provider)]) == 1
+        "--mode", "llm", "--provider-env", str(provider)]) == 1
     diagnostic = capsys.readouterr()
     assert secret not in diagnostic.out + diagnostic.err
     assert "base_url" in diagnostic.err
@@ -324,7 +325,7 @@ def test_missing_sdk_fails_before_producers(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("TAOSC_LLM_PI_SDK_ROOT", raising=False)
     output = tmp_path / "result"
     assert main(arguments(directory, workdir, output) + [
-        "--mode", "provider", "--provider-env", str(provider)]) == 1
+        "--mode", "llm", "--provider-env", str(provider)]) == 1
     assert "--pi-sdk-root" in capsys.readouterr().err
     assert not output.exists()
 
@@ -469,7 +470,7 @@ def selected_contract(tmp_path, monkeypatch):
     return contract
 
 
-@pytest.mark.parametrize("mode", ["no-llm", "manual", "provider"])
+@pytest.mark.parametrize("mode", ["no-llm", "manual", "llm"])
 def test_selected_single_all_modes_verify_without_model_or_erm_requirements(
         tmp_path, capsys, selected_contract, mode):
     contract = selected_contract

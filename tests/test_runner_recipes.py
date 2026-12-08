@@ -70,7 +70,7 @@ def test_subject_post_patch_planning_reaches_runner_timeout(
     assert args[args.index("--stop-after") + 1] == "observations"
 
 
-@pytest.mark.parametrize("mode", ["no-llm", "provider"])
+@pytest.mark.parametrize("mode", ["no-llm", "llm"])
 def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
     subject, capture = recipe_environment
     result = subprocess.run(
@@ -82,8 +82,8 @@ def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
     assert args[args.index("--mode") + 1] == mode
     assert args[args.index("--observation-plan") + 1] == (
         "saved plan/observation-analysis/observation-plan.json")
-    assert ("--rea" in args) == (mode == "provider")
-    assert ("--provider-env" in args) == (mode == "provider")
+    assert ("--rea" in args) == (mode == "llm")
+    assert ("--provider-env" in args) == (mode == "llm")
 
 
 def test_batch_post_patch_preserves_planning_timeout_environment(

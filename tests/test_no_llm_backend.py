@@ -37,7 +37,7 @@ def test_search_cli_completion_preserves_scoped_evidence(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("mode,status", [
-    (mode, status) for mode in ("manual", "provider", "evaluate", "warm")
+    (mode, status) for mode in ("manual", "llm", "evaluate", "warm")
     for status in (("not_rejected", "reject_same_crash", "reject_predicate_trap", "unavailable")
                    if mode in ("evaluate", "warm") else
                    ("not_rejected", "reject_same_crash", "reject_predicate_trap", "no_candidate",
@@ -50,7 +50,7 @@ def test_public_cli_completed_results_do_not_encode_quality(tmp_path, monkeypatc
               "verified": False, "binradar_verification": "not_run"}
     operation = lambda *args, **kwargs: result
     arguments = ["--dataset", str(tmp_path)]
-    if mode in ("manual", "provider"):
+    if mode in ("manual", "llm"):
         monkeypatch.setattr(synthesis, "generate_manual" if mode == "manual" else "generate_with_pi", operation)
         arguments += ["--predicate", "rax != 0"] if mode == "manual" else ["--provider-env", str(tmp_path / "provider.env")]
         entrypoint = cli.main
@@ -62,7 +62,7 @@ def test_public_cli_completed_results_do_not_encode_quality(tmp_path, monkeypatc
     assert json.loads(capfd.readouterr().out) == result
 
 
-@pytest.mark.parametrize("mode", ["no-llm", "manual", "provider", "evaluate"])
+@pytest.mark.parametrize("mode", ["no-llm", "manual", "llm", "evaluate"])
 @pytest.mark.parametrize("error,expected", [
     (ValueError("invalid configuration"), 1), (RuntimeError("provider or build failed"), 1),
     (OSError("storage failed"), 1), (KeyboardInterrupt(), 130),
@@ -77,7 +77,7 @@ def test_public_cli_operational_failure_is_not_completion(tmp_path, monkeypatch,
         monkeypatch.setattr(run, "synthesize", fail)
         entrypoint = search_cli.main
         arguments += ["--output", str(tmp_path / "result")]
-    elif mode in ("manual", "provider"):
+    elif mode in ("manual", "llm"):
         monkeypatch.setattr(synthesis, "generate_manual" if mode == "manual" else "generate_with_pi", fail)
         entrypoint = cli.main
         arguments += ["--predicate", "rax != 0"] if mode == "manual" else ["--provider-env", str(tmp_path / "provider.env")]

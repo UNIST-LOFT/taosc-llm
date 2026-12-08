@@ -1,6 +1,6 @@
 [project]
 name = "taosc-llm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Prepare, evaluate and refine ERM binary guards with isolated Pi sessions"
 readme = "README.md"
 authors = [

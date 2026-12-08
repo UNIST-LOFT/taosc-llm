@@ -32,14 +32,15 @@ def test_dataset_base_uses_captured_cwd_not_subject(tmp_path, monkeypatch):
     assert allocate_run(args) == tmp_path / "taosc-llm-no-llm-out-00000"
 
 
-@pytest.mark.parametrize("mode,extras", [("manual", ["--predicate", "1"]), ("provider", ["--provider-env", "provider.env"])])
+@pytest.mark.parametrize("mode,extras", [("manual", ["--predicate", "1"]), ("llm", ["--provider-env", "provider.env"])])
 def test_mode_defaults_and_required_synthesis_options(tmp_path, monkeypatch, mode, extras):
     monkeypatch.chdir(tmp_path)
     args = parse_args(["--mode", mode, *extras])
+    assert args.mode == mode
     assert args.run_prefix == "taosc-llm-out"
-    assert args.max_rounds == (4 if mode == "provider" else None)
+    assert args.max_rounds == (4 if mode == "llm" else None)
     assert parse_args(["--mode", mode, "--stop-after", "warm"]).mode == mode
-    if mode == "provider":
+    if mode == "llm":
         assert args.provider_env == tmp_path / "provider.env"
 
 
@@ -80,14 +81,15 @@ def test_normalization_preserves_lexical_symlink_parents(tmp_path, monkeypatch):
     ["--concrete-run", "concrete", "--replay-socket", "socket"],
     ["--concrete-only", "--binradar-run", "mutation", "--replay-socket", "socket"],
     ["--mode", "manual"],
-    ["--mode", "provider"],
+    ["--mode", "llm"],
+    ["--mode", "provider", "--provider-env", "provider.env"],
     ["--predicate", "1"],
     ["--provider-env", "provider.env"],
     ["--pi-sdk-root", "sdk"],
     ["--max-rounds", "4"],
     ["--session-feedback"],
     ["--mode", "manual", "--predicate", "1", "--provider-env", "provider.env"],
-    ["--mode", "provider", "--provider-env", "provider.env", "--predicate", "1"],
+    ["--mode", "llm", "--provider-env", "provider.env", "--predicate", "1"],
     ["--resume"],
     ["--resume", "--run-id", "n"],
     ["--resume", "--run-id", "0", "--concrete-run", "concrete"],
@@ -127,7 +129,7 @@ def test_invalid_combinations_do_not_create_output(tmp_path, monkeypatch, argv):
     "search-timeout", "max-evaluations", "max-atoms", "beam-width",
     "max-clauses", "max-factors", "operand-depth", "search-policy",
 ])
-@pytest.mark.parametrize("mode", ["manual", "provider"])
+@pytest.mark.parametrize("mode", ["manual", "llm"])
 def test_explicit_search_defaults_are_rejected_in_other_modes(option, mode):
     default = getattr(parse_args([]), option.replace("-", "_"))
     with pytest.raises(SystemExit) as exc:
@@ -155,7 +157,7 @@ def test_invalid_option_bounds(option, value):
 @pytest.mark.parametrize("value", ["0", "17"])
 def test_provider_round_bounds(value):
     with pytest.raises(SystemExit) as exc:
-        parse_args(["--mode", "provider", "--provider-env", "provider.env", "--max-rounds", value])
+        parse_args(["--mode", "llm", "--provider-env", "provider.env", "--max-rounds", value])
     assert exc.value.code == 2
 
 
@@ -169,7 +171,7 @@ def test_inclusive_bounds_and_explicit_unlimited_timeouts():
     assert args.beam_width == 256
     assert args.max_clauses == args.max_factors == 128
     assert args.operand_depth == 4
-    provider = parse_args(["--mode", "provider", "--provider-env", "env", "--max-rounds", "16", "--session-feedback"])
+    provider = parse_args(["--mode", "llm", "--provider-env", "env", "--max-rounds", "16", "--session-feedback"])
     assert provider.max_rounds == 16 and provider.session_feedback
 
 

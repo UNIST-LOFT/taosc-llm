@@ -37,7 +37,7 @@ _COMPACT_COLUMNS = (
     "system_candidate_target_crashes", "function_candidate_target_crashes",
     "branch_comparable", "branch_regressions",
 )
-_MODES = ("provider", "manual", "no-llm", "single")
+_MODES = ("llm", "manual", "no-llm", "single")
 _PAYLOAD = re.compile(r"payloads/([0-9a-f]{64})\.([A-Za-z0-9][A-Za-z0-9._-]{0,31})")
 
 
@@ -149,12 +149,12 @@ def _compact(record: dict) -> dict:
     proposal = record.get("proposal")
     if isinstance(proposal, dict) and proposal.get("decision") == "candidate":
         result["predicate"] = proposal.get("predicate")
-    # New provider/manual records keep final or rejected diagnostics inline;
-    # historical providers also have selected per-round evaluation files.
+    # New LLM/manual records keep final or rejected diagnostics inline;
+    # historical LLM results also have selected per-round evaluation files.
     if "evaluation" in record:
         result["evaluation"] = record["evaluation"]
     if "provider" in record or "rounds" in record:
-        result["mode"] = "provider"
+        result["mode"] = "llm"
     return result
 
 
@@ -232,7 +232,7 @@ def _mode(record: dict) -> str:
     if record.get("mode") in _MODES:
         return record["mode"]
     if "provider" in record or "rounds" in record:
-        return "provider"
+        return "llm"
     return "manual" if "predicate" in record else "unknown"
 
 
@@ -260,7 +260,7 @@ def _collect_selected(row: dict, summary: dict, result_root: Path) -> None:
             _apply_metadata(row, summary)
         if row["predicate"] is not None:
             evaluation, source = _load_payload(result_root, summary.get("evaluation"))
-    elif row["mode"] == "provider":
+    elif row["mode"] == "llm":
         selected = summary.get("selected_round")
         if selected is not None:
             if type(selected) is not int or selected < 1:
@@ -281,7 +281,7 @@ def _collect_selected(row: dict, summary: dict, result_root: Path) -> None:
             source = result_root / "run.json"
             row["predicate"] = evaluation.get("predicate")
         elif row["predicate"] is not None:
-            raise ValueError("provider candidate has no saved selected_round")
+            raise ValueError("LLM candidate has no saved selected_round")
     else:
         evaluation = summary.get("evaluation")
         if evaluation is not None:
@@ -400,9 +400,9 @@ def collect_run(spec: RunSpec) -> dict:
                 summary = record.get("synthesis")
                 if summary is not None and not isinstance(summary, dict):
                     raise ValueError("runner synthesis summary must be an object")
-                # Compact provider summary names exactly the retained candidate;
+                # Compact LLM summary names exactly the retained candidate;
                 # do not read either giant repeated synthesis report on this path.
-                if (row["mode"] == "provider" and summary is not None
+                if (row["mode"] == "llm" and summary is not None
                         and summary.get('status') != 'no_candidate'):
                     pass
                 elif row["mode"] == "no-llm" and summary is not None and summary.get("result_record"):

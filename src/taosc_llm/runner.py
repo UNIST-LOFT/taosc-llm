@@ -164,8 +164,8 @@ def _synthesis_options(args) -> None:
     if args.stop_after == "synthesis":
         if args.mode == "manual" and args.predicate is None:
             raise ValueError("manual synthesis requires --predicate")
-        if args.mode == "provider" and args.provider_env is None:
-            raise ValueError("provider synthesis requires explicit --provider-env")
+        if args.mode == "llm" and args.provider_env is None:
+            raise ValueError("LLM synthesis requires explicit --provider-env")
 
 
 def _preflight(args) -> None:
@@ -231,7 +231,7 @@ def _preflight(args) -> None:
             state = replay.status(args.replay_socket)
             if state["state"] not in ("ready", "evaluating"):
                 raise ValueError("external replay endpoint must be ready before reuse")
-    if args.mode == "provider" and args.stop_after == "synthesis":
+    if args.mode == "llm" and args.stop_after == "synthesis":
         _provider_preflight(args)
     if (args.mode != "no-llm" and args.dataset is None
             and args.stop_after not in ("observations", "generation")):

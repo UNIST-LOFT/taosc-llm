@@ -222,7 +222,7 @@ behavior, and logging/capture before exit, with PIE and non-PIE artifacts.
 The no-LLM runner prepares static views with `--analysis-provider none`: it never
 discovers, installs or starts REA, even if `--rea`/`TAOSC_LLM_REA` is supplied.
 Direct `taosc-llm-setup` accepts the same opt-out; views are explicitly unavailable,
-not fabricated. Manual/provider preparation keeps its Ghidra path, and existing
+not fabricated. Manual/LLM preparation keeps its Ghidra path, and existing
 datasets remain unchanged.
 
 ```sh
@@ -247,7 +247,7 @@ output=..., limits=SearchLimits(...), execution_workers=..., cache_dir=...,
 replay_socket=..., resume=...)`; `SearchEngine` accepts the host execution backend,
 not CLI arguments or a model session.
 
-Final selection shares provider mode's **target-first, branch-second objective**
+Final selection shares LLM mode's **target-first, branch-second objective**
 and `collection_metrics.compare_selection`, over the full evaluated dataset.
 Compare target counts only on shared known outcomes, then branch differences on
 shared authenticated comparable vectors; ties retain the incumbent. There is no
@@ -384,7 +384,7 @@ fail the changed implementation identity; start a fresh result directory.
 Exit status: **0** for every completed search outcome, including remaining
 crashes/regressions, no candidate, exhausted budget/grammar and partial evidence; **130** interrupted; **1** input/storage/engine/publication failure.
 Invalid CLI usage remains nonzero. `objective` is the same collector projection
-used by provider mode; `score` also retains search coverage/ownership diagnostics.
+used by LLM mode; `score` also retains search coverage/ownership diagnostics.
 Judge observed results from `objective`, `score`, `termination`,
 `coverage`, `publication_status` and the artifacts, never process exit alone.
 Acceptance and remaining representative-corpus/live-replay gates are recorded in
@@ -467,7 +467,7 @@ candidates. A trap cannot displace an eligible incumbent or trigger the observed
 minimum. All evaluated proposals rejected by admission yield `status=no_candidate`;
 manual trap rejection yields `status=reject_predicate_trap`. Both retain diagnostics
 without `candidate` or `publication_status=published`, and exit 0. Manual mode
-rejects provider-only options.
+rejects LLM-only options.
 Incumbent selection compares target-crash counts on case IDs whose outcomes are
 known in **both** evaluations. A strict target improvement takes precedence over
 branch differences. Otherwise it compares branch-regression counts on case IDs
@@ -522,7 +522,7 @@ SDK root automatically.
 
 ### Evaluate the original session after its result
 
-Add `--session-feedback` to provider synthesis (or `taosc-llm-run --mode provider`):
+Add `--session-feedback` to LLM synthesis (or `taosc-llm-run --mode llm`):
 
 ```sh
 uv run --project utils/taosc-llm taosc-llm \
@@ -605,7 +605,7 @@ not automatically resumed. The root is private mode 0700. Keep reusable caches
 outside the result via `--cache-dir`, or use the default `<output>/cache`.
 Previous outputs and source workdir candidate artifacts are not overwritten.
 
-For `taosc-llm-run --mode provider`, model output is:
+For `taosc-llm-run --mode llm`, model output is:
 
 ```text
 taosc-llm-out-00000/result/
@@ -633,7 +633,7 @@ selects the predicate (`TAOSC_PRED=p0` is neutral). This is not an always-enable
 `.patched` executable and must not be advertised as one. The existing selector
 SHM protocol remains available to BinRadar; the emitted direct activation does not
 inherit its magic selector. No new `.patched` or `.brpatched` is produced by
-manual, provider or no-LLM synthesis. Low-level developer builds remain separate.
+manual, LLM or no-LLM synthesis. Low-level developer builds remain separate.
 Publication authenticates bytes and metadata, not cross-run machine-state
 stability or out-of-corpus repair; see [the publication boundary](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md#cached-candidate-publication).
 
@@ -708,7 +708,7 @@ and the single authoritative
 
 ## Result collection
 
-`taosc-llm-collect-results` reads saved provider/manual/no-LLM results without
+`taosc-llm-collect-results` reads saved LLM/manual/no-LLM results without
 loading a dataset, running a target/model, or contacting a replay server. The
 checkout launcher is `collect-results.py` in this package; the module entry is
 `python -m taosc_llm.collect_results`. No native tools or credentials are needed.
@@ -716,13 +716,13 @@ checkout launcher is `collect-results.py` in this package; the module entry is
 ```sh
 uv run --project utils/taosc-llm taosc-llm-collect-results \
   --exp benchmarks/loftix/exp.list --workdir workdir-0.1.24-new \
-  --run-prefix taosc-llm-out --mode provider \
+  --run-prefix taosc-llm-out --mode llm \
   --format csv --output /tmp/taosc-llm-results.csv
 ```
 
 For no-LLM use its workdir and `--run-prefix taosc-llm-no-llm-out --mode no-llm`.
 Alternatively, repeat `--run-dir SAVED_RUN` to collect exact runner directories,
-standalone provider/manual outputs, standalone no-LLM journals, or a selected
+standalone LLM/manual outputs, standalone no-LLM journals, or a selected
 `X-patch` workdir. This bypasses experiment discovery and does not select a new
 candidate. Authenticated Single workdirs are no longer classified as unsupported.
 Full output retains `selection`, patch family/site/destination, fixed artifact
@@ -733,12 +733,12 @@ lifecycle is `selected`, never `finished` or verified. The collector rechecks th
 selected fixed artifact and evaluation hashes without running native code.
 `--mode single` includes both selected workdirs and their verification runner
 records, regardless of the runner's requested synthesis mode. Such records are
-not provider/manual/no-LLM synthesis rows; the saved runner options still retain
+not LLM/manual/no-LLM synthesis rows; the saved runner options still retain
 the original request.
 
 ### Independent result axes
 
-Collection recomputes the same observed `objective` used by provider and no-LLM
+Collection recomputes the same observed `objective` used by LLM and no-LLM
 final selection, rather than trusting saved `quality` or search ownership `score`.
 `target_status` describes **only the designated target crash**; branch regressions
 and observation gaps remain separate axes, not a claim of complete repair.
@@ -817,7 +817,7 @@ must be read with their comparable denominator: losing evidence is not progress.
   Explicit output never creates that default directory. Stdout output contains
   only the requested format; diagnostics go to stderr.
 - Compact runner metadata selects the saved round, not the last attempted round.
-  A failed provider run can retain a usable partial candidate under `result/`;
+  A failed LLM run can retain a usable partial candidate under `result/`;
   its metrics are collected without changing the failed lifecycle. Deliberate
   generation/dataset/warm stops have no candidate. Unsupported `Single` formats
   get explicit rows; missing workdirs/runs and corrupt/missing required result
@@ -855,7 +855,13 @@ setuptools. These checks do not rerun subjects, models or FINAL.
 
 `taosc-llm-run` is the installed Python orchestrator; `python -m taosc_llm.runner`
 is equivalent. It replaces the Bash example, not production `taosc-fix`.
-Default mode is `no-llm`; ERM provider calls require explicit mode and credentials.
+Modes are `no-llm` (default), `manual`, and `llm`. ERM model calls require
+`--mode llm` and explicit `--provider-env FILE`; provider configuration and
+credentials keep their existing names. Runner `run.json.mode` and collector
+`--mode`/output use `llm` too (the collector also accepts `all` and `single`).
+The former `provider` mode and `post-patch-provider` recipe are removed, without
+aliases. Existing result directories and metadata are not rewritten; use their
+matching checkout for historical collection.
 
 For the Single-first workflow, publish a fresh sibling workdir, then consume it:
 
@@ -863,7 +869,7 @@ For the Single-first workflow, publish a fresh sibling workdir, then consume it:
 uv run --project utils/taosc-llm taosc-llm-patch --subject SUBJECT --workdir X \
   --concrete-run X/out/br-gen-con-00000
 uv run --project utils/taosc-llm taosc-llm-run --subject SUBJECT --workdir X-patch \
-  --mode provider --provider-env /path/to/provider.env
+  --mode llm --provider-env /path/to/provider.env
 ```
 
 The runner authenticates schema-4 `patch-selection.json` under the shared
@@ -904,7 +910,7 @@ plan once and reuse it explicitly in either ERM synthesis mode:
 taosc-llm-run --workdir X-patch --stop-after observations --output PLAN_RUN
 plan=PLAN_RUN/observation-analysis/observation-plan.json
 taosc-llm-run --workdir X-patch --observation-plan "$plan" --mode no-llm
-taosc-llm-run --workdir X-patch --observation-plan "$plan" --mode provider --provider-env /path/to/provider.env
+taosc-llm-run --workdir X-patch --observation-plan "$plan" --mode llm --provider-env /path/to/provider.env
 ```
 
 Alternatively `--plan-observations` runs the planner and builds the cached runtime
@@ -1022,7 +1028,7 @@ When no Single applies or no trial is accepted (rejected or unavailable), weakne
 claim of CWE-823 equivalence. ERM preparation calls installed upstream
 `measure_stack_size` and, for CWE-805, `trace_alloc`; it never calls upstream ERM
 guard/synthesis. The subsequent `taosc-llm-run` consumes the selection and performs
-taosc-llm synthesis (default no-LLM; use `--mode provider` for an LLM).
+taosc-llm synthesis (default no-LLM; use `--mode llm` for an LLM).
 Acceptance follows the shared
 [`target-normal-v1` policy](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md#selector-acceptance-policy),
 not all-row crash preservation. Required target/normal evidence, fired target
@@ -1106,7 +1112,7 @@ uv run --project utils/taosc-llm taosc-llm-run \
 uv run --project utils/taosc-llm taosc-llm-run \
   --dataset DATASET --mode manual --predicate 'rax <= 0'
 uv run --project utils/taosc-llm taosc-llm-run \
-  --dataset DATASET --mode provider --provider-env /abs/provider.env
+  --dataset DATASET --mode llm --provider-env /abs/provider.env
 ```
 
 `--subject` defaults to cwd; `--workdir` defaults to `workdir-0.1.24` relative to
@@ -1118,7 +1124,7 @@ errors, not skipped successes. Missing/invalid metadata is an error. Only
 concrete-only generation without synthesis bypasses the family check. Before reserving output or starting
 producers, the runner checks positive 64-bit patch addresses, subject/POC settings,
 native timeout values, CWE allocator/stack metadata, and manual predicate grammar.
-A supplied dataset is authenticated. Provider synthesis parses only the explicit
+A supplied dataset is authenticated. LLM synthesis parses only the explicit
 provider file and performs a credential-free Node/Pi import/ABI check (30-second
 supervised cap); missing SDK, incompatible Node and malformed local configuration
 fail here, not after generation. This is offline admission, not proof of remote
@@ -1202,7 +1208,7 @@ execution; caller-owned runs/servers are never signalled, restarted or shut down
 The default external watchdogs are disabled deliberately, not the native budgets:
 PROBE precedes the generation clock, and concrete MINIMIZER has a shared native
 `T + 600` drain budget plus an in-flight QASAN execution and cleanup. A second
-7200-second whole-process timeout truncated both policies. Provider synthesis
+7200-second whole-process timeout truncated both policies. LLM synthesis
 likewise has per-operation budgets and optional review, not one 7200-second total.
 Set explicit external caps when an overall wall bound is required; they are hard
 supervisor limits and may intentionally stop before native completion. A stuck
@@ -1212,7 +1218,7 @@ Changing `--generation-timeout` does not change no-LLM search or provider budget
 
 `--execution-workers` defaults to 4 (1–32). No-LLM atom/beam/clause/factor/depth
 and evaluation/execution limits match its direct CLI. Explicit search options
-are rejected in other modes. Provider-only options are `--pi-sdk-root`,
+are rejected in other modes. LLM-only options are `--pi-sdk-root`,
 `--max-rounds` (1–16, default 4), and `--session-feedback`. Analysis defaults
 remain 900 s import / 120 s query.
 
@@ -1229,7 +1235,7 @@ actual synthesis JSON and preserves its scoped result, including score/quality,
 residual targets/regressions and publication status. Exit 0 means a completed
 requested stage or explicit skip. Warm and synthesis children must return the
 current zero-exit completed-result contract; old quality-derived 2/3 codes are
-not silently accepted. In particular, a manual `reject_predicate_trap` or provider
+not silently accepted. In particular, a manual `reject_predicate_trap` or LLM
 `no_candidate` is a completed synthesis: the runner retains `synthesis_result`
 without implying publication. Zero without a valid terminal result is still an error.
 Operational warm/producer/build errors still stop the pipeline: a required

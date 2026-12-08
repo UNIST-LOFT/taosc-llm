@@ -174,7 +174,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 
 (package
   (name "taosc-llm")
-  (version "0.1.0")
+  (version "0.1.1")
   (source (local-file package-directory "taosc-llm-source"
             #:recursive? #t #:select? taosc-source-file?))
   (build-system pyproject-build-system)
