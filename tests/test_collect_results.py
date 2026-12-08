@@ -638,8 +638,8 @@ def test_selected_single_without_runner_is_not_an_unsupported_or_verified_run(tm
 def test_current_single_diagnostics_do_not_invent_observed_metrics(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("saved reporting must not authenticate runtime inputs or execute targets")
-    monkeypatch.setattr("taosc_llm.patch.load_patch_selection", forbidden)
-    monkeypatch.setattr("taosc_llm.patch.observe", forbidden)
+    monkeypatch.setattr("binradar.patch_selection.load_patch_selection", forbidden)
+    monkeypatch.setattr("binradar.patch_execution.observe", forbidden)
     monkeypatch.setattr("taosc_llm.dataset.load_dataset", forbidden)
     root = tmp_path / "selected"
     observations = [
@@ -672,7 +672,7 @@ def test_current_single_diagnostics_do_not_invent_observed_metrics(tmp_path, mon
 def test_current_erm_selection_reports_saved_candidate_without_runtime_authentication(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("saved reporting must not reload datasets or rerank selections")
-    monkeypatch.setattr("taosc_llm.patch.load_patch_selection", forbidden)
+    monkeypatch.setattr("binradar.patch_selection.load_patch_selection", forbidden)
     monkeypatch.setattr("taosc_llm.dataset.load_dataset", forbidden)
     root = provider(tmp_path / "run", selected=2,
                     cases=[case(), case(1, outcome="unknown", baseline="normal")])

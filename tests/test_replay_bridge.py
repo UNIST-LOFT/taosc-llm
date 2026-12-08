@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from binradar.native_exec import ExecutionUnavailable
 from taosc_llm import evaluation, replay
 from taosc_llm.evidence import project_case
 from taosc_llm.family import parse_candidate
@@ -673,7 +674,7 @@ def test_evaluation_keeps_concrete_cases_on_their_own_path(run_dir, dataset, tmp
 
     def run(ds, case, descriptor, directory):
         executed.append(case["id"])
-        raise evaluation.ExecutionUnavailable("fixture-concrete-unavailable")
+        raise ExecutionUnavailable("fixture-concrete-unavailable")
 
     monkeypatch.setattr(evaluation, "execute_capture", run)
     server = serve(run_dir, [rows((2,)) + [done(mutations=1)]], mutations=1)

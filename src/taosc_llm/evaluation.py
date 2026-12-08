@@ -30,8 +30,10 @@ from binradar.binradar_taosc_predicates import (
 )
 from binradar.binradar_verifier import CONCRETE_ORACLE
 
+from binradar.native_exec import ExecutionUnavailable, sha256
+
 from .dataset import load_dataset
-from .execution import ExecutionUnavailable, execute_capture, execution_identity, sha256
+from .execution import execute_capture, execution_identity
 from .family import parse_candidate
 
 

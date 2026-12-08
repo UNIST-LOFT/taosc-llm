@@ -12,9 +12,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from binradar.patch_selection import SelectionError, load_patch_selection
+from binradar.process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
+
 from .cli import COMPLETED_SYNTHESIS_STATUSES
 from .runner_options import allocate_run, parse_args
-from .runner_process import RunnerInterrupted, RunnerTimeout, Supervisor
 
 _SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "max_atoms",
                    "beam_width", "max_clauses", "max_factors", "operand_depth", "search_policy")
@@ -75,7 +77,7 @@ def _options(args) -> dict:
 
 def _provider_preflight(args) -> None:
     from .bridge import adapter_command
-    from .native import native_environment
+    from binradar.native_exec import native_environment
     from .provider import load_provider
 
     # Parse only the explicit file, then discard the credentials. The probe has
@@ -135,11 +137,9 @@ def _subject_preflight(args, patch_format, subject: Path) -> None:
 
 
 def _bind_selection(args, expected=None) -> dict:
-    from .patch import load_patch_selection
-
     selection = load_patch_selection(args.workdir)
     if expected is not None and selection != expected:
-        raise ValueError("selected patch identity changed since the recorded run")
+        raise SelectionError("selected patch identity changed since the recorded run")
     concrete = args.workdir / selection["concrete_run"]
     if args.concrete_run is not None and args.concrete_run.resolve() != concrete.resolve():
         raise ValueError("--concrete-run contradicts the authenticated selected concrete run")
@@ -185,7 +185,7 @@ def _preflight(args) -> None:
         if args.observation_plan is not None:
             args._admitted_plan = _selected_observation_plan(args.observation_plan, selection)
     elif args.plan_observations or args.observation_plan is not None:
-        raise ValueError("observation planning/import requires an authenticated taosc-llm-patch workdir")
+        raise ValueError("observation planning/import requires an authenticated binradar-select-patch workdir")
     _synthesis_options(args)
     if args.dataset is not None:
         from .dataset import load_dataset
@@ -207,7 +207,7 @@ def _preflight(args) -> None:
                 raise ValueError(f"patch-format is empty: {format_path}")
             if patch_format not in ("ERM generic", "ERM CWE-805"):
                 raise ValueError(f"unsupported or unbound patch-format: {patch_format} ({format_path}); "
-                                 "prepare an authenticated taosc-llm-patch selection")
+                                 "prepare an authenticated binradar-select-patch selection")
         if not (args.workdir / "patch-location").is_file():
             raise ValueError(f"{args.workdir} has no patch-location; prepare Taosc artifacts first")
         if not (subject / "config.env").is_file():

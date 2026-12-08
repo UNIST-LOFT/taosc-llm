@@ -7,39 +7,16 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from binradar import paths, observation_plan
+from binradar import paths, observation_plan, native_exec
 from binradar import binradar_verifier as verifier
 from binradar.binradar_feedback_capture import concrete_result
 from binradar.binradar_taosc_predicates import (
     parse_cached_snapshots, parse_predicate_descriptor,
     validate_predicate_observations,
 )
-
-from .native import native_environment
-
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-class ExecutionUnavailable(RuntimeError):
-    """An execution capability is missing; it is never a passing observation."""
-
-
-class _PrivateRunner(verifier.BinRadarQemuRunner):
-    def get_qemu_stacktrace_command_for_binary(self, binary, input_file, patch_func_entry=0):
-        command = super().get_qemu_stacktrace_command_for_binary(binary, input_file, patch_func_entry)
-        command[0] = str(Path(command[0]).resolve())
-        # QEMU selects this sibling before its compiled fallback. Require the
-        # same preload whose bytes participate in concrete cache identity.
-        library = Path(command[0]).with_name('libqasan.so')
-        if not library.is_file() or not os.access(library, os.R_OK | os.X_OK):
-            raise ExecutionUnavailable('qasan-library-unavailable')
-        return command
+from binradar.native_exec import (
+    ExecutionUnavailable, PrivateQemuRunner, native_environment, sha256,
+)
 
 
 def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=False) -> dict:
@@ -93,7 +70,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         settings = dict(dataset.execution_environment())
         
         configured = verifier.BinRadarQemuRunner.from_env(str(work), settings)
-        runner = _PrivateRunner(
+        runner = PrivateQemuRunner(
             configured.dir, configured.binary, configured.test_cmd, configured.patch_loc,
             configured.e9_metadata, configured.patch_kind, configured.brcache_stack_size,
             configured.exec_timeout)
@@ -196,5 +173,5 @@ def execution_identity() -> dict:
             'predicates': sha256(Path(predicates.__file__)),
             'verifier': sha256(Path(verifier.__file__)),
             'execution': sha256(Path(__file__)),
-            'native': sha256(Path(__file__).with_name('native.py')),
+            'native': sha256(Path(native_exec.__file__)),
             'environment': native_environment(), 'oracle': verifier.CONCRETE_ORACLE}

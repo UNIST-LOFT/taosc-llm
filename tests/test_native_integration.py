@@ -326,7 +326,8 @@ def test_real_fixed_and_selected_traps_follow_original(tmp_path, predicate, link
 
 def test_real_cached_zero_runs_through_execution_worker(tmp_path):
     from binradar import binradar_utils
-    from taosc_llm.execution import execute_capture, sha256
+    from binradar.native_exec import sha256
+    from taosc_llm.execution import execute_capture
 
     gcc = require_native_tools()
     qemu = Path(paths.QASAN_QEMU_BIN)

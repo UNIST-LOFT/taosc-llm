@@ -12,8 +12,9 @@ from pathlib import Path
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 
+from binradar.native_exec import run_native
+
 from .cli import _diagnostics_to_stderr
-from .native import run_native
 from .synthesis import generate_with_pi, write_record
 
 ASSEMBLY = """\

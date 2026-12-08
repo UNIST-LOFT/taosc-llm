@@ -9,7 +9,7 @@ from taosc_llm.provider import (
     ProviderConfigError,
     load_provider,
 )
-from taosc_llm.native import native_environment
+from binradar.native_exec import native_environment
 
 SECRET = "offline-test-secret-never-real"
 

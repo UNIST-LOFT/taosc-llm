@@ -15,9 +15,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 
+from binradar.native_exec import native_environment
+
 from .context import SynthesisContext, strict_json
 from .family import parse_candidate
-from .native import kill_process, native_environment
+from .native import kill_process
 from .provider import ProviderConfig
 
 MAX_FRAME = 4 * 1024 * 1024

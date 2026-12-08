@@ -8,7 +8,7 @@ import sys
 import pytest
 
 from taosc_llm import publication
-from taosc_llm.execution import sha256
+from binradar.native_exec import sha256
 from taosc_llm.family import parse_candidate
 from test_context_tools import make_dataset
 

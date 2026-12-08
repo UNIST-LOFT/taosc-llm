@@ -8,7 +8,7 @@ from binradar import binradar_taosc_predicates as predicates
 
 from taosc_llm import evaluation, poc
 from taosc_llm.dataset import canonical, load_dataset
-from taosc_llm.execution import ExecutionUnavailable, sha256
+from binradar.native_exec import ExecutionUnavailable, sha256
 from test_context_tools import make_dataset
 
 

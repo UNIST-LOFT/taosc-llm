@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from taosc_llm.native import run_native
+from binradar.native_exec import run_native
 
 
 def test_native_can_access_synthetic_file_outside_scratch(tmp_path):

@@ -14,7 +14,7 @@ from binradar.binradar_taosc_predicates import (
     CACHED_SNAPSHOT_REGS, CACHED_SNAPSHOT_CLAMPS, CACHED_SNAPSHOT_FLAG_CWE805,
 )
 from taosc_llm import evaluation
-from taosc_llm.execution import sha256
+from binradar.native_exec import ExecutionUnavailable, sha256
 
 
 class Dataset:
@@ -169,7 +169,7 @@ def test_candidate_quality_keeps_target_diagnostic_and_soft_branch_cli_outcome(
 
     def execute(ds, case, descriptor, directory):
         if case['id'] == 'system:2' and extra == 'unavailable':
-            raise evaluation.ExecutionUnavailable('capture-unavailable')
+            raise ExecutionUnavailable('capture-unavailable')
         crash = case['id'] == 'system:2' and extra in ('target', 'other')
         candidate = capture(ds, values=(1,), branches=(1,), descriptor=descriptor, normal=not crash)
         if crash and extra == 'other':
@@ -254,7 +254,7 @@ def test_missing_qasan_runtime_cannot_be_a_normal_control(dataset, tmp_path, mon
         'exit': 'crash', 'concrete-oracle': 'qasan-main-v2',
         'concrete-fault-valid': True, 'fault-addr': 33}
     def unavailable(*args):
-        raise evaluation.ExecutionUnavailable(reason)
+        raise ExecutionUnavailable(reason)
     monkeypatch.setattr(evaluation, 'execute_capture', unavailable)
     result = evaluation.evaluate_dataset(dataset, '0', cache_dir=tmp_path / 'cache')
     row = result['cases'][0]
@@ -504,7 +504,7 @@ def test_republished_producer_header_is_reauthenticated_between_cases(dataset, t
             replaced = {**header, 'context': {**header['context'], 'qemu_sha256': 'other-tracer'}}
             header_path.write_text(json.dumps(replaced))
             return committed
-        raise evaluation.ExecutionUnavailable('replacement-producer-unavailable')
+        raise ExecutionUnavailable('replacement-producer-unavailable')
 
     monkeypatch.setattr(evaluation, 'execute_capture', execute_after_republication)
     root = tmp_path / 'cache'
@@ -720,7 +720,7 @@ def test_unusable_real_execution_is_not_published_as_representative(dataset, tmp
         dataset.rows[0]['capture'] = None
     def run(ds, case, descriptor, directory):
         if state == 'trap' and descriptor == 'p0':
-            raise evaluation.ExecutionUnavailable('capture-unavailable')
+            raise ExecutionUnavailable('capture-unavailable')
         result = capture(ds, values=values, branches=branches, descriptor=descriptor, normal=True, cwe=cwe)
         if state == 'timeout':
             result['outcome']['outcome'] = 'timeout'
@@ -800,7 +800,7 @@ def test_exact_concrete_timeout_repeat_remains_unavailable_without_execution(dat
     calls = []
     def timeout(ds, case, descriptor, directory):
         calls.append((case['id'], descriptor))
-        raise evaluation.ExecutionUnavailable('timeout')
+        raise ExecutionUnavailable('timeout')
     monkeypatch.setattr(evaluation, 'execute_capture', timeout)
     failures = evaluation._ExecutionFailures()
     cache = tmp_path / 'cache'
@@ -835,7 +835,7 @@ def test_timeout_memo_requires_exact_fresh_execution_identity(dataset, tmp_path,
     monkeypatch.setattr(evaluation, 'execution_identity', lambda: dict(runtime))
     def timeout(ds, case, descriptor, directory):
         calls.append((case['id'], descriptor))
-        raise evaluation.ExecutionUnavailable('timeout')
+        raise ExecutionUnavailable('timeout')
     monkeypatch.setattr(evaluation, 'execute_capture', timeout)
     failures = evaluation._ExecutionFailures()
     cache = tmp_path / 'cache'
@@ -888,7 +888,7 @@ def test_timeout_prefix_cannot_represent_a_different_candidate(dataset, tmp_path
     calls = []
     def timeout(ds, case, descriptor, directory):
         calls.append(descriptor)
-        raise evaluation.ExecutionUnavailable('timeout')
+        raise ExecutionUnavailable('timeout')
     monkeypatch.setattr(evaluation, 'execute_capture', timeout)
     failures = evaluation._ExecutionFailures()
     cache = tmp_path / 'cache'
@@ -911,7 +911,7 @@ def test_timeout_failure_memory_does_not_survive_a_new_host_operation(dataset, t
     calls = []
     def timeout(ds, case, descriptor, directory):
         calls.append(descriptor)
-        raise evaluation.ExecutionUnavailable('timeout')
+        raise ExecutionUnavailable('timeout')
     monkeypatch.setattr(evaluation, 'execute_capture', timeout)
     cache = tmp_path / 'cache'
     first = evaluation.evaluate_dataset(dataset, 'rax != 0', cache_dir=cache, include_poc=False)
@@ -928,7 +928,7 @@ def test_timeout_memo_eviction_reexecutes_unavailable_case(dataset, tmp_path, mo
     dataset.rows += [{**dataset.rows[0], 'id': f'system:{index}'} for index in (1, 2)]
     def timeout(ds, case, descriptor, directory):
         calls.append(case['id'])
-        raise evaluation.ExecutionUnavailable('timeout')
+        raise ExecutionUnavailable('timeout')
     monkeypatch.setattr(evaluation, 'execute_capture', timeout)
     failures = evaluation._ExecutionFailures(capacity=2)
     cache = tmp_path / 'cache'
@@ -943,7 +943,7 @@ def test_unsupported_execution_is_not_a_timeout_memo(dataset, tmp_path, monkeypa
     calls = []
     def unsupported(ds, case, descriptor, directory):
         calls.append(descriptor)
-        raise evaluation.ExecutionUnavailable('unsupported-external-state')
+        raise ExecutionUnavailable('unsupported-external-state')
     monkeypatch.setattr(evaluation, 'execute_capture', unsupported)
     failures = evaluation._ExecutionFailures()
     cache = tmp_path / 'cache'

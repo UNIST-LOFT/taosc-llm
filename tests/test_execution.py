@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from binradar.native_exec import ExecutionUnavailable, PrivateQemuRunner, sha256
 from taosc_llm import execution
 
 
@@ -20,13 +21,13 @@ class FixtureDataset:
         for name in ('fixture.orig', 'fixture.brcached'):
             (self.workdir / name).write_bytes(b'harmless')
         (self.workdir / 'fixture.brcached.brobs.json').write_text(json.dumps({
-            'schema_version': 1, 'artifact_sha256': execution.sha256(self.workdir / 'fixture.brcached'),
-            'original_sha256': execution.sha256(self.workdir / 'fixture.orig'),
+            'schema_version': 1, 'artifact_sha256': sha256(self.workdir / 'fixture.brcached'),
+            'original_sha256': sha256(self.workdir / 'fixture.orig'),
             'plan_sha256': '0' * 64, 'plan_crc32': 0, 'count': 0, 'probe_pc': 0}))
         (root / 'input').write_bytes(b'input')
         self.manifest = {'patch': {'location': 0x10, 'destination': 0x20},
                          'artifacts': {
-                             path.name: {'sha256': execution.sha256(path)}
+                             path.name: {'sha256': sha256(path)}
                              for path in self.workdir.iterdir()}}
 
     def artifact(self, name):
@@ -41,7 +42,7 @@ class FixtureDataset:
 
 def test_each_execution_owns_runner_cwd_env_input_and_capture_channels(tmp_path, monkeypatch):
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     observed = []
     class Runner:
         def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
@@ -69,7 +70,7 @@ def test_each_execution_owns_runner_cwd_env_input_and_capture_channels(tmp_path,
         return SimpleNamespace(dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
                                e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5)
     monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env', configure)
-    monkeypatch.setattr(execution, '_PrivateRunner', Runner)
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.setenv('TEST_PROVIDER_SECRET', 'must-not-reach-target')
     monkeypatch.setenv('PYTHONPATH', '/private/python')
     monkeypatch.setenv('LD_PRELOAD', '/private/preload')
@@ -85,7 +86,7 @@ def test_each_execution_owns_runner_cwd_env_input_and_capture_channels(tmp_path,
 
 def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, monkeypatch):
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     observed = []
     class Runner:
         def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
@@ -110,10 +111,10 @@ def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, 
                         lambda directory, environment: SimpleNamespace(
                             dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
                             e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5))
-    monkeypatch.setattr(execution, '_PrivateRunner', Runner)
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.setenv('TEST_PROVIDER_SECRET', 'must-not-reach-target')
     result = execution.execute_original(dataset, case, tmp_path / 'owned')
-    assert result['artifact_sha256'] == execution.sha256(dataset.artifact('fixture.orig'))
+    assert result['artifact_sha256'] == sha256(dataset.artifact('fixture.orig'))
     assert result['outcome']['outcome'] == 'crash'
     assert result['patch_hits'] == 3
     assert 'path' not in result and 'branches' not in result
@@ -123,7 +124,7 @@ def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, 
 def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
     """Worker inputs must stay valid when the child changes into its scratch."""
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     seen = []
     class Runner:
         def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
@@ -144,7 +145,7 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
                             dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
                             e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0,
                             exec_timeout=5))
-    monkeypatch.setattr(execution, '_PrivateRunner', Runner)
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.chdir(tmp_path)
     result = execution.execute_capture(dataset, case, 'p0', Path('relative-cache'))
     assert result['complete']
@@ -156,7 +157,7 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
 @pytest.mark.parametrize('changed', ['fixture.orig', 'fixture.brcached', '.evaluation-input'])
 def test_changed_private_copy_never_reaches_runner(tmp_path, monkeypatch, changed):
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     copy = execution.shutil.copyfile
 
     def change_copy(source, destination, *args, **kwargs):
@@ -171,7 +172,7 @@ def test_changed_private_copy_never_reaches_runner(tmp_path, monkeypatch, change
     monkeypatch.setattr(execution.shutil, 'copyfile', change_copy)
     monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env', forbidden_runner)
     reason = 'copied-input-mismatch' if changed == '.evaluation-input' else 'copied-artifact-mismatch'
-    with pytest.raises(execution.ExecutionUnavailable, match=reason):
+    with pytest.raises(ExecutionUnavailable, match=reason):
         execution.execute_capture(dataset, case, 'p0', tmp_path / 'owned')
     assert dataset.artifact('fixture.orig').read_bytes() == b'harmless'
     assert (tmp_path / 'input').read_bytes() == b'input'
@@ -186,8 +187,8 @@ def test_private_qasan_command_requires_loadable_sibling(tmp_path, monkeypatch, 
         library.write_bytes(b'non-executable preload')
         library.chmod(0o400)
     monkeypatch.setattr(execution.paths, 'QASAN_QEMU_BIN', str(qemu))
-    runner = execution._PrivateRunner(str(tmp_path), 'fixture', '@@', '0x10')
-    with pytest.raises(execution.ExecutionUnavailable, match='qasan-library-unavailable'):
+    runner = PrivateQemuRunner(str(tmp_path), 'fixture', '@@', '0x10')
+    with pytest.raises(ExecutionUnavailable, match='qasan-library-unavailable'):
         runner.get_qemu_stacktrace_command_for_binary(str(tmp_path / 'fixture.orig'), str(tmp_path / 'input'))
 
 
@@ -204,6 +205,19 @@ def test_execution_identity_binds_qasan_preload_bytes(tmp_path, monkeypatch):
     assert first['qasan_library'] != second['qasan_library']
     library.unlink()
     assert execution.execution_identity()['qasan_library'] is None
+
+
+def test_execution_identity_binds_shared_native_implementation(tmp_path, monkeypatch):
+    from binradar import native_exec
+
+    monkeypatch.setattr(execution.paths, 'QASAN_QEMU_BIN', str(tmp_path / 'absent-qemu'))
+    implementation = tmp_path / 'native_exec.py'
+    implementation.write_bytes(b'first native implementation')
+    monkeypatch.setattr(native_exec, '__file__', str(implementation))
+    first = execution.execution_identity()
+    implementation.write_bytes(b'changed native implementation')
+    second = execution.execution_identity()
+    assert first['native'] != second['native']
 
 
 def test_execution_identity_binds_allowed_native_environment(tmp_path, monkeypatch):
@@ -223,7 +237,7 @@ def test_execution_identity_binds_allowed_native_environment(tmp_path, monkeypat
 @pytest.mark.parametrize('original', [False, True])
 def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, original):
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     class Runner:
         def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
             self.dir = directory
@@ -243,9 +257,9 @@ def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, ori
                         lambda directory, environment: SimpleNamespace(
                             dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
                             e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5))
-    monkeypatch.setattr(execution, '_PrivateRunner', Runner)
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.setenv('AFL_PATH', '/untrusted-parent-runtime')
-    with pytest.raises(execution.ExecutionUnavailable, match='qasan-preload-unavailable'):
+    with pytest.raises(ExecutionUnavailable, match='qasan-preload-unavailable'):
         if original:
             execution.execute_original(dataset, case, tmp_path / 'owned')
         else:
@@ -257,7 +271,7 @@ def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, ori
 def test_target_timeouts_preserve_reason_without_admitting_partial_capture(
         tmp_path, monkeypatch, original, failure):
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     class Runner:
         def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
             self.dir = directory
@@ -276,9 +290,9 @@ def test_target_timeouts_preserve_reason_without_admitting_partial_capture(
                         lambda directory, environment: SimpleNamespace(
                             dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
                             e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5))
-    monkeypatch.setattr(execution, '_PrivateRunner', Runner)
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     expected = 'timeout' if failure in ('deadline', 'probe-timeout') else 'execution-unavailable'
-    with pytest.raises(execution.ExecutionUnavailable, match=f'^{expected}$'):
+    with pytest.raises(ExecutionUnavailable, match=f'^{expected}$'):
         if original:
             execution.execute_original(dataset, case, tmp_path / 'owned')
         else:
@@ -295,7 +309,7 @@ def test_host_evaluation_preserves_ignored_reason_without_success_or_cache(
     dataset = Dataset(tmp_path)
     monkeypatch.setattr(evaluation, 'execution_identity', lambda: {'fixture': True})
     def unavailable(*args):
-        raise execution.ExecutionUnavailable(reason)
+        raise ExecutionUnavailable(reason)
     monkeypatch.setattr(evaluation, 'execute_capture', unavailable)
     cache = tmp_path / 'cache'
     result = evaluation.evaluate_dataset(dataset, '0', include_poc=False, cache_dir=cache)
@@ -331,9 +345,9 @@ def test_pie_candidate_capability_is_explicit_not_false_execution(tmp_path, dest
     header[:6] = b'\x7fELF\x02\x01'
     header[16:18] = (3).to_bytes(2, 'little')
     dataset.artifact('fixture.brcached').write_bytes(header)
-    dataset.manifest['artifacts']['fixture.brcached']['sha256'] = execution.sha256(dataset.artifact('fixture.brcached'))
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
-    with pytest.raises(execution.ExecutionUnavailable, match='pie-descriptor-relocation-capability-unavailable'):
+    dataset.manifest['artifacts']['fixture.brcached']['sha256'] = sha256(dataset.artifact('fixture.brcached'))
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
+    with pytest.raises(ExecutionUnavailable, match='pie-descriptor-relocation-capability-unavailable'):
         execution.execute_capture(dataset, case, 'p1', tmp_path / 'owned')
 
 
@@ -342,7 +356,7 @@ def test_execution_rejects_unbound_observation_before_creating_worker(tmp_path, 
     from taosc_llm.family import parse_candidate
     dataset = FixtureDataset(tmp_path)
     descriptor = parse_candidate(dataset.patch_format, expression).descriptor
-    case = {'input_path': 'input', 'input_sha256': execution.sha256(tmp_path / 'input')}
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     with pytest.raises(ValueError, match='observation'):
         execution.execute_capture(dataset, case, descriptor, tmp_path / 'owned')
     assert not (tmp_path / 'owned').exists()

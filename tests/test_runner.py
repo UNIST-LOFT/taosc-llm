@@ -357,7 +357,7 @@ def test_invalid_manual_predicate_fails_before_producers(tmp_path, capsys):
 def selected_contract(tmp_path, monkeypatch):
     """Real supervisor children; native verification and selector auth are unit boundaries."""
     import hashlib
-    from taosc_llm import patch, runner
+    from taosc_llm import runner
 
     directory, workdir = subject(tmp_path, "Single CWE-617")
     (workdir / "config.env").write_bytes((directory / "config.env").read_bytes())
@@ -413,7 +413,7 @@ def selected_contract(tmp_path, monkeypatch):
             if hashlib.sha256((path / item["path"]).read_bytes()).hexdigest() != item["sha256"]:
                 raise ValueError("selected artifact checksum mismatch")
         return record
-    monkeypatch.setattr(patch, "load_patch_selection", authenticate)
+    monkeypatch.setattr(runner, "load_patch_selection", authenticate)
     def forbidden(*args, **kwargs):
         pytest.fail("selected Single must bypass ERM/provider/REA preparation")
     contract["prepare"] = runner.Experiment.prepare
@@ -571,12 +571,12 @@ def test_selected_single_resume_reauthenticates_and_uses_fresh_scratch(
 
 def test_selected_single_authentication_refusal_precedes_output(
         tmp_path, capsys, monkeypatch, selected_contract):
-    from taosc_llm import patch
+    from taosc_llm import runner
 
     def refuse(workdir):
         assert workdir == selected_contract["workdir"]
         raise ValueError("fresh selection required")
-    monkeypatch.setattr(patch, "load_patch_selection", refuse)
+    monkeypatch.setattr(runner, "load_patch_selection", refuse)
     output = tmp_path / "run"
     assert main(arguments(selected_contract["subject"], selected_contract["workdir"], output)) == 1
     assert "fresh selection required" in capsys.readouterr().err

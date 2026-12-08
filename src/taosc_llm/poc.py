@@ -13,8 +13,10 @@ import shlex
 from binradar.binradar_taosc_predicates import REGISTER_TO_VAR, wrap64
 from binradar.binradar_verifier import CONCRETE_ORACLE
 
+from binradar.native_exec import sha256
+
 from .dataset import load_dataset
-from .execution import execute_original, execution_identity, sha256
+from .execution import execute_original, execution_identity
 
 
 def poc_case(dataset) -> dict | None:

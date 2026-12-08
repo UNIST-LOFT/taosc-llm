@@ -1,18 +1,17 @@
 [project]
 name = "taosc-llm"
-version = "0.1.1"
+version = "0.2.0"
 description = "Prepare, evaluate and refine ERM binary guards with isolated Pi sessions"
 readme = "README.md"
 authors = [
     { name = "hsh814", email = "shhan@unist.ac.kr" }
 ]
 requires-python = ">=3.10"
-dependencies = ["binradar>=0.2.0"]
+dependencies = ["binradar>=0.4.0"]
 
 [project.scripts]
 taosc-llm = "taosc_llm.cli:main"
 taosc-llm-run = "taosc_llm.runner:main"
-taosc-llm-patch = "taosc_llm.patch:main"
 taosc-llm-collect-results = "taosc_llm.collect_results:main"
 taosc-llm-no-llm = "taosc_llm.no_llm.cli:main"
 taosc-llm-setup = "taosc_llm.cli:setup_main"

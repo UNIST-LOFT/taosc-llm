@@ -115,6 +115,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 (define local-binradar
   (package
     (inherit binradar)
+    (version "0.4.0")
     (source
      (local-file checkout-directory "binradar-local-source"
        #:recursive? #t
@@ -130,6 +131,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
                                             "benchmarks/loftix"
                                             "benchmarks/loftix/brpatch.c"
                                             "benchmarks/loftix/brpatch-cached.c"
+                                            "benchmarks/loftix/br-observation.h"
                                             "utils" "utils/coverage_tracer.py"))
                                   (string-prefix? "binradar/" relative))))))))
     (arguments
@@ -154,16 +156,37 @@ This package supplies SDK imports, not npm CLI executable shims.")
                   (("^BRPATCH_CACHED_SOURCE = .*\n")
                    (string-append "BRPATCH_CACHED_SOURCE = Path(\"" #$output
                                   "/share/binradar/brpatch-cached.c\")\n"))
+                  (("^BR_OBSERVATION_SOURCE = .*\n")
+                   (string-append "BR_OBSERVATION_SOURCE = Path(\"" #$output
+                                  "/share/binradar/br-observation.h\")\n"))
                   (("_guix_e9_bin_dir\\(\\) / name")
                    (string-append "Path(\"" #$e9patch "/bin\") / name")))))
             (add-after 'install 'install-runtime-resources
               (lambda _
-                (install-file "benchmarks/loftix/brpatch.c"
-                              (string-append #$output "/share/binradar"))
-                (install-file "benchmarks/loftix/brpatch-cached.c"
-                              (string-append #$output "/share/binradar"))))))))
+                (for-each
+                 (lambda (file)
+                   (install-file file (string-append #$output "/share/binradar")))
+                 '("benchmarks/loftix/brpatch.c"
+                   "benchmarks/loftix/brpatch-cached.c"
+                   "benchmarks/loftix/br-observation.h"))))
+            (add-after 'wrap 'wrap-selector-native-runtime
+              (lambda _
+                (wrap-program (string-append #$output "/bin/binradar-select-patch")
+                  `("PATH" = (,(string-append #$gcc-toolchain "/bin")
+                               ,(string-append #$binutils "/bin")
+                               ,(string-append #$e9patch "/bin")
+                               ,(string-append #$taosc "/bin")
+                               ,(string-append #$coreutils "/bin")
+                               ,(string-append #$grep "/bin")
+                               ,(string-append #$sed "/bin")
+                               ,(string-append #$bash-minimal "/bin")))
+                  `("E9TOOL" = (,(string-append #$e9patch "/bin/e9tool")))
+                  `("E9COMPILE" = (,(string-append #$e9patch "/bin/e9compile")))
+                  `("C_INCLUDE_PATH" = (,(string-append #$gcc-toolchain "/include")))
+                  `("LIBRARY_PATH" = (,(string-append #$gcc-toolchain "/lib"))))))))))
     (inputs
      (modify-inputs (package-inputs binradar)
+       (prepend taosc gcc-toolchain coreutils grep sed bash-minimal)
        (replace "aflplusplus-for-binradar-stacktrace" local-stacktrace)))
     (propagated-inputs
      (append (package-propagated-inputs binradar)
@@ -174,7 +197,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 
 (package
   (name "taosc-llm")
-  (version "0.1.1")
+  (version "0.2.0")
   (source (local-file package-directory "taosc-llm-source"
             #:recursive? #t #:select? taosc-source-file?))
   (build-system pyproject-build-system)
@@ -200,7 +223,6 @@ This package supplies SDK imports, not npm CLI executable shims.")
                       `("PATH" = (,(string-append #$gcc-toolchain "/bin")
                                    ,(string-append #$binutils "/bin")
                                    ,(string-append #$e9patch "/bin")
-                                   ,(string-append #$taosc "/bin")
                                    ,(string-append #$coreutils "/bin")
                                    ,(string-append #$grep "/bin")
                                    ,(string-append #$sed "/bin")
@@ -219,9 +241,9 @@ This package supplies SDK imports, not npm CLI executable shims.")
                       `("TAOSC_LLM_NODE" = (,(string-append #$analysis-node "/bin/node")))
                       `("TAOSC_LLM_PI_SDK_ROOT" =
                         (,(string-append #$output "/share/taosc-llm/pi-sdk")))))
-                  '("taosc-llm" "taosc-llm-run" "taosc-llm-patch" "taosc-llm-no-llm"
+                  '("taosc-llm" "taosc-llm-run" "taosc-llm-no-llm"
                     "taosc-llm-setup" "taosc-llm-evaluate" "taosc-llm-fixture")))))))
-  (inputs (list taosc analysis-node pi-sdk rea-runtime ghidra-runtime
+  (inputs (list analysis-node pi-sdk rea-runtime ghidra-runtime
                 `(,openjdk21 "jdk") gcc-toolchain binutils e9patch
                 coreutils grep sed bash-minimal))
   (native-inputs (list python-setuptools python-pytest gcc-toolchain e9patch))

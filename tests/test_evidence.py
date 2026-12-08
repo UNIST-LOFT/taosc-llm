@@ -6,7 +6,7 @@ import pytest
 from taosc_llm import evaluation
 from taosc_llm.evidence import mutation_provenance, oracle_reference, project_case, summarize_reports
 from taosc_llm.family import parse_candidate
-from taosc_llm.execution import sha256
+from binradar.native_exec import sha256
 from test_evaluation import Dataset, capture
 
 
