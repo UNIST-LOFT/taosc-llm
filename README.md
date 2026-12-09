@@ -29,7 +29,7 @@ uv run --project utils/taosc-llm taosc-llm-run --help
   ```sh
   npm --prefix utils/taosc-llm/thirdparty/pi ci --ignore-scripts --no-audit --no-fund
   ```
-- **Provider credentials**: create a private `provider.env` file and pass it explicitly via `--provider-env /abs/path/to/provider.env` (never discovered from `$HOME`). Optionally add `TAOSC_LLM_REASONING_EFFORT=high`. See [PROVIDER_AND_PI.md](../../agent-docs/taosc-llm/PROVIDER_AND_PI.md#explicit-configuration).
+- **Provider credentials**: create a private `provider.env` file (see [`.env.example`](.env.example)) and pass it explicitly via `--provider-env /abs/path/to/provider.env` (never discovered from `$HOME`). Optionally add `TAOSC_LLM_REASONING_EFFORT=high`.
 - **REA / Ghidra static views** (optional; `no-llm` skips REA automatically):
   ```sh
   guix build -f utils/taosc-llm/static-runtime.scm
@@ -61,7 +61,7 @@ corpus (`X/out/br-gen-con`), then run BinRadar's independent selector to publish
 a fresh `X-patch` workdir containing schema-4 `patch-selection.json`:
 
 ```sh
-guix shell -L utils/loftix taosc -- \
+guix shell taosc -- \
   uv run --project . binradar-select-patch \
   --subject SUBJECT --workdir X --concrete-run X/out/br-gen-con --workers 4
 ```
@@ -70,7 +70,7 @@ When `taosc-llm-run` is pointed at `X-patch`:
 - **Selected Single**: skips dataset/cache/synthesis and runs ordinary BinRadar setup + `FINAL` verification in fresh attempt-local scratch. Only a completed `FINAL` with full concrete and mutation verdicts sets `verified=true`.
 - **Selected ERM**: automatically reuses the authenticated concrete corpus from `patch-selection.json` without mutating `X-patch`, and proceeds to observation import/planning, caching, and predicate synthesis.
 
-Existing compatible schema-4 `workdir-0.3.0-alpha.1-init-patch` directories work unchanged. See [BinRadar's selector contract](../../agent-docs/BINRADAR.md#single-first-patch-selection).
+Existing compatible schema-4 `workdir-0.3.0-alpha.1-init-patch` directories work unchanged.
 
 ### Extended observations after selection
 
@@ -116,7 +116,6 @@ just post-patch llm "$w" exp.list 2
 - Pass `--plan-observations` to run planning and synthesis in one invocation.
 - Use `--observation-timeout SECONDS` (default `1800`, max `3600`) for the total planner wall budget; pass `--observation-fault-reference HEX_PC` only when the native tracer fault PC is independently known to differ from QASAN's `selection.target.fault_addr`.
 - Only plans with `analysis_status` of `ok` or `no_additional_separating_slot` (K=0) activate; diagnostic-only failures never silently downgrade.
-- See [batch recipes and retained logs](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#continue-from-binradar-select-patch).
 
 ### Common `taosc-llm-run` patterns
 
@@ -157,7 +156,7 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--stop-after` | `observations`, `generation`, `dataset`, `warm`, or `synthesis` (default). |
 | `--generation-timeout` | Per-phase generation cap in seconds (`7200`; `0` disables). |
 | `--stage-timeout` | Optional wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). |
-| `--workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |
+| `--execution-workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |
 | `--search-policy` | `balanced` (default) or `stratified-v2` (default when observation slots are enabled), plus `baseline`, `boundaries`, `refine`, `composed`, `adaptive`. |
 | `--max-rounds` / `--session-feedback` | LLM refinement rounds (`1..16`, default `4`) and optional tool-free post-run review (`session-feedback.md`). |
 
@@ -286,8 +285,8 @@ uv run --project utils/taosc-llm taosc-llm-collect-results \
 Build the full local closure (checkout BinRadar 0.4.0 + `taosc-llm` 0.2.0 + Node + Pi SDK 1.4.0 + REA 6.8.0 + Ghidra 12.1):
 
 ```sh
-guix build -L utils/loftix -f utils/taosc-llm/guix.scm
-guix shell -L utils/loftix -f utils/taosc-llm/guix.scm -- \
+guix build -f utils/taosc-llm/guix.scm
+guix shell -f utils/taosc-llm/guix.scm -- \
   taosc-llm-fixture --directory /tmp/taosc-llm-guix-example
 ```
 
@@ -296,15 +295,3 @@ Installed console scripts in `taosc-llm` **0.2.0** (7 total):
 `taosc-llm-evaluate`, `taosc-llm-fixture`, and `taosc-llm-collect-results`
 (collector stays read-only without native/Pi wrappers; `binradar-select-patch` is
 installed and wrapped by BinRadar).
-
----
-
-## Detailed References
-
-- [Maintained boundaries & contracts](../../agent-docs/taosc-llm/README.md)
-- [Trust, execution & isolation boundaries](../../agent-docs/taosc-llm/TOOLS_AND_TRUST.md)
-- [Provider configuration, Pi SDK & raw error privacy](../../agent-docs/taosc-llm/PROVIDER_AND_PI.md)
-- [Prompts, evidence projection & objective](../../agent-docs/taosc-llm/PROMPTS_AND_EVIDENCE.md)
-- [Implementation plan & packaging notes](../../agent-docs/taosc-llm/IMPLEMENTATION_PLAN.md)
-- [BinRadar Single-first selector contract](../../agent-docs/BINRADAR.md#single-first-patch-selection)
-- [Loftix cohort recipes](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#continue-from-binradar-select-patch)
