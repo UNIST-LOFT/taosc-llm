@@ -70,6 +70,48 @@ def _subject(dataset):
             'input_bytes': dataset.artifact('poc').stat().st_size}
 
 
+def _cached_original(dataset, case, *, cache_dir, execute=False):
+    """Read an atomic original record with current identity; never trust context JSON."""
+    from contextlib import nullcontext
+    from . import evaluation
+    cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
+    root = cache_base / 'poc-v1' / evaluation._digest(dataset.dataset_id)
+    if execute:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    identity = {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
+                'input': case['input_sha256'], 'family': dataset.patch_format,
+                'environment': dataset.execution_environment(),
+                'runtime': execution_identity(), 'collector': sha256(Path(__file__))}
+    key = evaluation._digest(identity)
+    path = root / (key + '.json')
+    original = {'basis': 'original-artifact', 'source': 'unavailable', 'outcome': None}
+    with evaluation._lock(root / (key + '.lock')) if execute else nullcontext():
+        try:
+            saved = json.loads(path.read_text())
+            if not isinstance(saved, dict) or not isinstance(saved.get('record'), dict):
+                raise ValueError('original-record-invalid')
+            record = saved['record']
+            if (saved.get('identity') == identity
+                    and saved.get('record_digest') == evaluation._digest(record)
+                    and record.get('artifact_sha256') == dataset.manifest['artifacts'][dataset.binary + '.orig']['sha256']
+                    and _original_available(record.get('outcome'))):
+                original.update(source='cache', outcome=record['outcome'])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        if original['outcome'] is None and execute:
+            try:
+                record = execute_original(dataset, case, root / 'executions')
+                if (record.get('artifact_sha256') != dataset.manifest['artifacts'][dataset.binary + '.orig']['sha256']
+                        or not _original_available(record.get('outcome'))):
+                    raise ValueError('original-observation-unavailable')
+                evaluation._atomic(path, {'identity': identity, 'record': record,
+                                          'record_digest': evaluation._digest(record)})
+                original.update(source='executed', outcome=record['outcome'])
+            except (OSError, ValueError, RuntimeError, KeyError):
+                pass
+    return original
+
+
 def poc_observation(dataset, *, cache_dir, execute: bool) -> dict:
     """Collect/reuse actual .orig outcomes and independently authenticated p0 states.
 
@@ -93,45 +135,13 @@ def poc_observation(dataset, *, cache_dir, execute: bool) -> dict:
             if _original_available(row.get('observation')):
                 original.update(source='recorded', outcome=row['observation'])
                 break
-        cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
-        root = cache_base / 'poc-v1' / evaluation._digest(validated.dataset_id)
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        identity = {'dataset': validated.dataset_id, 'artifacts': validated.manifest['artifacts'],
-                    'input': case['input_sha256'], 'family': validated.patch_format,
-                    'environment': validated.execution_environment(),
-                    'runtime': execution_identity(), 'collector': sha256(Path(__file__))}
-        key = evaluation._digest(identity)
-        path = root / (key + '.json')
         if original['outcome'] is None:
-            with evaluation._lock(root / (key + '.lock')):
-                try:
-                    saved = json.loads(path.read_text())
-                    if not isinstance(saved, dict) or not isinstance(saved.get('record'), dict):
-                        raise ValueError('original-record-invalid')
-                    record = saved['record']
-                    if (saved.get('identity') == identity
-                            and saved.get('record_digest') == evaluation._digest(record)
-                            and record.get('artifact_sha256') == validated.manifest['artifacts'][validated.binary + '.orig']['sha256']
-                            and _original_available(record.get('outcome'))):
-                        original.update(source='cache', outcome=record['outcome'])
-                except (OSError, ValueError, KeyError, TypeError):
-                    pass
-                if original['outcome'] is None and execute:
-                    try:
-                        record = execute_original(validated, case, root / 'executions')
-                        if (record.get('artifact_sha256') != validated.manifest['artifacts'][validated.binary + '.orig']['sha256']
-                                or not _original_available(record.get('outcome'))):
-                            raise ValueError('original-observation-unavailable')
-                        evaluation._atomic(path, {'identity': identity, 'record': record,
-                                                  'record_digest': evaluation._digest(record)})
-                        original.update(source='executed', outcome=record['outcome'])
-                    except (OSError, ValueError, RuntimeError, KeyError):
-                        pass
-        # Look across every exact-input case before allowing a new execution.
-        # This reuses the same authentication and cache namespace as candidates.
-        ids = [row['id'] for row in matches] or [case['id']]
-        result = evaluation._evaluate(validated, None, 'p0', case_ids=ids,
-                                      workers=1, execute=False, cache_dir=cache_dir)
+            original = _cached_original(validated, case, cache_dir=cache_dir, execute=execute)
+        # Try exact-input cases on demand, stopping at the first authenticated
+        # neutral. Read-only preflight needs neither a corpus evaluation/report
+        # nor a result-cache publication.
+        from .cases import _neutral_record
+        cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
         metadata = evaluation._capture_metadata(validated)
         def admitted(item):
             try:
@@ -140,13 +150,19 @@ def poc_observation(dataset, *, cache_dir, execute: bool) -> dict:
                         and item['capture']['branches'] == [0] * len(states))
             except (OSError, ValueError, KeyError, TypeError):
                 return False
-        neutral = next((item for item in result['cases'] if admitted(item)), None)
+        neutral, unavailable = None, None
+        for row in matches or [case]:
+            item = _neutral_record(validated, row, cache_base)['neutral']
+            unavailable = item
+            if admitted(item):
+                neutral = item
+                break
         if neutral is None and execute:
             result = evaluation._evaluate(validated, None, 'p0', case_ids=[case['id']],
                                           workers=1, execute=True, cache_dir=cache_dir)
             neutral = result['cases'][0]
         if neutral is None:
-            neutral = result['cases'][0]
+            neutral = unavailable
         neutral = dict(neutral)
         neutral['basis'] = 'neutral-cached-artifact'
         available = admitted(neutral)

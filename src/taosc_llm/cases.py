@@ -11,6 +11,8 @@ from .evidence import project_case
 COMPARISONS = {"eq": operator.eq, "ne": operator.ne, "lt": operator.lt,
                "le": operator.le, "gt": operator.gt, "ge": operator.ge}
 SIMILAR_FEATURES = ("mutation_shape", "branch_pattern", "oracle", "candidate_outcome", "domain")
+DISCOVERY_LIMIT = 64
+CONTRAST_LIMIT = 6
 
 
 def case_order(case_id):
@@ -30,15 +32,57 @@ def resolve_case(dataset, case_id):
         raise ValueError('unknown scoped case id') from None
 
 
-def case_records(dataset, evaluation=None):
-    """A result admits only prepared cases or the authenticated frozen POC."""
+def _original_case(dataset, case, cache_dir):
+    if case.get('source', {}).get('kind') == 'frozen-poc' and cache_dir is not None:
+        from .poc import _cached_original
+        original = _cached_original(dataset, case, cache_dir=cache_dir, execute=False)
+        return {**case, 'observation': original['outcome']}
+    return case
+
+
+def _neutral_record(dataset, case, cache_dir=None, *, check=None):
+    """Read the evaluator's authenticated p0 pool without executing or inventing states."""
+    neutral = None
+    if case['domain'] == 'system' and cache_dir is not None:
+        from pathlib import Path
+        from . import evaluation
+
+        def resources():
+            root = Path(cache_dir) / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+            identity = evaluation._execution_context(dataset)
+            return root, identity, evaluation._capture_metadata(dataset)
+
+        root, identity, metadata = evaluation._memo(dataset, 'discovery-cache', str(cache_dir), resources)
+        producer = (evaluation._producer_metadata(dataset, identity['runtime'])
+                    if type(case.get('source', {}).get('case_id')) is int else None)
+        neutral = evaluation._case_result(dataset, case, None, 'p0', False, root,
+                                          identity, metadata, producer, operation_check=check)
+    case = _original_case(dataset, case, cache_dir)
+    report = project_case(dataset, case, {'neutral_baseline': neutral} if neutral is not None else None)
+    return {'case': case, 'evaluated': None, 'dataset': dataset, 'neutral': neutral, 'report': report}
+
+
+def case_records(dataset, evaluation=None, *, cache_dir=None, check=None, cases=None, refresh=False):
+    """A result admits only prepared cases or the authenticated frozen POC.
+
+    Explicit cases constrain hydration, not authentication: the caller still owns
+    a fresh dataset validation scope and every consumed capture is checked.
+    """
     records = []
     if evaluation is None:
-        items = ((case, None) for case in dataset.cases())
+        items = ((case, None) for case in (dataset.cases() if cases is None else cases))
     else:
-        items = ((resolve_case(dataset, item["case_id"]), item) for item in evaluation.get("cases", []))
+        selected = None if cases is None else {case['id'] for case in cases}
+        items = ((resolve_case(dataset, item["case_id"]), item) for item in evaluation.get("cases", [])
+                 if selected is None or item['case_id'] in selected)
     for case, evaluated in items:
-        report = evaluated.get("report") if evaluated else None
+        if check is not None:
+            check()
+        if evaluation is None:
+            records.append(_neutral_record(dataset, case, cache_dir, check=check))
+            continue
+        case = _original_case(dataset, case, cache_dir)
+        report = evaluated.get("report") if evaluated and not refresh else None
         records.append({"case": case, "evaluated": evaluated, "dataset": dataset,
                         "report": report if report is not None else project_case(dataset, case, evaluated,
                             descriptor=(evaluation or {}).get("descriptor"), predicate=(evaluation or {}).get("predicate"))})
@@ -47,7 +91,7 @@ def case_records(dataset, evaluation=None):
 
 def _capture(record):
     evaluated = record["evaluated"]
-    return (evaluated if evaluated is not None else record["case"]).get("capture")
+    return (evaluated if evaluated is not None else record.get('neutral') or record["case"]).get("capture")
 
 
 def _states(dataset, record):
@@ -56,7 +100,8 @@ def _states(dataset, record):
         capture = _capture(record)
         # Candidate states are evidence only after requested-vector authentication;
         # a valid representative capture alone does not establish equivalence.
-        if record["evaluated"] is not None and record["report"]["activation"]["status"] == "unknown":
+        if ((record["evaluated"] is not None and record["report"]["activation"]["status"] == "unknown")
+                or (record['evaluated'] is None and not record['report']['neutral_baseline']['compatible_control'])):
             record["states"] = None
             return None
         try:

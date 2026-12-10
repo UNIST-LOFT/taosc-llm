@@ -47,6 +47,9 @@ class SearchEngine:
     def __init__(self, backend):
         self.backend = backend
         self.journal = backend.journal
+        self._batching_checkpoints = False
+        self._checkpoint_pending = False
+        self._commit_pending = None
         self.limits = backend.limits
         self.family = backend.dataset.patch_format
         self.baseline = backend.baseline()
@@ -60,7 +63,8 @@ class SearchEngine:
                       "processed_evaluations": [], "atoms": [], "best_result": None,
                       "pending": [], "visited_branches": {}, "visited_work": {},
                       "branch_prediction_revision": 0, "exhausted_revision": None,
-                      "next_clause_id": 1, "cover_draft": None, "early_draft": None,
+                      "next_clause_id": 1, "rotation_pending": False,
+                      "cover_draft": None, "early_draft": None,
                       "early_index": 0, "cover_opportunities": 0,
                       "operator_evaluations": [], "operator_stats": {},
                       "work_counts": {"introduce": 0, "refine": 0,
@@ -126,6 +130,8 @@ class SearchEngine:
             self.space.atoms = tuple(self.state["atoms"])
         self._scores = {canonical(self.state["evaluation"]): self.score}
         self._validate_branch(self.state, self.current, self.score)
+        if type(self.state["rotation_pending"]) is not bool:
+            raise ValueError("invalid checkpoint rotation schedule")
         if len(self.state["pending"]) >= self.limits.beam_width:
             raise ValueError("checkpoint exceeds branch beam")
         for branch in self.state["pending"]:
@@ -302,7 +308,17 @@ class SearchEngine:
         elif current != self.baseline:
             raise ValueError("checkpoint neutral expression mismatch")
 
-    def _save(self, *, commit=None):
+    def _flush_checkpoint(self):
+        if self._checkpoint_pending:
+            self._save(durable=True)
+
+    def _save(self, *, commit=None, durable=False):
+        self._checkpoint_pending = True
+        if commit is not None:
+            self._commit_pending = commit
+        if self._batching_checkpoints and not durable:
+            return
+        commit = self._commit_pending
         # These owned observations schedule rotations only. Durable proof loads,
         # resume and final selection still authenticate their dependencies.
         retained = {canonical(self.state["evaluation"])}
@@ -314,6 +330,8 @@ class SearchEngine:
         self.journal.append("commit" if commit else "checkpoint",
                             {"state": reference, **({"operation": commit} if commit else {})})
         self.backend.checkpoint_budget()
+        self._checkpoint_pending = False
+        self._commit_pending = None
 
     def _required(self):
         return frozenset(owner for clause in self.state["clauses"] for owner in clause["owners"])
@@ -945,7 +963,9 @@ class SearchEngine:
             self.state["work_counts"][draft["kind"]] += 1
             if draft["kind"] == "introduce":
                 self.state["cover_opportunities"] += 1
-            self._save()
+            # Counted work must survive a kill before evaluation admission. All
+            # preceding queue/rotation changes share this single checkpoint.
+            self._save(durable=True)
         if draft["kind"] == "introduce":
             tested = self._run(program + (tuple(factors),))
             if tested is not None:
@@ -1065,13 +1085,22 @@ class SearchEngine:
         return "bounded-search-exhausted"
 
     def run(self):
+        self._batching_checkpoints = True
+        try:
+            self._search()
+            self._flush_checkpoint()
+            return self.result()
+        finally:
+            self._batching_checkpoints = False
+
+    def _search(self):
         try:
             # A completed journal resumes as the same answer, not a fresh beam.
             # An interruption, unlike an exhausted frontier, can continue work.
             if self.state["termination"] not in (None, "interrupted"):
                 with self.backend.restoration():
                     self._authenticate_best()
-                return self.result()
+                return
             self.state["termination"] = None
             if not self.population.crashes:
                 self.state["termination"] = "no-target-cases" if not self.population.gaps else "evidence-unavailable"
@@ -1089,6 +1118,9 @@ class SearchEngine:
                     self.state["termination"] = "observed-goals-met"
                     self._save()
                     break
+                if self.state["rotation_pending"]:
+                    self.state["rotation_pending"] = False
+                    self._rotate()
                 self.backend.check()
                 if self.state["exhausted_revision"] is not None:
                     if not self._rotate():
@@ -1097,7 +1129,14 @@ class SearchEngine:
                     continue
                 if self.state["draft"] is not None or self.state["cover_draft"] is not None:
                     self._step_scheduled_draft()
-                    if not self._observed_goals_met():
+                    self.state["rotation_pending"] = not self._observed_goals_met()
+                    # Preserve the committed owner's active-branch proof. A
+                    # kill after this write replays the pending rotation once,
+                    # without a second rotation-only checkpoint.
+                    if self._commit_pending is not None:
+                        self._flush_checkpoint()
+                    if self.state["rotation_pending"]:
+                        self.state["rotation_pending"] = False
                         self._rotate()
                 elif self.state["phase"] == "cover":
                     outstanding = sorted(self.population.crashes - self.score.covered - set(self.state["blocked"]))
@@ -1140,7 +1179,6 @@ class SearchEngine:
             except (SearchStopped, KeyboardInterrupt):
                 self.state["termination"] = "interrupted"
                 self._save()
-        return self.result()
 
     def result(self, *, interrupted=False):
         if interrupted or self.state["termination"] == "interrupted":

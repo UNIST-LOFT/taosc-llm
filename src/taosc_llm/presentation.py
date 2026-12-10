@@ -91,7 +91,7 @@ def _registers(dataset, record, predicate):
 
 
 def observation_inventory(dataset, records):
-    """Allowlisted metadata, not access paths or arbitrary producer annotations."""
+    """Allowlisted structural provenance, never private addresses or annotations."""
     import re
     from .cases import _observation_states
     slots = dataset.observation_plan()['slots']
@@ -110,6 +110,23 @@ def observation_inventory(dataset, records):
              'meta_op': {'obj_size', 'obj_remaining', 'is_live', 'obj_offset'}}
     for slot in slots:
         item = {key: slot[key] for key in ('id', 'kind', 'width', 'signed')}
+        root = slot.get('root', {}) if slot['kind'] != 'global' else {'kind': 'global'}
+        kind = root.get('kind')
+        if kind in ('reg', 'stack', 'global', 'alloc_site'):
+            anchor = {'kind': kind}
+            if kind == 'reg' and root.get('reg') in REGISTER_TO_VAR:
+                anchor['reg'] = root['reg']
+            elif kind == 'stack' and type(root.get('offset')) is int:
+                anchor['offset'] = root['offset']
+            elif kind == 'alloc_site' and root.get('selection') == 'last':
+                anchor['selection'] = 'last'
+                site = root.get('site_pc')
+                if type(site) is int and 0 <= site < 1 << 64:
+                    anchor['site_pc'] = hex(site)
+                elif isinstance(site, str) and re.fullmatch(r'0x[0-9a-fA-F]{1,16}', site):
+                    anchor['site_pc'] = hex(int(site, 16))
+            item['anchor'] = anchor
+        item['deref_offsets'] = slot.get('offsets', [])
         label = slot.get('label')
         if (isinstance(label, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,47}', label)
                 and not re.search(r'(?:[0-9a-fA-F]{12}|[0-9]{8}|0[xX][0-9a-fA-F]+)', label)):

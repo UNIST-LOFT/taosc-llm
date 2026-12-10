@@ -175,7 +175,8 @@ def _review_prompt(context: SynthesisContext, result: dict, round_result: dict,
             "or functional equivalence. Empty or all-unknown evidence is not successful target removal. "
             "Review cannot change the frozen verdict or final-verification boundary. "
             f"Review budget: one model response, zero tool calls, {provider.timeout_seconds} seconds, "
-            f"{review_max_tokens(provider)} output tokens, {provider.context_window} context tokens.\n"
+            f"{review_max_tokens(provider)} combined reasoning/output tokens, {provider.context_window} context tokens. "
+            "The visible review remains limited to 600 words and eight bullets.\n"
             "Final host result:\n" + canonical(outcome).decode())
 
 

@@ -159,6 +159,10 @@ class Journal:
         self._poisoned = False
         self._seq = 0
         self._chain = ""
+        # Names are content addresses, not filesystem generations. Reuse only
+        # the extracted graph; every traversal still opens and hashes all bytes.
+        # No report objects or caller-owned mutable values are retained here.
+        self._dependency_graph: dict[str, tuple[str, ...]] = {}
 
     def _keep(self, fd: int) -> int:
         self._fds.append(fd)
@@ -523,32 +527,74 @@ class Journal:
         owned_prefix = str(self.directory / "payloads") + "/"
         self._visit_references(value, seen, owned_prefix)
 
+    def _dependencies(self, node: dict | list, owned_prefix: str) -> tuple[str, ...]:
+        names = {}
+        pending = [node]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, dict):
+                path = node.get("path")
+                if isinstance(path, str):
+                    if path.startswith(owned_prefix):
+                        # Owned captures use absolute paths in case records.
+                        path = "payloads/" + path[len(owned_prefix):]
+                    if path.startswith("payloads/"):
+                        # Validate every occurrence, including already seen
+                        # names with a conflicting claimed digest.
+                        names[self._reference(path, node.get("sha256"))] = None
+                children = node.values()
+            else:
+                children = node
+            pending.extend(child for child in children if isinstance(child, (dict, list)))
+        return tuple(names)
+
+    def _verify_payload(self, name: str, digest: str, *, recovered: _RecoveryFiles | None = None) -> None:
+        """Hash a leaf or previously decoded graph without allocating its body."""
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._payloads)
+            try:
+                info = os.fstat(fd)
+                _immutable(info)
+                checksum = hashlib.sha256()
+                while chunk := os.read(fd, 1024 * 1024):
+                    checksum.update(chunk)
+                if checksum.hexdigest() != digest:
+                    raise JournalError("payload checksum mismatch")
+                if recovered is not None:
+                    os.fsync(fd)
+                    recovered[name] = info, digest
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            raise JournalError("missing or unsafe journal payload") from exc
+
+    def _payload_dependencies(self, name: str, *, recovered: _RecoveryFiles | None,
+                              owned_prefix: str) -> tuple[str, ...]:
+        digest = name[:64]
+        if name.endswith(".json") and name not in self._dependency_graph:
+            raw = self._load_bytes(name, digest, recovered=recovered)
+            # Duplicate-key/constant validation happens before graph reuse is
+            # possible. A later byte edit must pass the same full SHA-256 first.
+            dependencies = self._dependencies(_decode(raw), owned_prefix)
+            self._dependency_graph[name] = dependencies
+            return dependencies
+        self._verify_payload(name, digest, recovered=recovered)
+        return self._dependency_graph.get(name, ())
+
     def _visit_references(self, node: dict | list, seen: set[str] | _RecoveryFiles,
                           owned_prefix: str) -> None:
-        if isinstance(node, dict):
-            path = node.get("path")
-            if isinstance(path, str):
-                if path.startswith(owned_prefix):
-                    # Owned captures use absolute paths in case records.
-                    path = "payloads/" + path[len(owned_prefix):]
-                if path.startswith("payloads/"):
-                    digest = node.get("sha256")
-                    name = self._reference(path, digest)
-                    if name not in seen:
-                        if isinstance(seen, set):
-                            seen.add(name)
-                            recovered = None
-                        else:
-                            recovered = seen
-                        raw = self._load_bytes(name, digest, recovered=recovered)
-                        if name.endswith(".json"):
-                            self._visit_references(_decode(raw), seen, owned_prefix)
-            children = node.values()
-        else:
-            children = node
-        for child in children:
-            if isinstance(child, (dict, list)):
-                self._visit_references(child, seen, owned_prefix)
+        pending = list(self._dependencies(node, owned_prefix))
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            if isinstance(seen, set):
+                seen.add(name)
+                recovered = None
+            else:
+                recovered = seen
+            pending.extend(self._payload_dependencies(name, recovered=recovered,
+                                                       owned_prefix=owned_prefix))
 
     def store(self, value: dict) -> dict:
         if not isinstance(value, dict):

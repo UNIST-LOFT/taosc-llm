@@ -689,6 +689,86 @@ def test_resume_rejects_changes_after_dependency_sync(tmp_path, monkeypatch, dam
     assert len(segments(directory)) == 1
 
 
+def test_checkpoint_graph_reuses_only_decoding_and_keeps_all_dependency_hashes(tmp_path, monkeypatch):
+    directory = tmp_path / "search"
+    with Journal(directory, IDENTITY) as journal:
+        capture = journal.store_bytes(b"ordered-vector", suffix=".brch")
+        report = {"cases": [{"capture": capture, "branches": [0, 1, 0],
+                              "outcome": "normal"}]}
+        result = journal.store(report)
+        state = journal.store({"pending": [{"evaluation": result}] * 3,
+                               "clauses": [{"introduction": result}], "best_result": result})
+        decoded, authenticated = [], []
+        decode, dependencies = module._decode, journal._payload_dependencies
+
+        def track_decode(raw):
+            decoded.append(raw)
+            return decode(raw)
+
+        def track_dependency(name, **kwargs):
+            authenticated.append(name)
+            return dependencies(name, **kwargs)
+
+        monkeypatch.setattr(module, "_decode", track_decode)
+        monkeypatch.setattr(journal, "_payload_dependencies", track_dependency)
+        for _ in range(3):
+            authenticated.clear()
+            journal.append("checkpoint", {"state": state})
+            assert set(authenticated) == {ref["path"].split("/")[-1]
+                                           for ref in (state, result, capture)}
+            assert len(authenticated) == 3
+        assert decoded.count(canonical(report)) == 1
+        assert journal.load(result) == report
+
+
+@pytest.mark.parametrize("target", ["report", "manifest", "capture"])
+@pytest.mark.parametrize("operation", ["append", "load", "resume"])
+def test_warm_graph_rejects_same_size_same_mtime_transitive_edits(tmp_path, target, operation):
+    directory = tmp_path / "search"
+    with Journal(directory, IDENTITY) as journal:
+        capture = journal.store_bytes(b"vector0", suffix=".brch")
+        manifest = journal.store({"capture": capture, "label": "normal"})
+        report = journal.store({"manifest": manifest, "outcome": "normal"})
+        state = journal.store({"pending": [{"evaluation": report}]})
+        journal.append("checkpoint", {"state": state})
+        journal.append("checkpoint", {"state": state})
+        path = directory / {"report": report, "manifest": manifest, "capture": capture}[target]["path"]
+        before = path.stat()
+        raw = path.read_bytes()
+        changed = raw.replace(b"vector0", b"vector1") if target == "capture" else raw.replace(b"normal", b"target")
+        assert changed != raw and len(changed) == len(raw)
+        replace_bytes(path, changed)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert path.stat().st_mtime_ns == before.st_mtime_ns
+        if operation != "resume":
+            events = list(journal.events)
+            with pytest.raises(JournalError, match="checksum"):
+                if operation == "append":
+                    journal.append("commit", {"state": state})
+                else:
+                    journal.load(state)
+            assert journal.events == events
+    if operation == "resume":
+        old = snapshot(directory)
+        with pytest.raises(JournalError, match="checksum"):
+            with Journal(directory, IDENTITY, resume=True):
+                pass
+        assert snapshot(directory) == old
+
+
+@pytest.mark.parametrize("raw", [b'{"cases":[],"cases":[]}', b'{"cases":[{"x":1,"x":2}]}',
+                                b'{"value":NaN}'])
+def test_dependency_graph_cannot_bypass_strict_json_validation(tmp_path, raw):
+    with Journal(tmp_path / "search", IDENTITY) as journal:
+        valid = journal.store({"cases": []})
+        journal.append("checkpoint", {"result": valid})
+        malformed = journal.store_bytes(raw, suffix=".json")
+        for _ in range(2):
+            with pytest.raises(JournalError, match="duplicate JSON key|invalid JSON constant"):
+                journal.append("commit", {"result": malformed})
+        assert len(journal.events) == 1
+
+
 def test_load_after_resume_reauthenticates_transitive_evidence(tmp_path):
     directory = tmp_path / "search"
     with Journal(directory, IDENTITY) as journal:

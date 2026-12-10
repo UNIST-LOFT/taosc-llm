@@ -371,7 +371,7 @@ def selected_contract(tmp_path, monkeypatch):
     (workdir / "trace/malloc.calls").write_bytes(b"allocator call fixture")
     (workdir / "trace/malloc.returns").write_bytes(b"allocator return fixture")
     (workdir / "evaluation.json").write_text(json.dumps({
-        "schema_version": 2, "acceptance_policy": "target-normal-v1", "status": "accepted",
+        "schema_version": 2, "acceptance_policy": "target-normal-v2", "status": "accepted",
         "observations": [{"id": 1, "scope": "target", "status": "repaired",
                           "candidate": {"outcome": "normal", "branches": [1]}},
                          {"id": 2, "scope": "other-crash", "status": "unavailable",
@@ -389,8 +389,9 @@ def selected_contract(tmp_path, monkeypatch):
     artifacts = {str(path.relative_to(workdir)): reference(path)
                  for path in workdir.rglob("*") if path.is_file()
                  and path.relative_to(workdir).parts[0] not in ("out", "trials")}
-    selection = {"schema_version": 4, "kind": "single-first-selection", "status": "selected",
-                 "acceptance_policy": "target-normal-v1",
+    selection = {"schema_version": 5, "kind": "single-first-selection", "status": "selected",
+                 "normal_controls": 0,
+                 "acceptance_policy": "target-normal-v2",
                  "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
                  "patch_location": "0x401000", "patch_destination": "0x401010",
                  "concrete_run": "out/br-gen-con", "artifacts": artifacts,

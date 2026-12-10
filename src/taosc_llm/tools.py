@@ -50,17 +50,19 @@ def tool_definitions():
           "site": choice(("patch", "destination")), "window": obj({
               "address": {"type": "string", "minLength": 1, "maxLength": 20},
               "before": {"type": "integer", "minimum": 0, "maximum": 100},
-              "after": {"type": "integer", "minimum": 0, "maximum": 100}}, ("address",)),
+              "after": {"type": "integer", "minimum": 0, "maximum": 100,
+                        "description": "Decoded instructions after address, at most 100 (window.after <= 100)."}}, ("address",)),
           "cursor": cursor}, ["procedure_id", "view"]),
-        ("list_cases", "Up to three target-crash and three normal examples, not an exhaustive listing. Candidate-outcome/activation filters and candidate_outcome similarity require a returned result_id. baseline_outcome means the same-case neutral p0 outcome, not original POC. same_as uses explicit known features and excludes its reference case.",
+        ("list_cases", "Search at most 64 domain-scoped cases per call; up to three target-crash and three normal examples from that window. Follow next_cursor with unchanged arguments to search remaining cases, even when this window has no matches. Candidate-outcome/activation filters and candidate_outcome similarity require a returned result_id. baseline_outcome means the same-case neutral p0 outcome, not original POC. same_as uses explicit known features and excludes its reference case.",
          {"domain": choice(("system", "function", "all")), "result_id": identifier,
-          "filters": filters, "same_as": same_as}, []),
-        ("get_case", "Inspect captured registers and up to 16 distinguishing observation values plus non-OK statuses. include_all_obs=true returns every bound slot on each existing state page; state_id reads captured stack bytes.",
+          "filters": filters, "same_as": same_as, "cursor": cursor}, []),
+        ("get_case", "Inspect at most three captured hits per page. hit_index starts at a zero-based hit; tail=true selects the final page. tail=false is no tail and may accompany hit_index or state_id; true cannot. Repeat all query arguments unchanged for cursors, including include_all_obs. include_all_obs=true returns every bound slot; state_id reads captured stack bytes. Without result_id, reads authenticated neutral p0 captures, never original registers.",
          {"case_id": identifier, "result_id": identifier, "state_id": identifier, "cursor": cursor,
-          "include_all_obs": {"type": "boolean"}}, ["case_id"]),
+          "hit_index": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+          "tail": {"type": "boolean"}, "include_all_obs": {"type": "boolean"}}, ["case_id"]),
         ("evaluate_predicate", "Check existing captures only; return missed target crashes and regressions. Does not execute.",
          {"predicate": predicate}, ["predicate"]),
-        ("test_candidate", "Host evaluation, including execution when needed; return missed target crashes and regressions.",
+        ("test_candidate", "Host evaluation, including execution when needed; return missed target crashes and regressions. Avoid resubmitting an unchanged incumbent: use get_candidate_result with its result_id. Concrete observations reuse only authenticated full-vector-equivalent cache entries; retained function replay runs again and unavailable cases may execute again.",
          {"predicate": predicate}, ["predicate"]),
         ("get_candidate_result", "Retrieve concise failure feedback for a returned result.",
          {"result_id": identifier}, ["result_id"]),
@@ -111,12 +113,15 @@ def _offset(context, scope, cursor):
     if record is None:
         raise ToolError("invalid_cursor", "cursor was not issued in this context")
     if record[0] != canonical(scope):
-        raise ToolError("invalid_cursor", "cursor belongs to another query")
+        raise ToolError("invalid_cursor", "cursor belongs to another query; repeat all query arguments unchanged "
+                        "(case_id, result_id, state_id, include_all_obs, hit_index, tail for get_case; "
+                        "domain, result_id, filters, same_as for list_cases; "
+                        "procedure_id, view, site, window, facet, address for analysis), or omit cursor to start a new query")
     return record[1]
 
 
-def _page(context, scope, records, cursor):
-    offset = _offset(context, scope, cursor)
+def _page(context, scope, records, cursor, *, start=0):
+    offset = _offset(context, scope, cursor) if cursor is not None else start
     if offset >= len(records) and offset:
         raise ToolError("invalid_cursor", "cursor outside result")
     end = min(offset + STATE_PAGE_SIZE, len(records))
@@ -144,19 +149,53 @@ def _known_result(context, result_id):
 
 
 def _case_examples(context, dataset, args, *, check=None):
-    from .cases import case_records, select_cases
+    from .cases import DISCOVERY_LIMIT, case_records, select_cases
     from .presentation import sample_cases
     evaluation = _known_result(context, args["result_id"]) if args.get("result_id") else None
+    filters, same_as = args.get('filters', {}), args.get('same_as')
+    domain = args.get('domain', 'all')
+    query = {'kind': 'case-search', 'domain': domain, 'result_id': args.get('result_id'),
+             'filters': filters, 'same_as': same_as}
+    offset = _offset(context, query, args.get('cursor'))
     if evaluation is None:
-        candidate_filters = set(args.get("filters", {})) & {"candidate_outcome", "activation"}
-        candidate_similarity = "candidate_outcome" in args.get("same_as", {}).get("features", [])
-        if candidate_filters or candidate_similarity:
-            raise ToolError("invalid_arguments", "candidate_outcome and activation require result_id; "
+        candidate_filters = set(filters) & {"candidate_outcome", "activation"}
+        candidate_similarity = "candidate_outcome" in (same_as or {}).get('features', [])
+        divergence = filters.get('register', {}).get('hit') == 'first_divergence'
+        if candidate_filters or candidate_similarity or divergence:
+            raise ToolError("invalid_arguments", "candidate_outcome, activation and first_divergence require result_id; "
                             "call evaluate_predicate or test_candidate, then use its returned result_id")
     try:
-        population = case_records(dataset, evaluation)
-        records = select_cases(dataset, population, args.get("domain", "all"),
-                               args.get("filters", {}), args.get("same_as"))
+        # Apply cheap scope restrictions before opening any warm-cache records.
+        if evaluation is None:
+            entries = dataset.cases(domain)
+            if 'mutation' in filters:
+                entries = [case for case in entries if case['domain'] == 'function']
+        else:
+            entries = [item for item in evaluation.get('cases', [])
+                       if domain == 'all' or item['case_id'].startswith(domain + ':')]
+        # Frozen inventory/result order is deterministic without a corpus sort.
+        if offset and offset >= len(entries):
+            raise ToolError('invalid_cursor', 'cursor outside case search')
+        end = min(offset + DISCOVERY_LIMIT, len(entries))
+        window = entries[offset:end]
+        cache = context.cache_dir or context.run_dir / 'cache'
+        population = case_records(dataset, None if evaluation is None else {**evaluation, 'cases': window},
+                                  cases=window if evaluation is None else None, cache_dir=cache, check=check, refresh=True)
+        if same_as and not any(record['report']['case_id'] == same_as['case_id'] for record in population):
+            if evaluation is None:
+                try:
+                    reference = dataset.case(same_as['case_id'])
+                except ValueError:
+                    raise KeyError('similarity case is outside this population') from None
+                population.extend(case_records(dataset, cases=[reference], cache_dir=cache, check=check))
+            else:
+                reference = next((item for item in evaluation.get('cases', [])
+                                  if item['case_id'] == same_as['case_id']), None)
+                if reference is None:
+                    raise KeyError('similarity case is outside this result')
+                population.extend(case_records(dataset, {**evaluation, 'cases': [reference]},
+                                               cache_dir=cache, check=check, refresh=True))
+        records = select_cases(dataset, population, domain, filters, same_as)
     except KeyError as error:
         raise ToolError("out_of_scope", str(error)) from None
     except ValueError as error:
@@ -166,6 +205,21 @@ def _case_examples(context, dataset, args, *, check=None):
     for examples in result.values():
         for example in examples:
             context._evidence_ids.add(example["case_id"])
+    result['search'] = {'offset': offset, 'examined': len(window), 'total': len(entries),
+                        'complete': end == len(entries)}
+    if end < len(entries):
+        result['next_cursor'] = _cursor(context, query, end)
+    if evaluation is None and set(filters) & {'baseline_outcome', 'register'}:
+        from .cases import _states
+        scoped = [record for record in population if domain in ('all', record['report']['domain'])]
+        missing = sum((record['report']['neutral_baseline']['outcome'] == 'unknown'
+                       if 'baseline_outcome' in filters else False)
+                      or ('register' in filters and not _states(dataset, record)) for record in scoped)
+        if missing:
+            result['note'] = (f'{missing} examined cases lack the authenticated neutral p0 outcome or captured hits '
+                              'required by these filters. Original outcomes do not supply neutral registers. '
+                              'Read-only retrieval never executes; warm the current dataset/cache under host policy '
+                              'or use a returned result_id. Unavailable evidence does not match.')
     return result
 
 
@@ -187,6 +241,7 @@ def _resolve_case(dataset, case_id):
 def _case_detail(context, dataset, args, *, check=None):
     from binradar import binradar_taosc_predicates as predicates
     from .evaluation import _snapshots
+    from .cases import _capture, _neutral_record, _original_case
     from .evidence import project_case
     from .presentation import compact_case
     case = _resolve_case(dataset, args["case_id"])
@@ -197,41 +252,66 @@ def _case_detail(context, dataset, args, *, check=None):
         evaluated = next((item for item in evaluation.get("cases", []) if item["case_id"] == case["id"]), None)
         if evaluated is None:
             raise ToolError("out_of_scope", "case is not in that result")
-    elif context._poc and case["id"] == (context._poc.get("case") or {}).get("id"):
-        case = {**case, "capture": (context._poc.get("neutral") or {}).get("capture"),
-                "observation": context._poc.get("original", {}).get("outcome") or case.get("observation", {})}
-    report = (evaluated.get("report") if evaluated else None) or project_case(
-        dataset, case, evaluated, descriptor=evaluation.get("descriptor"), predicate=evaluation.get("predicate"))
+    neutral_record = None if result_id else _neutral_record(
+        dataset, case, context.cache_dir or context.run_dir / 'cache', check=check)
+    if result_id:
+        case = _original_case(dataset, case, context.cache_dir or context.run_dir / 'cache')
+    report = (neutral_record['report'] if neutral_record is not None else project_case(
+        dataset, case, evaluated, descriptor=evaluation.get("descriptor"), predicate=evaluation.get("predicate")))
     result = {"case": compact_case(dataset, report, predicate=evaluation.get("predicate"))}
-    capture = (evaluated if evaluated is not None else case).get("capture")
+    capture = _capture(neutral_record) if neutral_record is not None else evaluated.get('capture')
     scope = case["id"] + ":" + (result_id or "neutral")
     include_all = args.get('include_all_obs', False)
-    state_scope = 'states:' + scope + ':all_obs:' + str(include_all)
     state_id = args.get("state_id")
-    if capture is None or capture.get("complete") is not True or (result_id and report["activation"]["status"] == "unknown"):
+    if ('hit_index' in args and args.get('tail', False)) or (state_id is not None and ('hit_index' in args or args.get('tail', False))):
+        raise ToolError('invalid_arguments', 'hit_index, tail and state_id are mutually exclusive')
+    query_scope = {'case_id': case['id'], 'result_id': result_id, 'state_id': state_id,
+                   'include_all_obs': include_all, 'hit_index': args.get('hit_index'), 'tail': args.get('tail', False)}
+    state_scope = {'kind': 'states', **query_scope}
+    if (capture is None or capture.get("complete") is not True
+            or (result_id and report["activation"]["status"] == "unknown")
+            or (not result_id and not report['neutral_baseline']['compatible_control'])):
         if state_id is not None:
             raise ToolError("out_of_scope", "state is not captured for this observation")
         if args.get("cursor") is not None:
             _offset(context, state_scope, args["cursor"])
             raise ToolError("invalid_cursor", "no state continuation")
-        result["note"] = "No captured registers for this observation."
+        result["note"] = ("No authenticated captured registers for this observation. Without result_id, retrieval "
+                          "requires a complete neutral p0 capture in the prepared evidence or current warm cache; "
+                          "original outcomes are not register captures. Read-only retrieval does not execute.")
         return result
     try:
         states = _snapshots(dataset, capture)
     except (ValueError, OSError, KeyError, TypeError):
         raise ToolError("not_available", "capture failed validation") from None
     result["basis"] = "candidate_capture" if result_id else "neutral_capture"
-    from .cases import case_records, _prepare_observations, _project_observations
+    from .cases import CONTRAST_LIMIT, case_records, _prepare_observations, _project_observations
     selected = ()
     if dataset.observation_binding()['count']:
-        records = case_records(dataset, evaluation if result_id else None)
-        record = {'case': case, 'evaluated': evaluated, 'report': report, 'states': states}
-        records = [item for item in records if item['report']['case_id'] != case['id']]
+        # Presentation contrasts are optional and bounded to examples already
+        # shown in this context, resolved anew; their old context reports never
+        # authenticate a case, neutral outcome or capture.
+        contrast_cases = []
+        if not include_all:
+            ids = {example['case_id'] for group in context.projection.get('examples', {}).values()
+                   for example in group if example['case_id'] != case['id']}
+            result_cases = {item['case_id'] for item in evaluation.get('cases', [])}
+            for case_id in sorted(ids):
+                if not case_id.startswith(case['domain'] + ':') or (result_id and case_id not in result_cases):
+                    continue
+                contrast_cases.append(_resolve_case(dataset, case_id))
+                if len(contrast_cases) == CONTRAST_LIMIT:
+                    break
+        records = case_records(dataset, evaluation if result_id else None, cases=contrast_cases,
+                               cache_dir=context.cache_dir or context.run_dir / 'cache', check=check, refresh=True)
+        record = {**(neutral_record or {}), 'case': case, 'evaluated': evaluated, 'report': report, 'states': states}
         records.append(record)
         _prepare_observations(dataset, records, evaluation.get('predicate'), check=check)
         selected = record['_obs_slots']
         result['observation_view'] = {'total_slots': dataset.observation_binding()['count'],
-                                      'include_all_obs': include_all}
+                                      'include_all_obs': include_all,
+                                      'contrast_cases_examined': len(contrast_cases),
+                                      'ranking_scope': 'requested_case_and_fresh_displayed_examples'}
         if record.get('_obs_contrast'):
             result['observation_view']['same_register_contrast'] = record['_obs_contrast']
             context._evidence_ids.add(record['_obs_contrast']['case_id'])
@@ -252,7 +332,10 @@ def _case_detail(context, dataset, args, *, check=None):
         return value
 
     if state_id is None:
-        page = _page(context, state_scope, range(len(states)), args.get("cursor"))
+        start = max(0, len(states) - STATE_PAGE_SIZE) if args.get('tail') else args.get('hit_index', 0)
+        if 'hit_index' in args and start >= len(states):
+            raise ToolError('invalid_arguments', 'hit_index is outside the authenticated captured hits')
+        page = _page(context, state_scope, range(len(states)), args.get("cursor"), start=start)
         page["items"] = [project(index) for index in page["items"]]
         result["states"] = page
         return result
@@ -264,14 +347,15 @@ def _case_detail(context, dataset, args, *, check=None):
         raise ToolError("out_of_scope", "state does not belong to this observation")
     state = states[index]
     stack = state.stack if state.is_CWE805 else b""
-    offset = _offset(context, "stack:" + state_id, args.get("cursor"))
+    stack_scope = {'kind': 'stack', **query_scope}
+    offset = _offset(context, stack_scope, args.get("cursor"))
     if offset >= len(stack) and offset:
         raise ToolError("invalid_cursor", "cursor outside captured stack")
     end = min(offset + 4096, len(stack))
     result["state"] = project(index)
     result["stack"] = {"hex": stack[offset:end].hex(), "byte_offset": offset, "total_bytes": len(stack)}
     if end < len(stack):
-        result["stack"]["next_cursor"] = _cursor(context, "stack:" + state_id, end)
+        result["stack"]["next_cursor"] = _cursor(context, stack_scope, end)
     return result
 
 
@@ -349,6 +433,9 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 from .evaluation import evaluate_dataset
                 candidate = _candidate(dataset, args["predicate"],
                                        observation_count=dataset.observation_binding()["count"])
+                repeated = name == 'test_candidate' and any(
+                    item.get('predicate') == candidate.expression and item.get('evaluation_mode') == 'host'
+                    for item in context._results.values())
                 evaluation = evaluate_dataset(dataset, candidate.expression, workers=context.workers,
                     execute=name == "test_candidate", cache_dir=context.cache_dir or context.run_dir / "cache",
                     replay_socket=context.replay_socket if name == "test_candidate" else None,
@@ -358,6 +445,11 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 result_id = context.reference(digest(canonical(evaluation)), kind="r")
                 context._results[result_id] = evaluation
                 result = _result(context, dataset, result_id, check=operation_check)
+                if repeated:
+                    result['warning'] = ('This predicate was already evaluated. Use get_candidate_result with its '
+                                         'result_id for unchanged incumbents. This call followed host execution policy: '
+                                         'only authenticated full-vector-equivalent concrete captures are reused; '
+                                         'retained function replay runs again and unavailable cases may execute again.')
         return {**base, "ok": True, **result}
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}

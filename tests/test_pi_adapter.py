@@ -90,7 +90,7 @@ globalThis.fetch = async (input, init) => {
   count++;
   const reviewing = JSON.stringify(body.messages.at(-1)).includes('Host review phase:');
   if (!reviewing) synthesisMaxTokens ??= body.max_tokens;
-  if (body.max_tokens !== (reviewing ? Math.min(synthesisMaxTokens, 4096) : synthesisMaxTokens)) {
+  if (body.max_tokens !== (reviewing ? Math.min(synthesisMaxTokens, 16384) : synthesisMaxTokens)) {
     throw Error('wrong synthesis/review HTTP output budget');
   }
   if (reviewing) {
@@ -106,10 +106,16 @@ globalThis.fetch = async (input, init) => {
     }
     const delta = mode === 'feedback-tool' ? {role:'assistant',tool_calls:[{index:0,id:'forbidden',type:'function',
       function:{name:'get_patch_context',arguments:'{}'}}]} : {role:'assistant',content:'# Session review\n\nEvidence was bounded; activation is distinct from outcome.'};
+    const longReasoning = mode === 'feedback-long-reasoning';
+    if (longReasoning) {
+      delta.reasoning_content = 'Private review reasoning. '.repeat(2048);
+      if (body.max_tokens < 8192) delete delta.content;
+    }
     const event = {id:'review',object:'chat.completion.chunk',created:1,model:body.model,
       choices:[{index:0,delta,finish_reason:null}]};
-    const end = {...event,choices:[{index:0,delta:{},finish_reason:mode === 'feedback-tool' ? 'tool_calls' : 'stop'}],
-      usage:{prompt_tokens:11,completion_tokens:7,total_tokens:18}};
+    const end = {...event,choices:[{index:0,delta:{},finish_reason:mode === 'feedback-tool' ? 'tool_calls'
+      : longReasoning && body.max_tokens < 8192 ? 'length' : 'stop'}],
+      usage:{prompt_tokens:11,completion_tokens:longReasoning ? 8192 : 7,total_tokens:longReasoning ? 8203 : 18}};
     return new Response('data: '+JSON.stringify(event)+'\n\ndata: '+JSON.stringify(end)+'\n\ndata: [DONE]\n\n',
       {headers:{'content-type':'text/event-stream'}});
   }
@@ -828,7 +834,7 @@ def test_pi_unfinished_transport_remains_unsettled(adapter_context, tmp_path, mo
     assert result["remote_settled"] is False
 
 
-@pytest.mark.parametrize("max_tokens", [1024, 4096, 65536])
+@pytest.mark.parametrize("max_tokens", [1024, 16384, 65536])
 def test_feedback_uses_original_session_and_separate_accounting(adapter_context, tmp_path, max_tokens):
     callbacks = []
 
@@ -841,7 +847,7 @@ def test_feedback_uses_original_session_and_separate_accounting(adapter_context,
     result, _ = operation(adapter_context, tmp_path, "tools", on_complete=host_outcome, max_tokens=max_tokens)
     frames = [record["frame"] for record in native_records(tmp_path / "turn.jsonl")]
     assert next(frame for frame in frames if frame["type"] == "start_turn")["provider"]["max_tokens"] == max_tokens
-    assert next(frame for frame in frames if frame["type"] == "host_outcome")["review_max_tokens"] == min(max_tokens, 4096)
+    assert next(frame for frame in frames if frame["type"] == "host_outcome")["review_max_tokens"] == min(max_tokens, 16384)
     assert result["provider_metadata"]["max_tokens"] == max_tokens
     assert len(callbacks) == 1
     assert result["type"] == "turn_complete" and result["request_count"] == 3
@@ -856,6 +862,22 @@ def test_feedback_uses_original_session_and_separate_accounting(adapter_context,
     assert "Synthesis phase:" in serialized and "max_tool_calls" in serialized
     assert "get_patch_context" in serialized and "evaluate_predicate" in serialized
     assert len([record for record in records if record["type"] == "session"]) == 1
+
+
+def test_review_allows_long_reasoning_before_short_visible_output(adapter_context, tmp_path):
+    async def finish(proposal):
+        return FinalReview('Host review phase: final result is frozen. At most 600 words and eight bullets; no tools.')
+
+    result, _ = operation(adapter_context, tmp_path, 'feedback-long-reasoning', on_complete=finish,
+                          max_tokens=65536, reasoning_effort='high')
+    assert result['type'] == 'turn_complete' and result['request_count'] == 3
+    assert result['usage']['totalTokens'] == 54
+    review = result['session_feedback']
+    assert review['type'] == 'feedback_complete' and review['tool_calls'] == 0
+    assert review['usage']['output'] == 8192
+    assert review['final_text'].startswith('# Session review')
+    assert len(review['final_text'].split()) <= 600
+    assert 'Private review reasoning.' in json.dumps(native_records(tmp_path / 'turn.pi.jsonl'))
 
 
 def test_nonfinal_round_releases_original_session_without_review(adapter_context, tmp_path):

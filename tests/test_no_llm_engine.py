@@ -1607,13 +1607,13 @@ def test_nonrevision_evaluations_do_not_grow_referenced_checkpoint_work(
     with Journal(output, identity) as journal:
         backend = PayloadExecution(journal, limits)
         engine = SearchEngine(backend)
-        reads, load_bytes = [], journal._load_bytes
+        reads, payload_dependencies = [], journal._payload_dependencies
 
-        def counted_load(name, digest, *, recovered=None):
+        def counted_load(name, *, recovered, owned_prefix):
             reads.append(name)
-            return load_bytes(name, digest, recovered=recovered)
+            return payload_dependencies(name, recovered=recovered, owned_prefix=owned_prefix)
 
-        monkeypatch.setattr(journal, "_load_bytes", counted_load)
+        monkeypatch.setattr(journal, "_payload_dependencies", counted_load)
         references = []
         for index in range(evaluations):
             references.append(engine._run(((f"rax == {100 + index}",),)).reference)
@@ -1640,6 +1640,95 @@ def test_nonrevision_evaluations_do_not_grow_referenced_checkpoint_work(
         assert engine.space.predict((("rax < 0",),)) == expected
         assert len(engine.state["processed_evaluations"]) == evaluations
         assert engine.state["prediction_history"] == []
+
+
+@pytest.mark.parametrize("boundary", ["before-evaluation", "after-evaluation", "before-commit",
+                                      "after-commit", "after-rotation"])
+def test_coalesced_checkpoints_recover_exact_work_and_commit_order(
+        tmp_path, finite_grammar, monkeypatch, boundary):
+    finite_grammar("rax == 1", "rbx == 1", "rcx == 1")
+    limits = SearchLimits(max_evaluations=12, max_atoms=3, max_factors=1, beam_width=3)
+    with Journal(tmp_path / "continuous", {"case": "continuous-coalesced"}) as journal:
+        backend = PartitionExecution(journal, limits)
+        expected = SearchEngine(backend).run()
+        expected_requests = list(backend.requests)
+        checkpoints = [event for event in journal.events if event["kind"] in ("checkpoint", "commit")]
+        # One counted-attempt checkpoint, at most one ownership commit per
+        # evaluation, and a final stop. No queue/start/rotation-only fanout.
+        assert len(checkpoints) <= 2 * backend.evaluations + 1
+
+    class PowerLoss(BaseException):
+        pass
+
+    directory, identity = tmp_path / "crashed", {"case": "coalesced-crash"}
+    with Journal(directory, identity) as journal:
+        backend = PartitionExecution(journal, limits)
+        engine = SearchEngine(backend)
+        if boundary in ("before-evaluation", "after-evaluation"):
+            original = backend.evaluate
+
+            def crash(source):
+                if boundary == "after-evaluation":
+                    original(source)
+                raise PowerLoss
+
+            owner, name = backend, "evaluate"
+        elif boundary == "before-commit":
+            original = engine._commit_introduction
+
+            def crash(*args):
+                original(*args)
+                raise PowerLoss
+
+            owner, name = engine, "_commit_introduction"
+        elif boundary == "after-rotation":
+            original = engine._rotate
+
+            def crash():
+                result = original()
+                if any(event["kind"] == "commit" for event in journal.events):
+                    raise PowerLoss
+                return result
+
+            owner, name = engine, "_rotate"
+        else:
+            original = journal.append
+
+            def crash(kind, data):
+                record = original(kind, data)
+                if kind == "commit":
+                    raise PowerLoss
+                return record
+
+            owner, name = journal, "append"
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, crash)
+            with pytest.raises(PowerLoss):
+                engine.run()
+        previous_requests = list(backend.requests)
+        state_event = next(event for event in reversed(journal.events)
+                           if event["kind"] in ("checkpoint", "commit"))
+        durable = journal.load(state_event["data"]["state"])
+        if boundary not in ("after-commit", "after-rotation"):
+            assert state_event["kind"] == "checkpoint"
+            assert durable["draft"]["attempt"] is not None
+            assert durable["work_counts"]["introduce"] >= 1
+        else:
+            assert state_event["kind"] == "commit"
+            assert durable["rotation_pending"] is True
+            assert durable["clauses"]
+    prior = {path: path.read_bytes() for path in (directory / "segments").iterdir()}
+    with Journal(directory, identity, resume=True) as journal:
+        backend = PartitionExecution(journal, limits)
+        result = SearchEngine(backend).run()
+        for key in ("predicate", "program", "clauses", "score", "search_diagnostics", "budgets", "termination"):
+            assert result[key] == expected[key]
+        actual_requests = previous_requests + backend.requests
+        if boundary in ("after-evaluation", "before-commit"):
+            # The durable evaluation is replayed, not admitted/spent twice.
+            actual_requests.pop(len(previous_requests) - 1)
+        assert actual_requests == expected_requests
+    assert all(path.read_bytes() == raw for path, raw in prior.items())
 
 
 def sparse_membership_engine(journal, limits):

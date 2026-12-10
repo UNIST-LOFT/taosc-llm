@@ -58,7 +58,7 @@ end-to-end synthesis experiments. Supported modes are `--mode no-llm` (default),
 
 Start from a completed upstream init workdir (`X`) and original-only concrete
 corpus (`X/out/br-gen-con`), then run BinRadar's independent selector to publish
-a fresh `X-patch` workdir containing schema-4 `patch-selection.json`:
+a fresh `X-patch` workdir containing schema-5 `patch-selection.json` (`target-normal-v2`):
 
 ```sh
 guix shell taosc -- \
@@ -70,7 +70,13 @@ When `taosc-llm-run` is pointed at `X-patch`:
 - **Selected Single**: skips dataset/cache/synthesis and runs ordinary BinRadar setup + `FINAL` verification in fresh attempt-local scratch. Only a completed `FINAL` with full concrete and mutation verdicts sets `verified=true`.
 - **Selected ERM**: automatically reuses the authenticated concrete corpus from `patch-selection.json` without mutating `X-patch`, and proceeds to observation import/planning, caching, and predicate synthesis.
 
-Existing compatible schema-4 `workdir-0.3.0-alpha.1-init-patch` directories work unchanged.
+Normal controls must remain normal without any fired repair branch, including
+for `Single CWE-617`; libc/native abort-PC equality is not required.
+`normal_controls=0` is explicit, not normal-preservation or abort-only proof.
+Schema-4/v1 **ERM** directories remain usable after full source/corpus/artifact
+and original/trial evidence authentication, without rewriting saved metadata.
+Schema-4 Singles require fresh selection into a new output. The read-only
+collector also reports schemas 2/3 without conferring execution admission.
 
 ### Extended observations after selection
 

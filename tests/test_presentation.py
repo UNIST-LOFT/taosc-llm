@@ -342,6 +342,31 @@ def test_authenticated_candidate_registers_do_not_use_prepared_state(dataset):
     assert 'registers' not in example and 'activation' not in example
 
 
+def test_observation_anchor_projection_preserves_structure_not_private_addresses(dataset, monkeypatch):
+    from taosc_llm.presentation import observation_inventory
+    slots = [
+        {'id': 0, 'kind': 'heap_meta', 'width': 8, 'signed': False, 'meta_op': 'obj_remaining',
+         'root': {'kind': 'reg', 'reg': 'rdx', 'offset': '/private/offset', 'site_pc': '0xdeadbeef'},
+         'offsets': [16]},
+        {'id': 1, 'kind': 'deref_chain', 'width': 4, 'signed': True,
+         'root': {'kind': 'stack', 'offset': 24, 'rva': '0xdeadbeef'}, 'offsets': [-8, 32]},
+        {'id': 2, 'kind': 'heap_meta', 'width': 8, 'signed': False,
+         'root': {'kind': 'alloc_site', 'site_pc': '0x00001002', 'selection': 'last',
+                  'runtime_address': '0xdeadbeef', 'path': '/private/allocator'}, 'offsets': []},
+        {'id': 3, 'kind': 'deref_chain', 'width': 8, 'signed': False,
+         'root': {'kind': 'global', 'rva': '0xdeadbeef', 'reg': '/private/register'}, 'offsets': [8]},
+    ]
+    monkeypatch.setattr(dataset, 'observation_plan', lambda: {'slots': slots}, raising=False)
+    inventory = observation_inventory(dataset, [])
+    assert [item['anchor'] for item in inventory] == [
+        {'kind': 'reg', 'reg': 'rdx'}, {'kind': 'stack', 'offset': 24},
+        {'kind': 'alloc_site', 'selection': 'last', 'site_pc': '0x1002'}, {'kind': 'global'}]
+    assert [item['deref_offsets'] for item in inventory] == [[16], [-8, 32], [], [8]]
+    assert inventory[0]['meta_op'] == 'obj_remaining'
+    public = json.dumps(inventory)
+    assert '/private/' not in public and '0xdeadbeef' not in public and 'runtime_address' not in public
+
+
 def test_prepared_registers_have_neutral_not_original_basis(dataset):
     case = dataset.rows[0]
     case['capture'] = capture(dataset, values=(-1 & ((1 << 64) - 1),), branches=(0,))

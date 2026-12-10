@@ -529,13 +529,13 @@ def test_negative_jobs_is_usage_error():
     assert raised.value.code == 2
 
 
-def selected_single(root, *, schema_version=4, observations=None):
+def selected_single(root, *, schema_version=5, observations=None):
     root.mkdir(parents=True)
     (root / "fixture.brpatched").write_bytes(b"fixed selected artifact")
-    report = {"schema_version": 2 if schema_version == 4 else 1,
+    report = {"schema_version": 2 if schema_version >= 4 else 1,
               "status": "accepted", "observations": observations or []}
-    if schema_version == 4:
-        report["acceptance_policy"] = "target-normal-v1"
+    if schema_version >= 4:
+        report["acceptance_policy"] = "target-normal-v2" if schema_version == 5 else "target-normal-v1"
     save(root / "evaluation.json", report)
     (root / "patch-format").write_text("Single CWE-617")
     def reference(name):
@@ -545,8 +545,10 @@ def selected_single(root, *, schema_version=4, observations=None):
                 "patch_location": "0x401000", "patch_destination": "0x401010",
                 "evaluation": reference("evaluation.json"), "verified": False,
                 "binradar_verification": "not_run"}
-    if schema_version == 4:
-        selected["acceptance_policy"] = "target-normal-v1"
+    if schema_version >= 4:
+        selected["acceptance_policy"] = report["acceptance_policy"]
+    if schema_version == 5:
+        selected["normal_controls"] = 0
     selected["publication"] = {"kind": "single-patch", "status": "published",
                                "artifact": reference("fixture.brpatched"),
                                "verified": False, "binradar_verification": "not_run"}
@@ -554,7 +556,7 @@ def selected_single(root, *, schema_version=4, observations=None):
     return selected
 
 
-@pytest.mark.parametrize("schema_version", [2, 3, 4])
+@pytest.mark.parametrize("schema_version", [2, 3, 4, 5])
 @pytest.mark.parametrize("lifecycle,status,verified,final", [
     ("finished", "verified", True, True), ("finished", "rejected", False, True),
     ("finished", "unavailable", False, True), ("failed", "failed", False, False),

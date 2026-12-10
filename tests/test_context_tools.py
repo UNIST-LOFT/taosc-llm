@@ -373,7 +373,7 @@ def _observation_cache_bytes():
     return image
 
 
-def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False):
+def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False, alloc_sites=False):
     """Authenticated schema-3/BRCH-v3 evidence; no native/provider execution."""
     import struct
     dataset = make_dataset(tmp_path / 'dataset', concrete_run=None, cached=_observation_cache_bytes())
@@ -386,6 +386,13 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
     slots[1].update(label='a' * 64, slice_role='/private/untrusted-role', semantic_kind='/private/type')
     slots[61].update(label='captured_length', nullable_observed=False)
     slots[62]['nullable_observed'] = True
+    if alloc_sites:
+        for index, site in ((2, '0x00001002'), (3, 0x1004)):
+            slots[index] = {'id': index, 'kind': 'heap_meta', 'width': 8, 'signed': False,
+                            'meta_op': 'obj_size',
+                            'root': {'kind': 'alloc_site', 'site_pc': site, 'selection': 'last'}}
+        monkeypatch.setattr(observation_plan, '_allocator_routes',
+                            lambda *args, **kwargs: ([], [(0x1001, 0x1002, -1), (0x1003, 0x1004, -1)]))
     plan = {'schema_version': 1, 'analysis_status': 'ok',
             'artifact_orig_sha256': manifest['artifacts']['fixture.orig']['sha256'],
             'patch_location': '0x1000', 'slots': slots, 'cooccurrence_groups': [[61, 62]],
@@ -435,6 +442,37 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
     return prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'run')
 
 
+def test_static_alloc_anchors_are_distinct_frozen_analysis_query_addresses(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch, alloc_sites=True)
+    anchors = [context.projection['observation_slots'][index]['anchor'] for index in (2, 3)]
+    assert anchors == [{'kind': 'alloc_site', 'selection': 'last', 'site_pc': site}
+                       for site in ('0x1002', '0x1004')]
+    for anchor in anchors:
+        response = query(context, 'get_function_analysis', procedure_id='procedure:0x1000',
+                         view='instructions', window={'address': anchor['site_pc'], 'before': 0, 'after': 0})
+        assert response['ok'] and anchor['site_pc'] in json.dumps(response)
+
+
+def test_observation_case_detail_never_hydrates_the_whole_population(tmp_path, monkeypatch):
+    from taosc_llm import cases
+    context = observation_context(tmp_path, monkeypatch)
+    original = cases._neutral_record
+    hydrated = []
+    def observed(dataset, case, *args, **kwargs):
+        hydrated.append(case['id'])
+        return original(dataset, case, *args, **kwargs)
+    monkeypatch.setattr(cases, '_neutral_record', observed)
+    detail = query(context, 'get_case', case_id='function:1', include_all_obs=True)
+    assert detail['ok'] and hydrated == ['function:1']
+    assert len(detail['states']['items'][0]['observations']) == 64
+    assert detail['observation_view']['contrast_cases_examined'] == 0
+    hydrated.clear()
+    detail = query(context, 'get_case', case_id='function:1')
+    assert detail['ok'] and hydrated == ['function:1', 'function:0']
+    assert detail['observation_view']['contrast_cases_examined'] == 1
+    assert detail['observation_view']['same_register_contrast']['case_id'] == 'function:0'
+
+
 def test_bound_slot_inventory_and_distinguishing_benign_example(tmp_path, monkeypatch):
     context = observation_context(tmp_path, monkeypatch)
     inventory = context.projection['observation_slots']
@@ -445,6 +483,8 @@ def test_bound_slot_inventory_and_distinguishing_benign_example(tmp_path, monkey
     assert inventory[61]['capture_non_ok_observed'] is False
     assert 'label' not in inventory[0] and 'label' not in inventory[1]
     assert 'nullable_observed' not in inventory[0]
+    assert inventory[0]['anchor'] == {'kind': 'global'}
+    assert inventory[0]['deref_offsets'] == []
     public = context.initial_prompt()
     for private in ('/private/', '0xabcdef', '0xdeadbeef', 'private_report', 'cooccurrence_groups', 'c' * 64):
         assert private not in public
@@ -484,6 +524,61 @@ def test_full_observation_pages_preserve_i64_and_cursor_scope(tmp_path, monkeypa
     assert selected['state']['observations']['o62']['value'] is None
     for wrong in (1, 'true', None):
         assert query(context, 'get_case', case_id='function:1', include_all_obs=wrong)['error']['code'] == 'invalid_arguments'
+
+
+def test_direct_hit_and_tail_pages_are_bounded_and_query_bound(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch, late_hit=True)
+    direct = query(context, 'get_case', case_id='function:0', hit_index=3, include_all_obs=True)
+    assert direct['ok'] and [item['hit_index'] for item in direct['states']['items']] == [3]
+    assert direct['states']['items'][0]['observations']['o61']['value'] == '-9223372036854775808'
+    tail = query(context, 'get_case', case_id='function:0', tail=True)
+    assert tail['ok'] and [item['hit_index'] for item in tail['states']['items']] == [1, 2, 3]
+    assert 'next_cursor' not in tail['states']
+    first = query(context, 'get_case', case_id='function:0', hit_index=0, include_all_obs=True)
+    cursor = first['states']['next_cursor']
+    for changes in ({'include_all_obs': False}, {'hit_index': 1}, {'tail': True}):
+        args = {'case_id': 'function:0', 'hit_index': 0, 'include_all_obs': True, 'cursor': cursor, **changes}
+        if 'tail' in changes:
+            args.pop('hit_index')
+        result = query(context, 'get_case', **args)
+        assert result['error']['code'] == 'invalid_cursor'
+        assert all(name in result['error']['message'] for name in
+                   ('case_id', 'result_id', 'state_id', 'include_all_obs', 'hit_index', 'tail'))
+    direct_false = query(context, 'get_case', case_id='function:0', hit_index=3, tail=False, include_all_obs=True)
+    assert direct_false['ok'] and direct_false['states'] == direct['states']
+    state_false = query(context, 'get_case', case_id='function:0',
+                        state_id=direct['states']['items'][0]['state_id'], tail=False)
+    assert state_false['ok'] and state_false['state']['hit_index'] == 3
+    for args in ({'hit_index': -1}, {'hit_index': 4}, {'hit_index': 2147483648},
+                 {'hit_index': True}, {'tail': 1}, {'hit_index': 0, 'tail': True},
+                 {'state_id': direct['states']['items'][0]['state_id'], 'tail': True}):
+        assert query(context, 'get_case', case_id='function:0', **args)['error']['code'] == 'invalid_arguments'
+    continuation = query(context, 'get_case', case_id='function:0', hit_index=0, tail=False,
+                         include_all_obs=True, cursor=cursor)
+    assert continuation['ok'] and continuation['states']['items'][0]['hit_index'] == 3
+    for after in (101, -1):
+        assert query(context, 'get_function_analysis', procedure_id='procedure:0x1000', view='instructions',
+                     window={'address': '0x1000', 'after': after})['error']['code'] == 'invalid_arguments'
+
+
+def test_repeated_incumbent_warns_without_weakening_execution_policy(context, monkeypatch):
+    from taosc_llm import evaluation
+    evaluate = evaluation.evaluate_dataset
+    calls = []
+
+    def observed(*args, **kwargs):
+        calls.append(kwargs['execute'])
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, 'evaluate_dataset', observed)
+    offline = query(context, 'evaluate_predicate', predicate='0')
+    first = query(context, 'test_candidate', predicate='0')
+    repeated = query(context, 'test_candidate', predicate=' 0 ')
+    assert offline['ok'] and first['ok'] and repeated['ok'] and calls == [False, True, True]
+    assert 'warning' not in first
+    assert 'get_candidate_result' in repeated['warning'] and 'authenticated' in repeated['warning']
+    assert 'retained function replay runs again' in repeated['warning']
+    assert query(context, 'get_candidate_result', result_id=first['result_id'])['ok']
 
 
 def test_contrasting_late_hit_is_not_hidden_by_example_hit_cap(tmp_path, monkeypatch):

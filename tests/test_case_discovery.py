@@ -29,7 +29,8 @@ def test_search_returns_bounded_matching_examples_not_population(tmp_path):
         "register": "rax", "op": "eq", "value": "-3", "hit": "any"}}}
     response = query(context, "list_cases", **args)
     assert response["ok"] and len(response["non_crash"]) == 3 and not response["crash"]
-    assert "next_cursor" not in response and "items" not in response
+    assert response['search'] == {'offset': 0, 'examined': 64, 'total': 70, 'complete': False}
+    assert response['next_cursor'] and 'items' not in response
     assert len(json.dumps(response).encode()) < 8192
     for example in response["non_crash"]:
         assert example["registers"]["hits"][0]["registers"]["rax"] == "-3"
@@ -43,6 +44,7 @@ def test_search_returns_bounded_matching_examples_not_population(tmp_path):
     {"filters": {"candidate_outcome": "target_crash"}},
     {"filters": {"activation": "fired"}},
     {"filters": {"activation": "not_fired"}},
+    {"filters": {"register": {"register": "rax", "op": "eq", "value": "0", "hit": "first_divergence"}}},
     {"same_as": {"case_id": "function:0", "features": ["candidate_outcome"]}},
 ])
 @pytest.mark.parametrize("count", [0, 2])
@@ -138,15 +140,312 @@ def test_feedback_finds_late_target_failure_and_unavailable_evidence(tmp_path):
         elif index == 69:
             case.update(status="unavailable", reason="unsupported-external-state", capture=None,
                         branches=None, outcome={"outcome": "unavailable"})
+        from taosc_llm.evidence import project_case
+        case['report'] = project_case(context.dataset, prepared, case, predicate='0')
         cases.append(case)
     context._results["many"] = {"predicate": "0", "status": "reject_same_crash", "cases": cases}
     result = query(context, "get_candidate_result", result_id="many")
     assert result["ok"] and result["missed_target_crashes"]["count"] == 1
     assert [case["case_id"] for case in result["missed_target_crashes"]["examples"]] == ["function:68"]
-    assert result["quality"]["counts"]["unavailable"] == 1
-    assert [case["case_id"] for case in result["quality"]["examples"]["unavailable"]] == ["function:69"]
+    assert result['diagnostics']['quality']['counts']['unavailable'] == 1
+    assert [case['case_id'] for case in result['diagnostics']['examples']['unavailable']] == ['function:69']
     assert "cases" not in result and "summary" not in result
     assert query(context, "list_cases", filters={"candidate_outcome": "other_crash"})["error"]["code"] == "invalid_arguments"
+
+
+def warm_system_context(tmp_path, monkeypatch):
+    from taosc_llm import evaluation
+
+    monkeypatch.setattr(evaluation, 'execution_identity', lambda: {'qemu': 'fixture', 'oracle': 'qasan-main-v2'})
+    dataset = make_dataset(tmp_path / 'dataset', concrete_run=None)
+    template = dataset.case('function:0')['capture']
+    rows = []
+    for index in range(2):
+        path = dataset.root / f'input-{index}'
+        path.write_bytes(bytes([index]))
+        # Original and neutral observations intentionally disagree: never relabel
+        # neutral registers as original evidence or filter by the original result.
+        rows.append({'id': f'system:{index}', 'domain': 'system', 'input_path': path.name,
+                     'input_sha256': digest(path.read_bytes()), 'source': {}, 'capture': None,
+                     'observation': {'outcome': 'normal'}})
+    raw = b''.join(canonical(row) + b'\n' for row in rows)
+    (dataset.root / 'cases.jsonl').write_bytes(raw)
+    manifest = dataset.manifest
+    manifest['cases']['sha256'] = digest(raw)
+    manifest['oracles'] = {'concrete_reference': 4096}
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    dataset = load_dataset(dataset.root)
+    cache = tmp_path / 'shared-cache'
+    calls = []
+
+    def execute(dataset, case, descriptor, states):
+        calls.append(case['id'])
+        outcome = {'outcome': 'normal', 'oracle': 'qasan-main-v2'} if case['id'] == 'system:1' else {
+            'outcome': 'crash', 'oracle': 'qasan-main-v2', 'fault_valid': True, 'fault_addr': 4096}
+        return {**template, 'path': str(dataset.root / template['path']), 'outcome': outcome}
+
+    monkeypatch.setattr(evaluation, 'execute_capture', execute)
+    evaluation.warm_dataset(dataset, cache_dir=cache)
+    assert calls == ['system:0', 'system:1']
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('read-only discovery must never execute')
+
+    monkeypatch.setattr(evaluation, 'execute_capture', forbidden)
+    context = prepare_context(dataset, run_dir=tmp_path / 'run', cache_dir=cache)
+    return context, cache
+
+
+def test_warm_system_baseline_registers_and_detail_without_result_id(tmp_path, monkeypatch):
+    from taosc_llm import evaluation
+    context, cache = warm_system_context(tmp_path, monkeypatch)
+    for path in cache.rglob('*.lock'):
+        path.unlink()
+    monkeypatch.setattr(evaluation, '_lock', lambda *args, **kwargs: pytest.fail('read attempted cache lock'))
+    monkeypatch.setattr(evaluation, '_atomic', lambda *args, **kwargs: pytest.fail('read attempted publication'))
+    for outcome, group, case_id in [('normal', 'non_crash', 'system:1'),
+                                    ('target_crash', 'crash', 'system:0')]:
+        result = query(context, 'list_cases', domain='system', filters={
+            'baseline_outcome': outcome, 'register': {'register': 'rax', 'op': 'eq', 'value': '-3', 'hit': 'all'}})
+        assert result['ok'] and [item['case_id'] for item in result[group]] == [case_id]
+        assert result[group][0]['basis'] == 'neutral_baseline'
+        assert result[group][0]['registers']['basis'] == 'neutral_capture'
+        detail = query(context, 'get_case', case_id=case_id)
+        assert detail['ok'] and detail['basis'] == 'neutral_capture'
+        assert detail['states']['items'][0]['registers']['rax'] == '-3'
+        assert detail['case']['original_baseline'] == 'normal'
+        assert detail['case']['neutral_baseline'] == outcome
+        assert 'candidate' not in detail['case'] and 'activation' not in detail['case']
+        assert 'note' not in result
+    assert context.projection['examples']['crash'][0]['case_id'] == 'system:0'
+    assert context.projection['examples']['crash'][0]['registers']['basis'] == 'neutral_capture'
+    assert context.dataset.case('system:0')['capture'] is None
+
+
+@pytest.mark.parametrize('damage', ['missing', 'identity', 'digest', 'bytes', 'vector', 'incomplete'])
+def test_unavailable_or_corrupt_warm_cache_never_supplies_neutral_filters_or_states(tmp_path, monkeypatch, damage):
+    from taosc_llm import evaluation
+    context, cache = warm_system_context(tmp_path, monkeypatch)
+    for path in cache.glob('evaluation-v3/*/*.json'):
+        value = json.loads(path.read_text())
+        if 'capture_digest' not in value:
+            continue
+        if damage == 'missing':
+            path.unlink()
+            continue
+        if damage == 'identity':
+            value['identity']['runtime'] = {'qemu': 'stale'}
+        elif damage == 'digest':
+            value['capture_digest'] = '0' * 64
+        elif damage == 'bytes':
+            capture_path = context.dataset.root / 'state.brch'
+            raw = capture_path.read_bytes()
+            capture_path.write_bytes(raw[:-1] + b'\xff')
+        elif damage == 'vector':
+            value['capture']['branches'] = [1]
+            value['capture_digest'] = evaluation._digest(value['capture'])
+        elif damage == 'incomplete':
+            value['capture']['complete'] = False
+            value['capture_digest'] = evaluation._digest(value['capture'])
+        path.write_bytes(canonical(value))
+    for filters in ({'baseline_outcome': 'normal'}, {'baseline_outcome': 'target_crash'},
+                    {'register': {'register': 'rax', 'op': 'eq', 'value': '-3', 'hit': 'any'}}):
+        result = query(context, 'list_cases', domain='system', filters=filters)
+        assert result['ok'] and result['crash'] == result['non_crash'] == []
+        assert 'authenticated neutral p0' in result['note']
+    detail = query(context, 'get_case', case_id='system:0')
+    assert detail['ok'] and 'states' not in detail and 'neutral_baseline' not in detail['case']
+    assert 'does not execute' in detail['note']
+    # Rebuilding a context cannot revive the previously displayed warm state.
+    refreshed = prepare_context(context.dataset, run_dir=tmp_path / 'refreshed', cache_dir=cache)
+    assert not refreshed.projection['examples']['crash']
+    assert all('registers' not in item for item in refreshed.projection['examples']['non_crash'])
+
+
+def test_readonly_cache_snapshot_survives_atomic_record_replacement_and_then_fails_closed(tmp_path, monkeypatch):
+    from pathlib import Path
+    from taosc_llm import evaluation
+    context, cache = warm_system_context(tmp_path, monkeypatch)
+    record_path = next(path for path in cache.glob('evaluation-v3/*/*.json')
+                       if (value := json.loads(path.read_text())).get('identity', {}).get('case') == 'system:1'
+                       and 'capture_digest' in value)
+    original_read = Path.read_text
+    replacement = json.loads(record_path.read_text())
+    replacement['capture_digest'] = '0' * 64
+    changed = False
+    def replaced(path, *args, **kwargs):
+        nonlocal changed
+        text = original_read(path, *args, **kwargs)
+        if path == record_path and not changed:
+            changed = True
+            evaluation._atomic(path, replacement)
+        return text
+    monkeypatch.setattr(Path, 'read_text', replaced)
+    old = query(context, 'get_case', case_id='system:1')
+    assert old['ok'] and old['case']['neutral_baseline'] == 'normal'
+    assert old['states']['items'][0]['registers']['rax'] == '-3'
+    current = query(context, 'get_case', case_id='system:1')
+    assert current['ok'] and 'neutral_baseline' not in current['case'] and 'states' not in current
+    assert 'authenticated' in current['note']
+
+
+def test_returned_result_tools_reauthenticate_used_capture_bytes(tmp_path, monkeypatch):
+    context, _ = warm_system_context(tmp_path, monkeypatch)
+    evaluated = query(context, 'evaluate_predicate', predicate='0')
+    assert evaluated['ok']
+    result_id = evaluated['result_id']
+    initial = query(context, 'get_case', case_id='system:1', result_id=result_id)
+    assert initial['case']['candidate'] == 'normal' and initial['states']['items']
+    capture = context.dataset.root / 'state.brch'
+    raw = capture.read_bytes()
+    capture.write_bytes(raw[:-1] + b'\xff')
+    detail = query(context, 'get_case', case_id='system:1', result_id=result_id)
+    assert detail['ok'] and detail['case']['candidate'] == 'normal' and 'states' not in detail
+    assert 'authenticated' in detail['note']
+    # The retained actual outcome is separate evidence, but cannot authenticate
+    # registers or activity after the supporting capture bytes are changed.
+    listed = query(context, 'list_cases', result_id=result_id, filters={'candidate_outcome': 'normal',
+                   'register': {'register': 'rax', 'op': 'eq', 'value': '-3', 'hit': 'any'}})
+    assert listed['ok'] and listed['crash'] == listed['non_crash'] == []
+
+
+def test_case_search_continuation_reaches_late_register_match_without_repeating_cases(tmp_path, monkeypatch):
+    from taosc_llm import cases as discovery
+    from binradar import binradar_taosc_predicates as predicates
+    context = context_for(tmp_path, 130)
+    dataset = context.dataset
+    rows = dataset.cases()
+    raw = (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 0, 0, 0)
+           + predicates.CACHED_SNAPSHOT_REGS.pack(99, *([0] * 15)))
+    (dataset.root / 'late.brch').write_bytes(raw)
+    rows[-1]['capture'].update(path='late.brch', sha256=digest(raw))
+    encoded = b''.join(canonical(row) + b'\n' for row in rows)
+    (dataset.root / 'cases.jsonl').write_bytes(encoded)
+    manifest = dataset.manifest
+    manifest['cases']['sha256'] = digest(encoded)
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    context = prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'paged')
+    seen = []
+    original = discovery._neutral_record
+    def observed(dataset, case, *args, **kwargs):
+        seen.append(case['id'])
+        return original(dataset, case, *args, **kwargs)
+    monkeypatch.setattr(discovery, '_neutral_record', observed)
+    args = {'domain': 'function', 'filters': {'baseline_outcome': 'normal',
+            'register': {'register': 'rax', 'op': 'eq', 'value': '99', 'hit': 'any'}}}
+    result = query(context, 'list_cases', **args)
+    assert result['ok'] and result['non_crash'] == [] and not result['search']['complete']
+    cursor = result['next_cursor']
+    for changes in ({'domain': 'all'}, {'filters': {}}, {'same_as': {'case_id': 'function:0', 'features': ['domain']}}):
+        wrong = query(context, 'list_cases', **{**args, **changes}, cursor=cursor)
+        assert wrong['error']['code'] == 'invalid_cursor'
+    stale = prepare_context(context.dataset, run_dir=tmp_path / 'new-context')
+    assert query(stale, 'list_cases', **args, cursor=cursor)['error']['code'] == 'invalid_cursor'
+    seen.clear()
+    # The first window is consumed once; later empty windows must still continue.
+    result = query(context, 'list_cases', **args)
+    examples, offsets = [], []
+    while True:
+        assert result['ok'] and result['search']['examined'] <= 64
+        offsets.append(result['search']['offset'])
+        examples.extend(item['case_id'] for item in result['non_crash'])
+        if 'next_cursor' not in result:
+            break
+        result = query(context, 'list_cases', **args, cursor=result['next_cursor'])
+    assert offsets == [0, 64, 128] and examples == ['function:129']
+    assert seen == [f'function:{number}' for number in range(130)]
+    assert result['search']['complete']
+    schema = next(tool for tool in context.tool_definitions() if tool['name'] == 'list_cases')
+    assert schema['parameters']['properties']['cursor']['type'] == 'string'
+    assert 'next_cursor' in schema['description']
+    seen.clear()
+    similar = query(context, 'list_cases', domain='function',
+                    same_as={'case_id': 'function:129', 'features': ['branch_pattern']})
+    assert similar['ok'] and len(seen) == 65 and seen[-1] == 'function:129'
+    assert all(item['case_id'] != 'function:129' for item in similar['non_crash'])
+    evaluated = query(context, 'evaluate_predicate', predicate='0')
+    assert evaluated['ok']
+    scoped_args = {**args, 'result_id': evaluated['result_id']}
+    assert query(context, 'list_cases', **scoped_args, cursor=cursor)['error']['code'] == 'invalid_cursor'
+    result = query(context, 'list_cases', **scoped_args)
+    matches = []
+    while True:
+        assert result['ok'] and result['search']['examined'] <= 64
+        matches.extend(item['case_id'] for item in result['non_crash'])
+        if 'next_cursor' not in result:
+            break
+        result = query(context, 'list_cases', **scoped_args, cursor=result['next_cursor'])
+    assert matches == ['function:129']
+
+
+def test_cold_readonly_discovery_bounds_cache_io_and_skips_unrelated_system_scope(tmp_path, monkeypatch):
+    from pathlib import Path
+    from taosc_llm import evaluation
+    from taosc_llm import cases as discovery
+    dataset = make_dataset(tmp_path / 'dataset', concrete_run=None)
+    rows = dataset.cases()
+    for row in rows:
+        row['capture']['outcome'] = {'outcome': 'normal'}
+    input_path = dataset.root / 'system-input'
+    input_path.write_bytes(b'one authenticated shared input')
+    rows += [{'id': f'system:{index}', 'domain': 'system', 'input_path': input_path.name,
+              'input_sha256': digest(input_path.read_bytes()), 'source': {}, 'capture': None,
+              'observation': {'outcome': 'normal'}} for index in range(2048)]
+    raw = b''.join(canonical(row) + b'\n' for row in rows)
+    (dataset.root / 'cases.jsonl').write_bytes(raw)
+    manifest = dataset.manifest
+    manifest['cases']['sha256'] = digest(raw)
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    dataset = load_dataset(dataset.root)
+    cache = tmp_path / 'readonly-cache'
+    cache.mkdir(mode=0o555)
+    cache = cache / 'absent-child'
+    opened, hydrated = [], []
+    original_open, original_mkdir = Path.open, Path.mkdir
+    def checked_open(path, mode='r', *args, **kwargs):
+        if path.is_relative_to(cache.parent):
+            assert not set(mode) & set('awx+'), 'read tool tried to write cache'
+            opened.append(path)
+        return original_open(path, mode, *args, **kwargs)
+    def checked_mkdir(path, *args, **kwargs):
+        assert not path.is_relative_to(cache.parent), 'read tool tried to create cache directory'
+        return original_mkdir(path, *args, **kwargs)
+    original_record = discovery._neutral_record
+    def observed(dataset, case, *args, **kwargs):
+        hydrated.append(case['id'])
+        return original_record(dataset, case, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', checked_open)
+    monkeypatch.setattr(Path, 'mkdir', checked_mkdir)
+    monkeypatch.setattr(discovery, '_neutral_record', observed)
+    monkeypatch.setattr(evaluation, 'execute_capture', lambda *args, **kwargs: pytest.fail('read execution'))
+    monkeypatch.setattr(evaluation, 'execution_identity', lambda: {'qemu': 'fixture', 'oracle': 'qasan-main-v2'})
+    context = prepare_context(dataset, run_dir=tmp_path / 'readonly-run', cache_dir=cache)
+    assert len(hydrated) == 64 and context.projection['example_scope']['examined'] == 64
+    opened.clear(); hydrated.clear()
+    filtered = query(context, 'list_cases', domain='function', filters={'baseline_outcome': 'normal',
+                     'register': {'register': 'rax', 'op': 'eq', 'value': '-3', 'hit': 'all'}})
+    assert filtered['ok'] and {item['case_id'] for item in filtered['non_crash']} == {'function:0', 'function:1'}
+    assert hydrated == ['function:0', 'function:1'] and opened == []
+    hydrated.clear()
+    detail = query(context, 'get_case', case_id='system:2047')
+    assert detail['ok'] and 'states' not in detail and 'does not execute' in detail['note']
+    assert hydrated == ['system:2047'] and len(opened) <= 2
+    opened.clear(); hydrated.clear()
+    cold = query(context, 'list_cases', domain='system', filters={'baseline_outcome': 'normal'})
+    assert cold['ok'] and cold['non_crash'] == [] and cold['next_cursor']
+    assert len(hydrated) == 64 and len(opened) <= 128
+    assert 'authenticated neutral p0' in cold['note'] and not cache.exists()
+    assert not list(cache.parent.rglob('*.lock'))
+    # Offline evaluator and POC collection share the same write-free cache path.
+    offline = evaluation.evaluate_dataset(dataset, '0', case_ids=['function:0'], include_poc=False,
+                                          execute=False, cache_dir=cache)
+    assert offline['cases'][0]['report']['candidate']['outcome'] == 'normal' and not cache.exists()
 
 
 def test_initial_and_returned_static_evidence_ids_are_scoped(tmp_path):

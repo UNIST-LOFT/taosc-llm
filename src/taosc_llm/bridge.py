@@ -23,7 +23,7 @@ from .native import kill_process
 from .provider import ProviderConfig
 
 MAX_FRAME = 4 * 1024 * 1024
-SESSION_REVIEW_MAX_TOKENS = 4096
+SESSION_REVIEW_MAX_TOKENS = 16384
 
 
 def review_max_tokens(provider: ProviderConfig) -> int:

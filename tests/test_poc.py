@@ -193,6 +193,101 @@ def test_absent_poc_fresh_capture_is_reused_and_candidate_evaluated(tmp_path, mo
     assert calls == [('system:0', 'p0'), ('system:0', candidate['descriptor'])]
 
 
+def test_synthetic_poc_detail_uses_current_original_and_neutral_records_not_old_context(tmp_path, monkeypatch):
+    from taosc_llm.context import prepare_context
+    from test_context_tools import query
+    dataset = prepared(tmp_path / 'dataset')
+    runtime = {'qemu': 'fixture', 'oracle': 'qasan-main-v2'}
+    monkeypatch.setattr(evaluation, 'execution_identity', lambda: dict(runtime))
+    monkeypatch.setattr(poc, 'execution_identity', lambda: dict(runtime))
+    monkeypatch.setattr(poc, 'execute_original', lambda ds, case, directory: {
+        'artifact_sha256': ds.manifest['artifacts']['fixture.orig']['sha256'], 'outcome': dict(ORIGINAL)})
+    value = 17
+    normal = True
+    def collect(ds, case, descriptor, directory):
+        raw = (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 0, 0, 0)
+               + predicates.CACHED_SNAPSHOT_REGS.pack(value, *([0] * 15)))
+        directory.mkdir(parents=True, exist_ok=True)
+        path = (directory / f'{value}.brch').resolve()
+        path.write_bytes(raw)
+        return {'path': str(path), 'sha256': sha256(path), 'complete': True,
+                'artifact_sha256': ds.manifest['artifacts']['fixture.brcached']['sha256'],
+                'branches': [0], 'descriptor': descriptor, 'observation': ds.observation_binding(),
+                'outcome': {'outcome': 'normal', 'oracle': 'qasan-main-v2'} if normal else dict(ORIGINAL)}
+    monkeypatch.setattr(evaluation, 'execute_capture', collect)
+    cache = tmp_path / 'cache'
+    observation = poc.poc_observation(dataset, cache_dir=cache, execute=True)
+    context = prepare_context(dataset, run_dir=tmp_path / 'run', cache_dir=cache, poc=observation)
+    first = query(context, 'get_case', case_id='system:0')
+    assert first['case']['original_baseline'] == 'target_crash'
+    assert first['case']['neutral_baseline'] == 'normal'
+    assert first['states']['items'][0]['registers']['rax'] == '17'
+    # Publish a new authentic neutral observation while the old context remains.
+    for path in cache.glob('evaluation-v3/*/*.json'):
+        if 'capture_digest' in json.loads(path.read_text()):
+            path.unlink()
+    value, normal = 29, False
+    evaluation.warm_dataset(dataset, cache_dir=cache)
+    monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
+    monkeypatch.setattr(poc, 'execute_original', no_execution)
+    fresh = query(context, 'get_case', case_id='system:0')
+    assert fresh['case']['original_baseline'] == fresh['case']['neutral_baseline'] == 'target_crash'
+    assert fresh['states']['items'][0]['registers']['rax'] == '29'
+    result = query(context, 'evaluate_predicate', predicate='0')
+    assert result['ok']
+    scoped = query(context, 'get_case', case_id='system:0', result_id=result['result_id'])
+    assert scoped['case']['original_baseline'] == 'target_crash'
+    assert scoped['case']['candidate'] == 'target_crash'
+    # An old context/result is not authority for a now-missing original record.
+    for path in cache.glob('poc-v1/*/*.json'):
+        path.unlink()
+    for scope in ({}, {'result_id': result['result_id']}):
+        missing = query(context, 'get_case', case_id='system:0', **scope)
+        assert missing['ok'] and 'original_baseline' not in missing['case']
+        assert missing['case']['neutral_baseline'] == 'target_crash'
+        assert missing['states']['items'][0]['registers']['rax'] == '29'
+    assert dataset.cases() == []
+
+
+def test_exact_poc_neutral_lookup_stops_after_first_authenticated_match(tmp_path, monkeypatch):
+    dataset = prepared(tmp_path / 'dataset', matches=range(70))
+    original = evaluation._case_result
+    inspected = []
+    def observed(dataset, case, *args, **kwargs):
+        inspected.append(case['id'])
+        return original(dataset, case, *args, **kwargs)
+    monkeypatch.setattr(evaluation, '_case_result', observed)
+    monkeypatch.setattr(poc, 'execute_original', no_execution)
+    monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
+    result = poc.poc_observation(dataset, cache_dir=tmp_path / 'absent-cache', execute=False)
+    assert inspected == ['system:0']
+    assert result['neutral']['first_hit_registers']['rax'] == '17'
+    assert not (tmp_path / 'absent-cache').exists()
+
+
+def test_offline_poc_collection_never_creates_cache_or_lock(tmp_path, monkeypatch):
+    dataset = prepared(tmp_path / 'dataset')
+    cache = tmp_path / 'read-only-parent'
+    cache.mkdir(mode=0o555)
+    cache = cache / 'absent-cache'
+    original_open, original_mkdir = Path.open, Path.mkdir
+    def checked_open(path, mode='r', *args, **kwargs):
+        if path.is_relative_to(cache.parent):
+            assert not set(mode) & set('awx+')
+        return original_open(path, mode, *args, **kwargs)
+    def checked_mkdir(path, *args, **kwargs):
+        assert not path.is_relative_to(cache.parent)
+        return original_mkdir(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', checked_open)
+    monkeypatch.setattr(Path, 'mkdir', checked_mkdir)
+    monkeypatch.setattr(poc, 'execute_original', no_execution)
+    monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
+    result = poc.poc_observation(dataset, cache_dir=cache, execute=False)
+    assert result['original']['outcome'] is None and result['neutral']['status'] == 'unavailable'
+    assert 'unavailable' in result['note'] and not cache.exists()
+    assert not list(cache.parent.rglob('*.lock'))
+
+
 def test_fixture_without_frozen_poc_has_no_synthetic_case(tmp_path):
     dataset = make_dataset(tmp_path / 'dataset', count=0)
     assert poc.poc_case(dataset) is None

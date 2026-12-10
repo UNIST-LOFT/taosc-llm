@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from types import MappingProxyType
 import fcntl
@@ -405,9 +405,12 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
     record_path = root / (key + '.json')
     pool_key = _digest(pool_identity)
     pool_path = root / (pool_key + '.representatives.json')
-    # Every descriptor for this case shares one lock. Neutral evaluation finishes
-    # before candidate evaluation enters here, so no recursive flock is needed.
-    with _lock(root / (pool_key + '.lock'), operation_check=operation_check):
+    # Writers serialize read/modify/publish. Readers consume atomic JSON snapshots
+    # and authenticate every used capture's full bytes/vector; a concurrent
+    # replacement can yield a miss, never a partially published trusted result.
+    # Read-only callers must not create a directory or lock, even on a cold cache.
+    lock = _lock(root / (pool_key + '.lock'), operation_check=operation_check) if execute else nullcontext()
+    with lock:
         if operation_check is not None:
             operation_check()
         representatives: list[str]
@@ -602,7 +605,8 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     use_replay = replay_socket is not None and bool(live_cases)
     cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
     root = cache_base / 'evaluation-v3' / _digest(dataset.dataset_id)
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if execute:
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
     base_identity = _execution_context(dataset)
     if execution_failures is None:
         execution_failures = _memo(dataset, 'execution-failures', None, _ExecutionFailures)
@@ -653,7 +657,9 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     for case, item in zip(cases, results):
         if operation_check is not None:
             operation_check()
-        item['report'] = _project_case(dataset, case, item, metadata=metadata, descriptor=descriptor)
+        from .cases import _original_case
+        report_case = _original_case(dataset, case, cache_base)
+        item['report'] = _project_case(dataset, report_case, item, metadata=metadata, descriptor=descriptor)
     from .collection_metrics import candidate_admission
     admission = candidate_admission({'cases': results})
     trap_cases = set(admission['trap_cases'])
@@ -682,7 +688,8 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
                                           'replay': replay_result['replay']})
     result_id = _digest(result)
     result['result_id'] = result_id
-    _atomic(root / (result_id + '.result.json'), result)
+    if execute:
+        _atomic(root / (result_id + '.result.json'), result)
     return result
 
 

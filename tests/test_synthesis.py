@@ -311,6 +311,8 @@ def test_feedback_follows_final_host_outcome_only(tmp_path, monkeypatch, outcome
                 assert reviewed['objective'] == reviewed['feedback']['objective']
                 assert reviewed['objective']['candidate_known'] == (outcome == 'not_rejected')
                 assert reviewed['objective']['candidate_target_crashes'] == 0
+            assert '16384 combined reasoning/output tokens' in prompt
+            assert '600 words and eight bullets' in prompt
             assert "private-host-path" not in prompt
             assert "raw-provider-secret" not in prompt
             response["session_feedback"] = {"type": "feedback_complete", "final_text": "# Review\nBounded evidence.",
