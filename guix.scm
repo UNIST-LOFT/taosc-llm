@@ -115,7 +115,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 (define local-binradar
   (package
     (inherit binradar)
-    (version "0.4.0")
+    (version "0.4.1")
     (source
      (local-file checkout-directory "binradar-local-source"
        #:recursive? #t
@@ -127,11 +127,11 @@ This package supplies SDK imports, not npm CLI executable shims.")
                          (and (source-file? file stat)
                               (or (member relative
                                           '("pyproject.toml" "README.md" "LICENSE"
-                                            "binradar" "benchmarks"
-                                            "benchmarks/loftix"
-                                            "benchmarks/loftix/brpatch.c"
-                                            "benchmarks/loftix/brpatch-cached.c"
-                                            "benchmarks/loftix/br-observation.h"
+                                            "binradar" "resources"
+                                            "resources/patches"
+                                            "resources/patches/brpatch.c"
+                                            "resources/patches/brpatch-cached.c"
+                                            "resources/patches/br-observation.h"
                                             "utils" "utils/coverage_tracer.py"))
                                   (string-prefix? "binradar/" relative))))))))
     (arguments
@@ -166,9 +166,9 @@ This package supplies SDK imports, not npm CLI executable shims.")
                 (for-each
                  (lambda (file)
                    (install-file file (string-append #$output "/share/binradar")))
-                 '("benchmarks/loftix/brpatch.c"
-                   "benchmarks/loftix/brpatch-cached.c"
-                   "benchmarks/loftix/br-observation.h"))))
+                 '("resources/patches/brpatch.c"
+                   "resources/patches/brpatch-cached.c"
+                   "resources/patches/br-observation.h"))))
             (add-after 'wrap 'wrap-selector-native-runtime
               (lambda _
                 (wrap-program (string-append #$output "/bin/binradar-select-patch")
@@ -197,7 +197,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 
 (package
   (name "taosc-llm")
-  (version "0.2.0")
+  (version "0.2.1")
   (source (local-file package-directory "taosc-llm-source"
             #:recursive? #t #:select? taosc-source-file?))
   (build-system pyproject-build-system)
