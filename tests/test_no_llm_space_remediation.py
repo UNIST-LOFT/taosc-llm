@@ -6,6 +6,7 @@ import pytest
 from binradar import binradar_taosc_predicates as predicates
 
 from taosc_llm.family import parse_candidate
+from taosc_llm.no_llm.cwe import ClampIndex
 from taosc_llm.no_llm.model import SearchLimits
 from taosc_llm.no_llm.space import Space, atoms
 
@@ -119,6 +120,100 @@ def test_cwe_lane_composition_matches_full_ordered_captures_across_revisions():
             membership = space.branch_membership(program)
             assert membership.trapped == space.case_mask(k for k, v in expected.items() if 2 in v)
             assert membership.fired == space.case_mask(k for k, v in expected.items() if 1 in v and 2 not in v)
+
+
+def test_cwe_cold_screening_reuses_operands_without_merging_traps_or_clamp_order(monkeypatch):
+    empty, low, high = (0, 0), (100, 110), (120, 129)
+    visits = ((low, empty), (empty, low), (empty,), (high, empty, low))
+    rows = []
+    for i in range(192):
+        size = (1, 257, 65537)[i // 4 % 3]
+        pointer = (104, 123)[i // 12 % 2]
+        # rax and the trailing stack bytes make every full state distinct.
+        rows.append(replace(row(i, rbx=pointer, rdx=2 if i % 3 else (1 << 64) - 1),
+                            clamps=visits[i % 4],
+                            stack=size.to_bytes(8, 'little') + pointer.to_bytes(8, 'little') + bytes([i]),
+                            observation_values=(4, 3 if i % 3 else 7),
+                            observation_status=(i // 24 % 2, i // 48 % 2)))
+    index = ClampIndex(rows, [1] * len(rows), 2, 32, None)
+    oracle = predicates.evaluate_CWE805_clamp_masks
+    screened = []
+
+    def evaluate(tree, states, **kwargs):
+        screened.append(len(states))
+        return oracle(tree, states, **kwargs)
+
+    monkeypatch.setattr(predicates, 'evaluate_CWE805_clamp_masks', evaluate)
+    pointer = '((uint64_t *)s->rsp)[1]'
+    inside = f'{pointer} >= i->begin && {pointer} < i->end'
+    overflow = '8 * s->rdx < i->end - i->begin'
+    for expression in (
+        '1 * ((uint8_t *)s->rsp)[0] <= i->end - i->begin',
+        '1 * ((uint16_t *)s->rsp)[0] <= i->end - i->begin',
+        '1 * ((uint32_t *)s->rsp)[0] <= i->end - i->begin',
+        '1 * ((uint8_t *)s->rsp)[1] < i->end - i->begin',
+        inside, overflow, f'({inside}) || ({overflow})', f'({overflow}) || ({inside})',
+        'valid(o0) && (o0 >= s->rdx)', '!valid(o0) || (o0 >= o1)',
+        'valid(o1) && (o0 >= o1)', 'o0 >= o1', '!valid(o1)',
+        f'valid(o0) && ((o0 >= o1) || ({inside}))',
+    ):
+        tree = parse_candidate(CWE, expression, observation_count=2).parsed
+        assert index.factor(expression) == oracle(tree, rows)
+    assert screened and max(screened) < len(rows)
+
+
+@pytest.mark.parametrize('bad,expression,reason', [
+    ({'stack': b'abc'}, 'valid(o0) || (1 * ((uint16_t *)s->rsp)[1] < i->end - i->begin)',
+     'insufficient captured stack'),
+    ({'observation_values': (1,), 'observation_status': (0,)}, 'valid(o0) || o1 > 0',
+     'observation index exceeds bound plan'),
+    ({'observation_status': (0,)}, 'valid(o0) || o1 > 0', 'value/status counts differ'),
+])
+def test_cwe_projection_admits_even_skipped_operands_on_every_row(bad, expression, reason):
+    good = replace(row(), clamps=((0, 0),), stack=b'abcd',
+                   observation_values=(1, 2), observation_status=(0, 0))
+    rows = [good] * 9 + [replace(good, **bad)]
+    index = ClampIndex(rows, [1] * len(rows), 2, 1, None)
+    with pytest.raises(ValueError, match=reason):
+        index.factor(expression)
+
+
+def test_cwe_unique_inputs_eviction_and_unaligned_append_preserve_lane_bits():
+    rows = [replace(row(i, observed=i % 7), clamps=((100, 220),),
+                    stack=bytes((i + j) % 256 for j in range(40))) for i in range(513)]
+    index = ClampIndex(rows, [1] * len(rows), 1, 1, None)
+    stack = [f'1 * ((uint8_t *)s->rsp)[{i}] < i->end - i->begin' for i in range(40)]
+    unique = 'o0 >= s->rax'
+    # More than a factor cache of distinct high-cardinality typed columns.
+    for expression in [unique, *stack, stack[0], unique]:
+        tree = parse_candidate(CWE, expression, observation_count=1).parsed
+        assert index.factor(expression) == predicates.evaluate_CWE805_clamp_masks(tree, rows)
+    extended = rows + [replace(r, clamps=((0, 0), (1, 9)), observation_status=(1,))
+                       for r in rows[:17]]
+    updated = ClampIndex(extended, [1] * len(extended), 1, 1, None, prior=index)
+    for expression in (stack[-1], stack[2], unique, '!valid(o0)'):
+        tree = parse_candidate(CWE, expression, observation_count=1).parsed
+        assert updated.factor(expression) == predicates.evaluate_CWE805_clamp_masks(tree, extended)
+
+
+def test_cwe_interrupted_partition_never_publishes_partial_masks():
+    rows = [replace(row(i, observed=i % 3), clamps=((0, 0),)) for i in range(521)]
+    remaining = None
+
+    def check():
+        nonlocal remaining
+        if remaining is not None:
+            remaining -= 1
+            if not remaining:
+                raise InterruptedError
+
+    index = ClampIndex(rows, [1] * len(rows), 1, 1, check)
+    remaining = 2
+    with pytest.raises(InterruptedError):
+        index.factor('o0 < 2')
+    remaining = None
+    tree = parse_candidate(CWE, 'o0 < 2', observation_count=1).parsed
+    assert index.factor('o0 < 2') == predicates.evaluate_CWE805_clamp_masks(tree, rows)
 
 
 def test_cwe_compaction_retains_first_empty_visit_and_only_visible_stack_bytes():

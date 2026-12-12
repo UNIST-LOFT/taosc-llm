@@ -171,15 +171,11 @@ def _numeric(var):
     return var.kind in ("scalar", "size")
 
 
-def _range_cuts(entries, check, unavailable=(0, 0), *, generic=False):
-    """Rank ordered firing tails using any-hit case masks, not hit counts.
-
-    CWE considers both regression and coverage over actual splits. Generic
-    keeps the original regression-only search, including constant tails.
-    """
-    best, broad = {}, {}
+def _cuts(entries, check):
+    """Signed generic stumps plus target-enriched equalities."""
+    best = {}
     for reverse, strict, inclusive in ((False, "<", "<="), (True, ">", ">=")):
-        targets, normals = unavailable
+        targets = normals = 0
         sequence = reversed(entries) if reverse else entries
         for turn, (value, target, normal) in enumerate(sequence):
             _poll(check, turn)
@@ -187,26 +183,12 @@ def _range_cuts(entries, check, unavailable=(0, 0), *, generic=False):
                                     (inclusive, targets | target, normals | normal)):
                 if not t:
                     continue
-                # Exclude empty/full available tails *before* they can win.
-                if not generic and turn == (0 if operator == strict else len(entries) - 1):
-                    continue
                 rank = (n.bit_count(), -t.bit_count(), value)
                 if operator not in best or rank < best[operator][0]:
                     best[operator] = (rank, operator, value)
-                if not generic:
-                    coverage = (rank[1], rank[0], value)
-                    if operator not in broad or coverage < broad[operator][0]:
-                        broad[operator] = (coverage, (rank, operator, value))
             targets |= target
             normals |= normal
     result = list(best.values())
-    result.extend(cut for operator, (_, cut) in broad.items() if cut != best[operator])
-    return result
-
-
-def _cuts(entries, check):
-    """Signed generic stumps plus target-enriched equalities."""
-    result = _range_cuts(entries, check, generic=True)
     equalities = []
     for turn, (value, target, normal) in enumerate(entries):
         _poll(check, turn)
@@ -229,8 +211,78 @@ def _cuts(entries, check):
     return result
 
 
+def _cwe_splits(sequence, votes, missing, preserve, check):
+    """Sweep adjacent available values, keeping both case-ranking objectives."""
+    targets, normals = (0, 0) if preserve else missing
+    best = broad = None
+    current = next(sequence)
+    for turn, adjacent in enumerate(sequence):
+        _poll(check, turn)
+        t, n, mixed_t, mixed_n = votes.get(current, (0, 0, 0, 0))
+        targets += t + (mixed_t if preserve else 0)
+        normals += n + (mixed_n if preserve else 0)
+        if targets:
+            regression = (normals, -targets, current, adjacent)
+            coverage = (-targets, normals, current, adjacent)
+            if best is None or regression < best:
+                best = regression
+            if broad is None or coverage < broad:
+                broad = coverage
+        current = adjacent
+    if best is not None:
+        yield best
+        if broad[2] != best[2]:
+            yield broad[1], broad[0], broad[2], broad[3]
+
+
+def _cwe_cuts(states, index, targets, normals, nullable, check):
+    """Every available hit supplies a boundary; each case votes once per tail."""
+    values = set()
+    lows, highs = {}, {}
+    missing = [0, 0]
+    for side, population in enumerate((targets, normals)):
+        for turn, trace in enumerate(population.values()):
+            _poll(check, turn)
+            low = high = None
+            absent = False
+            for hit, position in enumerate(trace):
+                if hit and hit % 256 == 0:
+                    _poll(check)
+                state = states[position]
+                if state.observation_status[index]:
+                    absent = True
+                    continue
+                value = state.observation_values[index] & _MASK64
+                values.add(value)
+                if low is None or value < low:
+                    low = value
+                if high is None or value > high:
+                    high = value
+            if absent:
+                missing[side] += 1
+            if low is None:
+                continue
+            # Min/max decide any-hit diversion. Mixed cases already divert on
+            # absence for valid &&, but need their extrema for !valid ||.
+            for votes, value in ((lows, low), (highs, high)):
+                if value not in votes:
+                    votes[value] = [0, 0, 0, 0]
+                votes[value][side + 2 * absent] += 1
+    if len(values) < 2:
+        return
+    ordered = sorted(values)
+    for preserve in ((False, True) if nullable else (False,)):
+        # For a low firing tail ending at x before y, both > x and >= y
+        # preserve safe flow. Mirror the split for the high tail.
+        for sequence, votes, strict, inclusive in ((iter(ordered), lows, ">", ">="),
+                                                    (reversed(ordered), highs, "<", "<=")):
+            for n, t, current, adjacent in _cwe_splits(sequence, votes, missing, preserve, check):
+                yield n, t, preserve, strict, current
+                yield n, t, preserve, inclusive, adjacent
+
+
 def _cwe_examples(population, check):
-    """Spread 128 witness positions over cases, then over each ordered trace."""
+    """Spread relation witnesses over cases, then over each ordered trace."""
     traces = []
     for turn, case in enumerate(sorted(population)):
         _poll(check, turn)
@@ -283,8 +335,8 @@ def _cwe_columns(slots, states, witnesses, check):
 def cwe_comparisons(*, slots, states, targets, normals, check=None):
     """Yield bounded, guarded safe comparisons, never reduced clamp predictions.
 
-    Unsigned order statistics on sampled cases prioritize proposals only. Space
-    evaluates complete safe trees over all states and owns behavior compression.
+    Scalar cuts use all participating hits; only pairwise relations sample.
+    Space evaluates complete safe trees and owns behavior compression.
     """
     if len(slots) > 64:
         raise ValueError("observation slot count exceeds 64")
@@ -299,8 +351,6 @@ def cwe_comparisons(*, slots, states, targets, normals, check=None):
     masks = [(target.get(index, 0), normal.get(index, 0)) for index in sorted(witnesses)]
     columns, nullable = _cwe_columns(slots, states, witnesses, check)
     registers, thresholds, pairs = _ComparisonPool(64), _ComparisonPool(64), _ComparisonPool(32)
-    # A low-tail repair is a lower bound on *safe* flow, and vice versa.
-    safe = {"<": ">=", ">": "<=", "<=": ">", ">=": "<"}
     for index, slot in enumerate(slots):
         name = f"o{index}"
         left = columns.get(name)
@@ -308,31 +358,11 @@ def cwe_comparisons(*, slots, states, targets, normals, check=None):
             continue
         role = _ROLES.get(slot.get("slice_role"), 3)
         guard = f"valid({name})"
-        buckets = {}
-        bad_t = bad_n = 0
-        for value, (t, n) in zip(left, masks):
-            if value is None:
-                bad_t |= t
-                bad_n |= n
-            else:
-                prior_t, prior_n = buckets.get(value, (0, 0))
-                buckets[value] = prior_t | t, prior_n | n
-        if not buckets:
-            continue
-        if len(buckets) > 1:
-            entries = sorted((value, *bits) for value, bits in buckets.items())
-            cuts = _range_cuts(entries, check, (bad_t, bad_n))
-            policies = [(f"{guard} &&", cuts)]
-            if name in nullable:
-                # A case with a missing hit may also have a failing valid hit.
-                # Refit without the missing hits; do not subtract whole cases.
-                available = _range_cuts(entries, check) if bad_t or bad_n else cuts
-                policies.append((f"!{guard} ||", available))
-            for prefix, choices in policies:
-                for rank, op, value in choices:
-                    expression = f"{prefix} ({name} {safe[op]} {value})"
-                    thresholds.add(expression, (*rank[:2], safe[op] in ("<", ">"), role, index,
-                                                prefix.startswith("!")), role)
+        cuts = _cwe_cuts(states, index, targets, normals, name in nullable, check)
+        for n, neg_t, preserve, op, value in cuts:
+            prefix = f"!{guard} ||" if preserve else f"{guard} &&"
+            expression = f"{prefix} ({name} {op} {value})"
+            thresholds.add(expression, (n, neg_t, op in ("<", ">"), role, index, preserve), role)
 
         for other, right in columns.items():
             _poll(check)

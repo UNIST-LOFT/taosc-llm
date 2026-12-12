@@ -134,6 +134,51 @@ def test_cwe_overlapping_tail_keeps_high_coverage_cuts_under_pressure(decoys):
         assert (1, 0, 1, 0) in predictions.values()
 
 
+def test_cwe_unsampled_cases_keep_optimal_separator_in_space_under_queue_pressure():
+    # The 64 relation witnesses out of 127 nonempty cases use the even
+    # ordinals. Neither the last target size nor the normal bound is in them.
+    rows = [_cwe_state((level,) * 63 + (value,))
+            for level, value in ((1, 34), (2, 476), (2, 601), (2, 724), (2, 1088))]
+    targets = {f"t{i:03}": (1,) for i in range(127)}
+    normals = {f"n{i:03}": (4,) for i in range(127)}
+    targets.update(t000=(0,), t001=(2,))
+    normals.update(n000=(1,), n001=(3,))
+    bound = slots(64)
+    args = dict(slots=bound, states=rows, targets=targets, normals=normals)
+    proposals = tuple(cwe_comparisons(**args))
+    assert len(proposals) <= 160
+    assert proposals == tuple(cwe_comparisons(slots=bound, states=rows,
+                                               targets=dict(reversed(targets.items())),
+                                               normals=dict(reversed(normals.items()))))
+    # Each decoy has two zero-regression cuts but misses most targets. The
+    # last slot can cover them all with just the one unavoidable collision.
+    traces = {case: [rows[i] for i in hits] for case, hits in (targets | normals).items()}
+    space = Space("ERM CWE-805", traces, SearchLimits(max_atoms=16, search_policy="stratified-v2"),
+                  slots=bound, crashes=frozenset(targets), normals=frozenset(normals))
+    expected = {case: (int(case in targets or case == "n000"),) for case in traces}
+    assert any(space.predict(((atom,),)) == expected for atom in space.atoms)
+
+
+def test_cwe_interior_case_extrema_and_mixed_status_refit_each_guard():
+    rows = [_cwe_state((value,)) for value in (476, 550, 601, 724, 1088)]
+    rows.append(_cwe_state((0,), status=(2,)))
+    targets = {f"t{i}": (0,) for i in range(64)}
+    normals = {f"n{i}": (4,) for i in range(64)}
+    # Endpoint witnesses miss the entire interior, including unavailability.
+    targets["t0"] = (4, 5, 2, 4)
+    normals["n0"] = (4, 3, 4)
+    normals["n1"] = (1,) * 1000
+    normals["n2"] = (5,)
+    predictions = _cwe_predictions(slots(1), rows, targets, normals)
+    positive = parse_candidate("ERM CWE-805", "valid(o0) && o0 >= 550", observation_count=1)
+    negative = parse_candidate("ERM CWE-805", "!valid(o0) || o0 >= 724", observation_count=1)
+    assert predictions[positive.parsed] == (1, 0, 0, 0, 0, 1)
+    assert predictions[negative.parsed] == (1, 1, 1, 0, 0, 0)
+    # Repeating one overlapping normal cannot demote the broader cut.
+    normals["n1"] = (1,)
+    assert tuple(predictions) == tuple(_cwe_predictions(slots(1), rows, targets, normals))
+
+
 @pytest.mark.parametrize("normal, target, op", [(1, 3, ">"), (3, 1, "<")])
 def test_cwe_all_sample_cut_does_not_displace_usable_strict_bound(normal, target, op):
     rows = [_cwe_state((value,)) for value in (normal, 2, target)]
