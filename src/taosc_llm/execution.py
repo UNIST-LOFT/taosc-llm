@@ -18,6 +18,8 @@ from binradar.native_exec import (
     ExecutionUnavailable, PrivateQemuRunner, native_environment, sha256,
 )
 
+from .dataset import encode_capture_bytes
+
 
 def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=False) -> dict:
     """Run the original or an explicit descriptor, never manifest selection.
@@ -128,14 +130,16 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                             or len(s.stack) != runner.brcache_stack_size
                             for s in snapshots):
             complete, error = False, 'capture-family-or-stack-mismatch'
-        digest = hashlib.sha256(raw or b'').hexdigest()
-        state = directory / (digest + '.brch')
-        if complete:
+        raw = raw or b''
+        digest = hashlib.sha256(raw).hexdigest()
+        suffix, stored = encode_capture_bytes(raw) if complete else ('.brch', None)
+        state = directory / (digest + suffix)
+        if stored is not None:
             # State files are owned here, never in a producer's run directory.
             fd, part = tempfile.mkstemp(prefix='.state-', dir=directory)
             try:
                 with os.fdopen(fd, 'wb') as stream:
-                    stream.write(raw or b'')
+                    stream.write(stored)
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(part, state)

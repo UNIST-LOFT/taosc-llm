@@ -562,6 +562,28 @@ def test_warm_is_explicit_neutral_descriptor(dataset, tmp_path, monkeypatch):
     assert result['verified'] is False
 
 
+def test_compressed_normal_representative_requires_entire_ordered_vector(dataset, tmp_path):
+    import zlib
+
+    values = (0,) * 31 + (1,)
+    saved = capture(dataset, values=values, branches=(0,) * len(values), normal=True)
+    raw = Path(saved['path'])
+    encoded = raw.with_suffix('.brch.zlib')
+    encoded.write_bytes(zlib.compress(raw.read_bytes()))
+    dataset.rows[0]['capture'] = {**saved, 'path': str(encoded)}
+    def offline(predicate):
+        return evaluation.evaluate_dataset(dataset, predicate, execute=False, include_poc=False,
+                                           cache_dir=tmp_path / 'cache')['cases'][0]
+    matching = offline('rax > 1')
+    assert matching['status'] == 'not_rejected'
+    assert matching['branches'] == [0] * len(values)
+    diverged = offline('rax != 0')
+    assert diverged['status'] == 'unavailable' and diverged['branches'] is None
+    assert diverged['first_divergence'] == len(values) - 1
+    encoded.write_bytes(encoded.read_bytes() + zlib.compress(b''))
+    assert offline('rax > 1')['status'] == 'unavailable'
+
+
 def representative_scenario(dataset, cwe):
     from taosc_llm.family import parse_candidate
     pointer = 's->rax >= i->begin && s->rax < i->end'

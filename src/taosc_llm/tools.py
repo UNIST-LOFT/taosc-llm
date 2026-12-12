@@ -6,6 +6,9 @@ import secrets
 from .context import MAX_EXPRESSION, SynthesisContext, canonical, digest, keys, strict_json
 
 STATE_PAGE_SIZE = 3
+_CLAMP_PREVIEW_SIZE = 8
+_CLAMP_PAGE_SIZE = 16
+_STACK_PAGE_BYTES = 512
 
 
 class ToolError(ValueError):
@@ -34,7 +37,7 @@ def tool_definitions():
     mutation_filter = obj({"kind": identifier, "size": {"type": "integer", "minimum": 1, "maximum": 1048576},
         "value": identifier, "target_extent": {"type": "integer", "minimum": 0, "maximum": 1048576}})
     outcomes = ("target_crash", "normal")
-    filters = obj({"candidate_outcome": {**choice(outcomes), "description": "Requires result_id; actual candidate outcome, not offline prediction."},
+    filters = obj({"candidate_outcome": {**choice((*outcomes, 'other_crash')), "description": "Requires result_id; actual candidate outcome, not offline prediction. other_crash returns diagnostic other_crashes, neither targets nor normals."},
         "baseline_outcome": {**choice(outcomes), "description": "Authenticated same-case neutral p0 outcome on the prepared/cached artifact; not the original POC outcome. Unknown evidence does not match."},
         "activation": {**choice(("fired", "not_fired", "zero_hits", "trapped")), "description": "Requires result_id; authenticated actual candidate capture only."},
         "register": register_filter, "mutation": mutation_filter})
@@ -53,11 +56,15 @@ def tool_definitions():
               "after": {"type": "integer", "minimum": 0, "maximum": 100,
                         "description": "Decoded instructions after address, at most 100 (window.after <= 100)."}}, ("address",)),
           "cursor": cursor}, ["procedure_id", "view"]),
-        ("list_cases", "Search at most 64 domain-scoped cases per call; up to three target-crash and three normal examples from that window. Follow next_cursor with unchanged arguments to search remaining cases, even when this window has no matches. Candidate-outcome/activation filters and candidate_outcome similarity require a returned result_id. baseline_outcome means the same-case neutral p0 outcome, not original POC. same_as uses explicit known features and excludes its reference case.",
+        ("list_cases", "Search at most 64 scoped cases per call; search.matched counts this window only. Up to three examples per outcome. Follow next_cursor with unchanged arguments while search.remaining > 0, even after zero matches. Register hit=any previews the first matching hit. Candidate-outcome/activation filters and candidate_outcome similarity require a returned result_id. baseline_outcome means the same-case neutral p0 outcome, not original POC. same_as uses explicit known features and excludes its reference case.",
          {"domain": choice(("system", "function", "all")), "result_id": identifier,
           "filters": filters, "same_as": same_as, "cursor": cursor}, []),
-        ("get_case", "Inspect at most three captured hits per page. hit_index starts at a zero-based hit; tail=true selects the final page. tail=false is no tail and may accompany hit_index or state_id; true cannot. Repeat all query arguments unchanged for cursors, including include_all_obs. include_all_obs=true returns every bound slot; state_id reads captured stack bytes. Without result_id, reads authenticated neutral p0 captures, never original registers.",
+        ("get_case", "Inspect at most three captured hits per page. hit_index starts at a zero-based hit; tail=true selects the final page. tail=false may accompany hit_index or state_id; true cannot. Repeat all query arguments unchanged for cursors. include_all_obs=true returns every bound observation slot, not raw stack or full clamps. For CWE-805, state_id reads stack bytes or, with clamp_index, exact indexed clamps instead. Without result_id, reads authenticated neutral p0 captures, never original registers.",
          {"case_id": identifier, "result_id": identifier, "state_id": identifier, "cursor": cursor,
+          "clamp_index": {"type": "integer", "minimum": 0, "maximum": 255,
+                          "description": "With state_id only: first raw clamp index for a 16-pair page, including zero pairs. Excludes stack_offset."},
+          "stack_offset": {"type": "integer", "minimum": 0, "maximum": 1048575,
+                           "description": "With state_id only: zero-based captured stack byte offset for up to 512 bytes. Excludes clamp_index."},
           "hit_index": {"type": "integer", "minimum": 0, "maximum": 2147483647},
           "tail": {"type": "boolean"}, "include_all_obs": {"type": "boolean"}}, ["case_id"]),
         ("evaluate_predicate", "Check existing captures only; return missed target crashes and regressions. Does not execute.",
@@ -114,17 +121,17 @@ def _offset(context, scope, cursor):
         raise ToolError("invalid_cursor", "cursor was not issued in this context")
     if record[0] != canonical(scope):
         raise ToolError("invalid_cursor", "cursor belongs to another query; repeat all query arguments unchanged "
-                        "(case_id, result_id, state_id, include_all_obs, hit_index, tail for get_case; "
+                        "(case_id, result_id, state_id, include_all_obs, hit_index, tail, clamp_index, stack_offset for get_case; "
                         "domain, result_id, filters, same_as for list_cases; "
                         "procedure_id, view, site, window, facet, address for analysis), or omit cursor to start a new query")
     return record[1]
 
 
-def _page(context, scope, records, cursor, *, start=0):
+def _page(context, scope, records, cursor, *, start=0, size=STATE_PAGE_SIZE):
     offset = _offset(context, scope, cursor) if cursor is not None else start
     if offset >= len(records) and offset:
         raise ToolError("invalid_cursor", "cursor outside result")
-    end = min(offset + STATE_PAGE_SIZE, len(records))
+    end = min(offset + size, len(records))
     result = {"items": records[offset:end], "offset": offset, "total": len(records)}
     if end < len(records):
         result["next_cursor"] = _cursor(context, scope, end)
@@ -200,21 +207,29 @@ def _case_examples(context, dataset, args, *, check=None):
         raise ToolError("out_of_scope", str(error)) from None
     except ValueError as error:
         raise ToolError("invalid_arguments", str(error)) from None
+    include_other = (filters.get('candidate_outcome') == 'other_crash'
+                     or 'candidate_outcome' in (same_as or {}).get('features', ()))
     result = sample_cases(dataset, records, predicate=(evaluation or {}).get("predicate"),
-                          check=check, population=population)
+                          check=check, population=population, include_other_crashes=include_other)
     for examples in result.values():
         for example in examples:
             context._evidence_ids.add(example["case_id"])
-    result['search'] = {'offset': offset, 'examined': len(window), 'total': len(entries),
-                        'complete': end == len(entries)}
+    search = {'offset': offset, 'examined': len(window), 'matched': len(records),
+              'total': len(entries), 'remaining': len(entries) - end, 'complete': end == len(entries)}
+    if records and not any(result.values()):
+        search['note'] = ('Matches lack a displayable outcome for this query. Unknown outcomes are not normal; '
+                          'use result_id and candidate_outcome=other_crash to inspect other candidate crashes.')
+    result['search'] = search
     if end < len(entries):
         result['next_cursor'] = _cursor(context, query, end)
+        search['next_action'] = (f'Partial search: {len(records)} matches in this window only; '
+                                 f'{search["remaining"]} cases unexamined. Repeat list_cases with cursor=next_cursor '
+                                 'and all other arguments unchanged.')
     if evaluation is None and set(filters) & {'baseline_outcome', 'register'}:
         from .cases import _states
-        scoped = [record for record in population if domain in ('all', record['report']['domain'])]
-        missing = sum((record['report']['neutral_baseline']['outcome'] == 'unknown'
-                       if 'baseline_outcome' in filters else False)
-                      or ('register' in filters and not _states(dataset, record)) for record in scoped)
+        # An explicit similarity reference outside the window is not an examined case.
+        missing = sum(('baseline_outcome' in filters and population[i]['report']['neutral_baseline']['outcome'] == 'unknown')
+                      or ('register' in filters and not _states(dataset, population[i])) for i in range(len(window)))
         if missing:
             result['note'] = (f'{missing} examined cases lack the authenticated neutral p0 outcome or captured hits '
                               'required by these filters. Original outcomes do not supply neutral registers. '
@@ -236,6 +251,25 @@ def _resolve_case(dataset, case_id):
         return resolve_case(dataset, case_id)
     except ValueError:
         raise ToolError("out_of_scope", "use a returned case_id") from None
+
+
+def _clamp(clamps, index):
+    begin, end = clamps[index]
+    return {'index': index, 'begin': str(begin), 'end': str(end)}
+
+
+def _clamp_preview(clamps):
+    # Preserve evaluator order and raw indices; (0, 0) is still a real input.
+    pairs = []
+    zeros = clamps.count((0, 0))
+    if zeros < len(clamps):
+        for index in reversed(range(len(clamps))):
+            if clamps[index] != (0, 0):
+                pairs.append(_clamp(clamps, index))
+                if len(pairs) == _CLAMP_PREVIEW_SIZE:
+                    break
+    return {'total': len(clamps), 'zero_pairs': zeros, 'items': pairs,
+            'omitted_nonzero': len(clamps) - zeros - len(pairs)}
 
 
 def _case_detail(context, dataset, args, *, check=None):
@@ -265,7 +299,12 @@ def _case_detail(context, dataset, args, *, check=None):
     state_id = args.get("state_id")
     if ('hit_index' in args and args.get('tail', False)) or (state_id is not None and ('hit_index' in args or args.get('tail', False))):
         raise ToolError('invalid_arguments', 'hit_index, tail and state_id are mutually exclusive')
+    clamp_index, stack_offset = args.get('clamp_index'), args.get('stack_offset')
+    if clamp_index is not None or stack_offset is not None:
+        if state_id is None or (clamp_index is not None and stack_offset is not None):
+            raise ToolError('invalid_arguments', 'clamp_index or stack_offset requires state_id; choose only one')
     query_scope = {'case_id': case['id'], 'result_id': result_id, 'state_id': state_id,
+                   'clamp_index': clamp_index, 'stack_offset': stack_offset,
                    'include_all_obs': include_all, 'hit_index': args.get('hit_index'), 'tail': args.get('tail', False)}
     state_scope = {'kind': 'states', **query_scope}
     if (capture is None or capture.get("complete") is not True
@@ -302,17 +341,17 @@ def _case_detail(context, dataset, args, *, check=None):
                 contrast_cases.append(_resolve_case(dataset, case_id))
                 if len(contrast_cases) == CONTRAST_LIMIT:
                     break
-        records = case_records(dataset, evaluation if result_id else None, cases=contrast_cases,
-                               cache_dir=context.cache_dir or context.run_dir / 'cache', check=check, refresh=True)
-        record = {**(neutral_record or {}), 'case': case, 'evaluated': evaluated, 'report': report, 'states': states}
-        records.append(record)
-        _prepare_observations(dataset, records, evaluation.get('predicate'), check=check)
-        selected = record['_obs_slots']
+            records = case_records(dataset, evaluation if result_id else None, cases=contrast_cases,
+                                   cache_dir=context.cache_dir or context.run_dir / 'cache', check=check, refresh=True)
+            record = {**(neutral_record or {}), 'case': case, 'evaluated': evaluated, 'report': report, 'states': states}
+            records.append(record)
+            _prepare_observations(dataset, records, evaluation.get('predicate'), check=check)
+            selected = record['_obs_slots']
         result['observation_view'] = {'total_slots': dataset.observation_binding()['count'],
                                       'include_all_obs': include_all,
                                       'contrast_cases_examined': len(contrast_cases),
-                                      'ranking_scope': 'requested_case_and_fresh_displayed_examples'}
-        if record.get('_obs_contrast'):
+                                      'ranking_scope': 'all_slots' if include_all else 'requested_case_and_fresh_displayed_examples'}
+        if not include_all and record.get('_obs_contrast'):
             result['observation_view']['same_register_contrast'] = record['_obs_contrast']
             context._evidence_ids.add(record['_obs_contrast']['case_id'])
 
@@ -325,10 +364,10 @@ def _case_detail(context, dataset, args, *, check=None):
                                for name, position in predicates.REGISTER_TO_VAR.items()}}
         if state.observation_status:
             value['observations'] = _project_observations(state, selected, include_all=include_all)
-        if state.clamps:
-            value["clamps"] = [[str(begin), str(end)] for begin, end in state.clamps]
-        if state.is_CWE805 and state.stack:
-            value["stack_bytes"] = len(state.stack)
+        if state.is_CWE805:
+            if clamp_index is None:
+                value['clamps'] = _clamp_preview(state.clamps)
+            value['stack_bytes'] = len(state.stack)
         return value
 
     if state_id is None:
@@ -338,6 +377,11 @@ def _case_detail(context, dataset, args, *, check=None):
         page = _page(context, state_scope, range(len(states)), args.get("cursor"), start=start)
         page["items"] = [project(index) for index in page["items"]]
         result["states"] = page
+        if states and states[0].is_CWE805:
+            result['capture_view'] = (f'At most {_CLAMP_PREVIEW_SIZE} clamps per hit in descending index order; '
+                                      '(0,0) pairs are counted, not shown. Evaluation retains the full capture. '
+                                      'Use get_case with state_id and clamp_index (raw pairs ascending) '
+                                      'or stack_offset (bytes) for exact data.')
         return result
     prefix = scope + ":hit:"
     if not state_id.startswith(prefix) or not state_id[len(prefix):].isdecimal():
@@ -346,12 +390,23 @@ def _case_detail(context, dataset, args, *, check=None):
     if index >= len(states) or state_id != prefix + str(index):
         raise ToolError("out_of_scope", "state does not belong to this observation")
     state = states[index]
+    if clamp_index is not None:
+        if clamp_index >= len(state.clamps):
+            raise ToolError('invalid_arguments', 'clamp_index is outside the captured CWE-805 clamps')
+        page = _page(context, {'kind': 'clamps', **query_scope}, range(len(state.clamps)), args.get('cursor'),
+                     start=clamp_index, size=_CLAMP_PAGE_SIZE)
+        page['items'] = [_clamp(state.clamps, i) for i in page['items']]
+        result['state'] = project(index)
+        result['clamps'] = page
+        return result
     stack = state.stack if state.is_CWE805 else b""
+    if stack_offset is not None and stack_offset >= len(stack):
+        raise ToolError('invalid_arguments', 'stack_offset is outside the captured CWE-805 stack')
     stack_scope = {'kind': 'stack', **query_scope}
-    offset = _offset(context, stack_scope, args.get("cursor"))
+    offset = _offset(context, stack_scope, args['cursor']) if 'cursor' in args else stack_offset or 0
     if offset >= len(stack) and offset:
         raise ToolError("invalid_cursor", "cursor outside captured stack")
-    end = min(offset + 4096, len(stack))
+    end = min(offset + _STACK_PAGE_BYTES, len(stack))
     result["state"] = project(index)
     result["stack"] = {"hex": stack[offset:end].hex(), "byte_offset": offset, "total_bytes": len(stack)}
     if end < len(stack):

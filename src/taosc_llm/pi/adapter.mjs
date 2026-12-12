@@ -250,7 +250,7 @@ async function loadSdk(root) {
   return { sdk: imports['@earendil-works/pi-coding-agent'], ai: imports['@earendil-works/pi-ai'], chat: await import(pathToFileURL(streamEntry).href) };
 }
 
-// Strict validation is deliberately small: the host's five schemas use this subset.
+// The host supplies all tool properties, enums and bounds; do not duplicate them here.
 // Unsupported schema vocabulary fails closed rather than silently weakening checks.
 function schemaSupported(schema, depth = 0) {
   insist(object(schema) && depth < 16, 'invalid_tool_schema');

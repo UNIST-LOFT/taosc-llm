@@ -6,7 +6,7 @@ from binradar import binradar_taosc_predicates as predicates
 
 from taosc_llm.family import parse_candidate
 from taosc_llm.no_llm.model import SearchLimits
-from taosc_llm.no_llm.observation_atoms import rank_atoms
+from taosc_llm.no_llm.observation_atoms import cwe_comparisons, rank_atoms
 from taosc_llm.no_llm.space import Space
 
 
@@ -70,6 +70,148 @@ class Captures:
                          limit=32, predict=self.predict)
         arguments.update(kwargs)
         return rank_atoms(**arguments)
+
+
+def _cwe_state(values, *, request=0, status=None, clamps=((0, 0),) * 256):
+    registers = [0] * 16
+    registers[predicates.REGISTER_TO_VAR["rdx"]] = request
+    return predicates.CachedSnapshot(
+        0, 0, tuple(registers), clamps=clamps, observation_values=values,
+        observation_status=status if status is not None else (0,) * len(values),
+        observation_plan_crc32=123,
+    )
+
+
+def _cwe_predictions(bound, rows, targets, normals):
+    result = {}
+    for atom in cwe_comparisons(slots=bound, states=rows, targets=targets, normals=normals):
+        parsed = parse_candidate("ERM CWE-805", atom, observation_count=len(bound)).parsed
+        branches = tuple(predicates.evaluate_cached_branch(parsed, row) for row in rows)
+        assert 2 not in branches
+        result[parsed] = branches
+    return result
+
+
+def test_cwe_high_slot_preserves_exact_fit_without_tracked_allocations():
+    # Neither the observation nor the request alone separates these rows.
+    bound = slots(64, **{"63": {"semantic_kind": "size_or_index"}})
+    rows = [_cwe_state((7,) * 63 + (size,), request=request)
+            for size, request in ((9, 8), (8, 9), (8, 8), (9, 9), (1 << 63, 9))]
+    rows.append(_cwe_state((7,) * 63 + (0,), request=8, status=(0,) * 63 + (1,)))
+    targets = {f"case-{i}": (0,) * 100 + (1,) for i in range(100)}
+    predictions = _cwe_predictions(bound, rows, targets, {"normal": (2, 3, 4)})
+    expected = parse_candidate("ERM CWE-805", "valid(o63) && o63 >= s->rdx", observation_count=64)
+    assert expected.parsed in tuple(predictions)[:3]
+    assert predictions[expected.parsed] == (0, 1, 0, 0, 0, 1)
+
+
+@pytest.mark.parametrize("boundary, other, op", [
+    (724, 723, ">="), (724, 725, "<="), ((1 << 64) - 1, 7, ">="), (7, 1 << 63, "<="),
+])
+def test_cwe_unsigned_normal_boundaries_skip_unavailable_payloads(boundary, other, op):
+    rows = [_cwe_state((other,)), _cwe_state((boundary,)), _cwe_state((0,), status=(2,))]
+    predictions = _cwe_predictions(slots(1), rows, {"target": (0,)}, {"normal": (1,)})
+    expected = parse_candidate("ERM CWE-805", f"valid(o0) && o0 {op} {boundary}", observation_count=1)
+    assert predictions[expected.parsed] == (1, 0, 1)
+
+
+@pytest.mark.parametrize("decoys", [0, 63])
+def test_cwe_overlapping_tail_keeps_high_coverage_cuts_under_pressure(decoys):
+    # Two zero-regression cuts per decoy would exhaust a regression-only queue.
+    rows = [_cwe_state((level,) * decoys + (value,))
+            for level, value in ((1, 34), (2, 476), (2, 34), (2, 724))]
+    targets = {"low": (0,), **{f"middle-{i}": (1,) for i in range(63)}}
+    normals = {"low": (2,), **{f"middle-{i}": (1,) for i in range(4)}, "high": (3,)}
+    bound = slots(decoys + 1)
+    predictions = _cwe_predictions(bound, rows, targets, normals)
+    name = f"o{decoys}"
+    for cut in (">= 724", "> 476"):
+        expected = parse_candidate("ERM CWE-805", f"valid({name}) && {name} {cut}",
+                                   observation_count=len(bound))
+        assert predictions[expected.parsed] == (1, 1, 1, 0)
+    if not decoys:
+        # The narrower, less regressive alternative still matters.
+        assert (1, 0, 1, 0) in predictions.values()
+
+
+@pytest.mark.parametrize("normal, target, op", [(1, 3, ">"), (3, 1, "<")])
+def test_cwe_all_sample_cut_does_not_displace_usable_strict_bound(normal, target, op):
+    rows = [_cwe_state((value,)) for value in (normal, 2, target)]
+    predictions = _cwe_predictions(slots(1), rows, {"first": (1,), "second": (2,)}, {"normal": (0,)})
+    expected = parse_candidate("ERM CWE-805", f"valid(o0) && o0 {op} 2", observation_count=1)
+    assert predictions[expected.parsed] == (1, 1, 0)
+
+
+def test_cwe_nullable_relationship_preserves_unavailable_normals_without_losing_targets():
+    rows = [_cwe_state((8,), request=9), _cwe_state((9,), request=9),
+            _cwe_state((0,), request=9, status=(2,)), _cwe_state((10,), request=11)]
+    predictions = _cwe_predictions(slots(1), rows, {"target": (0,)}, {"fit": (1,), "missing": (2,)})
+    for rhs, last in (("s->rdx", 1), ("9", 0)):
+        positive = parse_candidate("ERM CWE-805", f"valid(o0) && o0 >= {rhs}", observation_count=1)
+        negative = parse_candidate("ERM CWE-805", f"!valid(o0) || o0 >= {rhs}", observation_count=1)
+        assert predictions[positive.parsed] == (1, 0, 1, last)
+        assert predictions[negative.parsed] == (1, 0, 0, last)
+        assert tuple(predictions).index(negative.parsed) < tuple(predictions).index(positive.parsed)
+
+
+def test_cwe_nullable_relation_can_preserve_the_only_normal():
+    rows = [_cwe_state((8,), request=9), _cwe_state((0,), request=9, status=(2,))]
+    predictions = _cwe_predictions(slots(1), rows, {"target": (0,)}, {"missing": (1,)})
+    expected = parse_candidate("ERM CWE-805", "!valid(o0) || o0 >= s->rdx", observation_count=1)
+    assert predictions[expected.parsed] == (1, 0)
+
+
+def test_cwe_nullable_cuts_refit_mixed_available_and_missing_target_hits():
+    rows = [_cwe_state((value,)) for value in (1, 2, 3)]
+    rows.append(_cwe_state((0,), status=(1,)))
+    # The positive guard already covers the second target at its missing hit.
+    # The OR policy needs the wider cut to reach that target at its valid hit.
+    predictions = _cwe_predictions(slots(1), rows, {"low": (0,), "mixed": (3, 1)},
+                                   {"overlap": (1,), "high": (2,)})
+    positive = parse_candidate("ERM CWE-805", "valid(o0) && o0 >= 2", observation_count=1)
+    negative = parse_candidate("ERM CWE-805", "!valid(o0) || o0 >= 3", observation_count=1)
+    assert predictions[positive.parsed] == (1, 0, 0, 1)
+    assert predictions[negative.parsed] == (1, 1, 0, 0)
+
+
+def test_cwe_pair_guards_each_unavailable_slot_even_outside_ranking():
+    rows = [_cwe_state(pair) for pair in ((8, 9), (8, 8), (9, 9), (9, 8))]
+    rows.extend((_cwe_state((0, 8), status=(2, 0)), _cwe_state((9, 0), status=(0, 3))))
+    predictions = _cwe_predictions(slots(2), rows, {"target": (0,)}, {"normal": (1, 2, 3)})
+    positive = parse_candidate("ERM CWE-805", "valid(o0) && valid(o1) && o0 >= o1", observation_count=2)
+    negative = parse_candidate("ERM CWE-805", "!valid(o0) || !valid(o1) || o0 >= o1", observation_count=2)
+    assert predictions[positive.parsed] == (1, 0, 0, 0, 1, 1)
+    assert predictions[negative.parsed] == (1, 0, 0, 0, 0, 0)
+
+
+def test_cwe_address_policy_uses_full_revision_not_just_witnesses():
+    bound = slots(5, **{"1": {"semantic_kind": "pointer"}, "2": {"semantic_kind": "size_or_index"}})
+    live = ((4096, 8192),) + ((0, 0),) * 255
+    rows = [_cwe_state((7, 7, 2 << 32, 4096, 7), clamps=live),
+            _cwe_state((8, 8, (2 << 32) + 1, 4097, 8), clamps=live),
+            _cwe_state((9, 9, 9, 9, 1 << 44))]
+    predictions = _cwe_predictions(bound, rows, {"target": (0,)}, {"normal": (1,)})
+    assert (1, 0, 0) in predictions.values()
+    for parsed in predictions:
+        # Only slot zero is portable; the others cannot even be operands.
+        predicates.validate_predicate_observations(parsed, 1)
+
+
+def test_cwe_comparison_budget_order_and_cancellation():
+    rows = [_cwe_state(tuple((i + offset) % 64 for i in range(64)), request=32)
+            for offset in range(8)]
+    args = dict(slots=slots(64), states=rows, targets={"first": (0,), "second": (3,)},
+                normals={"normal": (1, 2, 4, 5, 6, 7)})
+    proposals = tuple(cwe_comparisons(**args))
+    assert 0 < len(proposals) <= 160
+    args["targets"] = {"second": (3,), "first": (0,)}
+    assert proposals == tuple(cwe_comparisons(**args))
+
+    def cancel():
+        raise InterruptedError("cancelled")
+
+    with pytest.raises(InterruptedError, match="cancelled"):
+        next(cwe_comparisons(**args, check=cancel))
 
 
 def test_case_weighting_ignores_repeated_hits_not_normal_cases():

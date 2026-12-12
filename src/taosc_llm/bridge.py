@@ -62,6 +62,24 @@ class FinalReview:
     prompt: str | None
 
 
+def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, session_feedback: bool) -> str:
+    budgets = {key: getattr(provider, key) for key in (
+        "context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls")}
+    review = (" After the host outcome, a separate tool-free Markdown review may be requested in this session."
+              if session_feedback else "")
+    # Put the authoritative identity after all untrusted evidence and historical responses.
+    identity = {"schema_version": 1, "context_id": context.context_id}
+    return (context.initial_prompt() + "\nHost client budgets (not provider maxima): " + json.dumps(budgets)
+            + ". Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."
+            + review + "\nHost proposal contract for THIS round: use this context_id in every tool call. "
+            "Copy both fixed fields into your final JSON: " + json.dumps(identity) + ". "
+            "Add exactly five keys: decision, predicate, evidence_ids, assumptions, reason. "
+            "Cite only case_id, result_id or evidence_id values shown by the host; never guess handles "
+            "or copy them from a rejected proposal. Use evidence_ids=[] if unsure. "
+            "To keep the incumbent, abstain with predicate=null. Resubmitting any previously adjudicated "
+            "predicate ends refinement without another post-proposal evaluation.")
+
+
 async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                       command: list[str], run_id: str, journal: Path, *,
                       on_complete: Callable[[dict], Awaitable[FinalReview | None]] | None = None) -> dict:
@@ -243,12 +261,7 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
             await send({**envelope, "type": "start_turn", "request_id": request_id,
                         "provider": provider.public_dict(), "context_id": context.context_id,
                         "system_prompt": context.system_prompt(),
-                        "user_prompt": (context.initial_prompt() + "\nHost client budgets (not provider maxima): "
-                            + json.dumps({key: getattr(provider, key) for key in (
-                                "context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls")})
-                            + ". Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."
-                            + (" After the host outcome, a separate tool-free Markdown review may be requested in this session."
-                               if on_complete is not None else "")),
+                        "user_prompt": _synthesis_prompt(context, provider, session_feedback=on_complete is not None),
                         **({"session_feedback": True} if on_complete is not None else {}),
                         "tools": context.tool_definitions(), "private_dir": private,
                         "session_path": str(journal.with_suffix(".pi.jsonl").absolute()),

@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 import stat
+import zlib
 
 import pytest
 
@@ -281,6 +282,101 @@ def test_binary_payload_is_durable_content_addressed_and_immutable(tmp_path):
     assert (directory / reference["path"]).read_bytes() == data
 
 
+def test_compressed_reports_and_captures_keep_raw_identity_and_public_json(tmp_path):
+    directory = tmp_path / "search"
+    raw = b"ordered-vector\0" * 2048
+    with Journal(directory, IDENTITY) as journal:
+        capture = journal.store_bytes(raw, suffix=".brch")
+        assert capture["path"].endswith(".brch.zlib")
+        assert capture["sha256"] == hashlib.sha256(raw).hexdigest()
+        assert zlib.decompress((directory / capture["path"]).read_bytes()) == raw
+        report = {"cases": [{"capture": {**capture, "path": str(directory / capture["path"])},
+                             "branches": [1, 0, 0] * 12000}]}
+        data = canonical(report)
+        private = journal.store(report, compress=True)
+        assert private["path"].endswith(".json.zlib")
+        assert (directory / private["path"]).stat().st_size < len(data)
+        journal.append("evaluation", {"result": private})
+        public = journal.public_json(private)
+        assert public["sha256"] == private["sha256"] == hashlib.sha256(data).hexdigest()
+        assert (directory / public["path"]).read_bytes() == data
+        journal.append("result", {"result": journal.store({"evaluation": public})})
+    old = snapshot(directory)
+    with Journal(directory, IDENTITY, resume=True) as journal:
+        assert journal.load(private) == journal.load(public) == report
+        assert journal.store_bytes(raw, suffix=".brch") == capture
+        assert journal.store(report, compress=True) == private
+        assert journal.public_json(private) == public
+    assert all((directory / name).read_bytes() == data for name, data in old.items())
+
+
+@pytest.mark.parametrize("target", ["report", "capture"])
+@pytest.mark.parametrize("damage", ["trailing", "truncated", "different"])
+def test_compressed_journal_rejects_damaged_dependency_even_with_valid_zlib(
+        tmp_path, target, damage):
+    directory = tmp_path / "search"
+    with Journal(directory, IDENTITY) as journal:
+        capture = journal.store_bytes(b"vector" * 2048, suffix=".brch")
+        report = journal.store({"capture": capture, "diagnostic": "x" * 65536}, compress=True)
+        state = journal.store({"pending": [{"evaluation": report}]})
+        journal.append("checkpoint", {"state": state})
+        path = directory / (report if target == "report" else capture)["path"]
+        raw = path.read_bytes()
+        changed = {"trailing": raw + zlib.compress(b""), "truncated": raw[:-1],
+                   "different": zlib.compress(b"{}" if target == "report" else b"vector2" * 2048)}
+        replace_bytes(path, changed[damage])
+        with pytest.raises(JournalError, match="checksum"):
+            journal.append("commit", {"state": state})
+        with pytest.raises(JournalError, match="checksum"):
+            journal.load(state)
+    old = snapshot(directory)
+    with pytest.raises(JournalError, match="checksum|compressed"):
+        with Journal(directory, IDENTITY, resume=True):
+            pass
+    assert snapshot(directory) == old
+
+
+@pytest.mark.parametrize('kind', ['report', 'capture'])
+def test_journal_rejects_oversized_compressed_files_before_inflation(tmp_path, monkeypatch, kind):
+    directory = tmp_path / 'search'
+    with Journal(directory, IDENTITY) as journal:
+        ref = (journal.store({'data': 'x' * 65536}, compress=True) if kind == 'report'
+               else journal.store_bytes(b'x' * 24288, suffix='.brch'))
+        journal.append('evaluation', {'result': ref})
+    limit = '_MAX_JSON_COMPRESSION' if kind == 'report' else 'MAX_COMPRESSED_CAPTURE_BYTES'
+    monkeypatch.setattr(module, limit, (directory / ref['path']).stat().st_size - 1)
+    with pytest.raises(JournalError, match='oversized compressed'):
+        with Journal(directory, IDENTITY, resume=True):
+            pass
+    assert len(segments(directory)) == 1
+
+
+def test_compressed_journal_rejects_excessive_decoded_size_before_resume(tmp_path, monkeypatch):
+    directory = tmp_path / "search"
+    with Journal(directory, IDENTITY) as journal:
+        report = journal.store({"diagnostic": "x" * 65536}, compress=True)
+        journal.append("evaluation", {"result": report})
+    monkeypatch.setattr(module, "_MAX_JSON_COMPRESSION", 65536)
+    with pytest.raises(JournalError, match="compressed"):
+        with Journal(directory, IDENTITY, resume=True):
+            pass
+    assert len(segments(directory)) == 1
+
+
+@pytest.mark.parametrize("raw", [b'{"cases":[],"cases":[]}', b'{"number":NaN}'])
+def test_compressed_dependency_graph_validates_json_before_memoization(tmp_path, raw):
+    with Journal(tmp_path / "search", IDENTITY) as journal:
+        digest = hashlib.sha256(raw).hexdigest()
+        path = f"payloads/{digest}.json.zlib"
+        payload = journal.directory / path
+        payload.write_bytes(zlib.compress(raw))
+        payload.chmod(0o400)
+        for _ in range(2):
+            with pytest.raises(JournalError, match="duplicate JSON key|invalid JSON constant"):
+                journal.append("evaluation", {"result": {"path": path, "sha256": digest}})
+        assert not journal.events
+
+
 def test_payload_publication_never_overwrites_a_racing_file(tmp_path, monkeypatch):
     directory = tmp_path / "search"
     with Journal(directory, IDENTITY) as journal:
@@ -300,6 +396,94 @@ def test_payload_publication_never_overwrites_a_racing_file(tmp_path, monkeypatc
                 journal.store({"value": 1})
         assert victim.read_bytes() == b"racing-file"
         assert not list((directory / "payloads").glob(".pending-*"))
+
+
+def race_payload(monkeypatch, path, data):
+    real_publish = module._publish
+
+    def race(parent, temporary, name):
+        assert name == path.name
+        path.write_bytes(data)
+        path.chmod(0o400)
+        real_publish(parent, temporary, name)
+
+    monkeypatch.setattr(module, "_publish", race)
+
+
+@pytest.mark.parametrize("suffix", [".json.zlib", ".brch.zlib"])
+def test_publication_race_keeps_and_authenticates_winning_encoding(tmp_path, monkeypatch, suffix):
+    directory = tmp_path / "search"
+    report = {"diagnostic": "x" * 65536}
+    raw = canonical(report) if suffix == ".json.zlib" else b"vector" * 2048
+    digest = hashlib.sha256(raw).hexdigest()
+    path = directory / "payloads" / (digest + suffix)
+    winner = zlib.compress(raw, level=9)
+
+    def store(journal):
+        if suffix == ".json.zlib":
+            return journal.store(report, compress=True)
+        return journal.store_bytes(raw, suffix=".brch")
+
+    with Journal(directory, IDENTITY) as journal:
+        syncs = []
+        real_sync = module.os.fsync
+
+        def sync(fd):
+            real_sync(fd)
+            if fd == journal._payloads:
+                syncs.append("directory")
+            elif path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
+                syncs.append("winner")
+
+        with monkeypatch.context() as patch:
+            race_payload(patch, path, winner)
+            patch.setattr(module.os, "fsync", sync)
+            ref = store(journal)
+        assert syncs == ["winner", "directory"]
+        assert ref == {"path": "payloads/" + path.name, "sha256": digest}
+        assert path.read_bytes() == winner
+        assert not list(path.parent.glob(".pending-*"))
+        assert store(journal) == ref
+        journal.append("evaluation", {"result": ref})
+    with Journal(directory, IDENTITY, resume=True) as journal:
+        assert store(journal) == ref
+        # Once authenticated, even a valid re-encoding breaks the physical binding.
+        replace_bytes(path, zlib.compress(raw, level=1))
+        with pytest.raises(JournalError, match="checksum"):
+            journal.append("commit", {"result": ref})
+
+
+@pytest.mark.parametrize("damage", ["wrong-content", "trailing", "after-sync"])
+def test_corrupt_publication_winner_poisons_writer(tmp_path, monkeypatch, damage):
+    directory = tmp_path / "search"
+    report = {"diagnostic": "x" * 65536}
+    raw = canonical(report)
+    path = directory / "payloads" / (hashlib.sha256(raw).hexdigest() + ".json.zlib")
+    wrong = zlib.compress(b"{}")
+    winner = zlib.compress(raw, level=9)
+    if damage == "wrong-content":
+        winner = wrong
+    elif damage == "trailing":
+        winner += wrong
+
+    with Journal(directory, IDENTITY) as journal:
+        real_sync = module.os.fsync
+
+        def sync(fd):
+            real_sync(fd)
+            if fd == journal._payloads:
+                replace_bytes(path, wrong)
+
+        with monkeypatch.context() as patch:
+            race_payload(patch, path, winner)
+            if damage == "after-sync":
+                patch.setattr(module.os, "fsync", sync)
+            with pytest.raises(JournalError, match="checksum|compressed|replaced or modified"):
+                journal.store(report, compress=True)
+        assert path.read_bytes() == (wrong if damage == "after-sync" else winner)
+        assert not list(path.parent.glob(".pending-*"))
+        with pytest.raises(RuntimeError, match="healthy"):
+            journal.append("commit", {})
 
 
 def test_unpublished_payload_from_a_killed_writer_does_not_block_reuse(tmp_path):

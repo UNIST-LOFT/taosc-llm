@@ -11,9 +11,53 @@ import os
 from pathlib import Path
 import re
 import stat
+import zlib
 
 from binradar import binradar_setup, observation_plan
 from binradar import binradar_taosc_predicates as predicates
+
+
+_MIN_CAPTURE_COMPRESSION = 4 * 1024
+MAX_COMPRESSED_CAPTURE_BYTES = 64 * 1024 * 1024
+
+
+def encode_capture_bytes(raw: bytes) -> tuple[str, bytes]:
+    """Choose physical storage for an owned capture, never its hash identity."""
+    if _MIN_CAPTURE_COMPRESSION <= len(raw) <= MAX_COMPRESSED_CAPTURE_BYTES:
+        encoded = zlib.compress(raw, level=1)
+        if len(encoded) < len(raw):
+            return ".brch.zlib", encoded
+    return ".brch", raw
+
+
+def decompress_capture_bytes(data: bytes) -> bytes:
+    """Accept exactly one complete, size-bounded zlib stream."""
+    if len(data) > MAX_COMPRESSED_CAPTURE_BYTES:
+        raise ValueError("compressed-capture-too-large")
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(data, MAX_COMPRESSED_CAPTURE_BYTES + 1)
+    except zlib.error as exc:
+        raise ValueError("invalid-compressed-capture") from exc
+    if len(raw) > MAX_COMPRESSED_CAPTURE_BYTES:
+        raise ValueError("compressed-capture-too-large")
+    if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError("invalid-compressed-capture")
+    return raw
+
+
+def read_capture_bytes(path: Path) -> bytes:
+    """Read an owned BRCH file; callers authenticate the returned wire bytes."""
+    if not path.name.endswith(".brch.zlib"):
+        return path.read_bytes()
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > MAX_COMPRESSED_CAPTURE_BYTES:
+            raise ValueError("compressed-capture-too-large")
+        data = stream.read(size + 1)
+        if len(data) != size:
+            raise ValueError("invalid-compressed-capture")
+    return decompress_capture_bytes(data)
 
 
 def canonical(value: object) -> bytes:
@@ -255,19 +299,19 @@ class PreparedDataset:
         return factory()
 
     def _capture_payload(self, capture: dict) -> bytes:
-        def read_record(record):
+        def read_record(record, *, brch=False):
             path = Path(record["path"])
             absolute = path.is_absolute()
             if not absolute:
                 path = bound_path(self.root, record["path"])
-            raw = path.read_bytes()
+            raw = read_capture_bytes(path) if absolute and brch else path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ValueError("capture-hash-mismatch" if absolute
                                  else f"dataset hash mismatch: {record['path']}")
             return raw
         if "sidecar" in capture:
             read_record(capture["sidecar"])
-        return read_record(capture)
+        return read_record(capture, brch=True)
 
     def _parsed_capture(self, capture: dict) -> tuple[predicates.CachedSnapshot, ...]:
         # Parsing is context-free, but every referenced path and sidecar must
@@ -391,23 +435,24 @@ class _ValidatedDataset(PreparedDataset):
         sidecar = capture.get("sidecar")
         if sidecar is not None:
             self._record_bytes(sidecar)
-        return self._record_bytes(capture)
+        return self._record_bytes(capture, brch=True)
 
-    def _record_bytes(self, record: dict) -> bytes:
+    def _record_bytes(self, record: dict, *, brch=False) -> bytes:
         key = (record["path"], record["sha256"])
         def load():
             path = Path(record["path"])
             absolute = path.is_absolute()
             if not absolute:
                 path = self._path(record["path"])
-            raw = path.read_bytes()
+            raw = read_capture_bytes(path) if absolute and brch else path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ValueError("capture-hash-mismatch" if absolute
                                  else f"dataset hash mismatch: {record['path']}")
             if not absolute:
                 self._verified[key] = path
             return raw
-        return self._memo("record-bytes", key, load)
+        # A decoded capture cannot vouch for the physical bytes of a sidecar.
+        return self._memo("record-bytes" if brch else "sidecar-bytes", key, load)
 
     def _path(self, relative):
         self._ensure_active()

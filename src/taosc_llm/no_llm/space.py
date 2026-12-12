@@ -7,16 +7,19 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
+import re
 from typing import NamedTuple
 
 from binradar import binradar_taosc_predicates as predicates
 
 from ..family import parse_candidate
+from .cwe import ClampIndex
 from .model import SearchLimits
-from .observation_atoms import _address_literal, rank_atoms
+from .observation_atoms import _address_literal, cwe_comparisons, rank_atoms
 
 Clause = tuple[str, ...]
 _FORMATS = ("ERM generic", "ERM CWE-805")
+_CWE_LITERAL_THRESHOLD = re.compile(r" (?:==|!=|<=?|>=?) [0-9]+\)$")
 _REGISTERS = tuple(predicates.REGISTER_TO_VAR)
 _COMPARISONS = ("==", "!=", "<", ">=", ">", "<=")
 _BINARY = ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>")
@@ -150,8 +153,9 @@ def _pointer(cell: str) -> str:
     return f"{cell} >= i->begin && {cell} < i->end"
 
 
-def _size(cell: str, scale: int) -> str:
-    return f"{scale} * {cell} < i->end - i->begin"
+def _sizes(cell: str, scale: int) -> Iterator[str]:
+    for op in ("<=", "<"):
+        yield f"{scale} * {cell} {op} i->end - i->begin"
 
 
 def _register_pointers() -> Iterator[str]:
@@ -162,7 +166,7 @@ def _register_pointers() -> Iterator[str]:
 def _register_sizes() -> Iterator[str]:
     for scale in (1, 2, 4, 8):
         for register in _REGISTERS:
-            yield _size(f"s->{register}", scale)
+            yield from _sizes(f"s->{register}", scale)
 
 
 def _stack_pointers(extent: int) -> Iterator[str]:
@@ -173,7 +177,25 @@ def _stack_pointers(extent: int) -> Iterator[str]:
 def _stack_sizes(extent: int, width: int) -> Iterator[str]:
     for index in range(min(extent // (width // 8), 65536)):
         for scale in (1, 2, 4, 8):
-            yield _size(f"((uint{width}_t *)s->rsp)[{index}]", scale)
+            yield from _sizes(f"((uint{width}_t *)s->rsp)[{index}]", scale)
+
+
+def _cwe_pool(extent, limit, check):
+    # These streams have disjoint typed operands and produce no duplicates.
+    # The largest referenced cell, not the recorder's stack capacity, bounds
+    # the bytes visible to this search (including atoms not yet shortlisted).
+    pool, required = [], 0
+    for expression in _round_robin([_register_pointers(), _register_sizes(),
+                                    _stack_pointers(extent),
+                                    *(_stack_sizes(extent, width) for width in (8, 16, 32))]):
+        if check is not None:
+            check()
+        candidate = parse_candidate("ERM CWE-805", expression)
+        required = max(required, candidate.required_stack_bytes)
+        pool.append(candidate.expression)
+        if len(pool) == limit:
+            break
+    return tuple(pool), required
 
 
 def atoms(patch_format: str, snapshots: list[predicates.CachedSnapshot],
@@ -195,12 +217,8 @@ def atoms(patch_format: str, snapshots: list[predicates.CachedSnapshot],
         if cwe:
             extent = len(snapshot.stack) if extent is None else min(extent, len(snapshot.stack))
     if cwe:
-        extent = extent or 0
-        stream = _round_robin([_register_pointers(), _register_sizes(),
-                               _stack_pointers(extent),
-                               *(_stack_sizes(extent, width) for width in (8, 16, 32))])
-    else:
-        stream = _generic_atoms(snapshots, limits.operand_depth, check)
+        return _cwe_pool(extent or 0, limits.max_atoms, check)[0]
+    stream = _generic_atoms(snapshots, limits.operand_depth, check)
     result = []
     seen: set[str] = set()
     for expression in stream:
@@ -337,6 +355,10 @@ class Space:
         self._guided = (patch_format == "ERM generic" and bool(crashes)
                         and limits.search_policy in ("boundaries", "balanced", "composed", "adaptive", "stratified-v2"))
         self._check = check
+        self._clamps = None
+        if patch_format == "ERM CWE-805":
+            self._fallback, self._stack_limit = _cwe_pool(
+                predicates.CACHED_SNAPSHOT_MAX_STACK_SIZE, limits.max_atoms, check)
         self._snapshots: dict[str, tuple[predicates.CachedSnapshot, ...]] = {}
         self._cache: OrderedDict[tuple[Clause, ...], _Prediction] = OrderedDict()
         self._cache_limit = max(32, min(4096, limits.max_atoms + limits.beam_width * limits.max_clauses))
@@ -357,6 +379,7 @@ class Space:
         neutral/multihit union used for scheduling. Neither union membership nor
         an ordered prediction authenticates an execution or an ownership proof.
         """
+        cwe = self.patch_format == "ERM CWE-805"
         updated = dict(self._snapshots)
         flattened = getattr(self, "_flat", [])
         distinct = getattr(self, "_positions", {})
@@ -385,6 +408,10 @@ class Space:
                             flattened, distinct = list(flattened), dict(distinct)
                             own_states = True
                         position = distinct[key] = len(flattened)
+                        if cwe:
+                            registers, clamps, values, status, crc, stack = key
+                            state = predicates.CachedSnapshot(state.patch_id, state.branch, registers,
+                                                              clamps, stack, values, status, crc)
                         flattened.append(state)
                     selected.append(position)
                     if position not in members and (added_members is None or position not in added_members):
@@ -398,7 +425,7 @@ class Space:
                     union_members[case] = members.union(added)
                 selected = tuple(selected)
                 order_changed |= indices.get(case) != selected
-                updated[case] = rows
+                updated[case] = tuple(flattened[i] for i in selected) if cwe else rows
                 indices[case] = selected
             if require_revision and not batch_changed:
                 raise ValueError("checkpoint prediction history did not advance revision")
@@ -408,7 +435,6 @@ class Space:
             self._snapshots, self._indices = updated, indices
             self.capture_revision += int(order_changed)
             return
-        cwe = self.patch_format == "ERM CWE-805"
         # Keep an ordinal even for a known case without captures. Missing or
         # empty traces contribute no branch bits and cannot satisfy an owner.
         cases = sorted(updated.keys() | self._crashes | self._normals)
@@ -438,19 +464,28 @@ class Space:
         signatures = OrderedDict(getattr(self, "_signature_cache", ()))
         columns = dict(getattr(self, "_columns", {}))
         predict = lambda expression: self._signature(expression, flattened, environments, signatures)
-        generated = atoms(self.patch_format, flattened, self.limits, check=self._check)
+        clamps = None
+        if cwe:
+            clamps = ClampIndex(flattened, state_cases,
+                                len(self._slots) if self.observation_policy else None,
+                                self.limits.max_atoms, self._check, self._clamps)
+            extent = min((len(row.stack) for row in flattened), default=0)
+            generated = (self._fallback if extent == self._stack_limit else
+                         _cwe_pool(extent, self.limits.max_atoms, self._check)[0])
+        else:
+            generated = atoms(self.patch_format, flattened, self.limits, check=self._check)
         global_signatures = ()
         if self.observation_policy:
             targets = {case: unions.get(case, ()) for case in sorted(self._crashes)}
             normals = {case: unions.get(case, ()) for case in sorted(self._normals)}
             if cwe:
-                generated = self._cwe_atoms(generated, targets, normals, predict)
+                generated = self._cwe_atoms(generated, targets, normals, clamps, case_bits)
             else:
                 generated = rank_atoms(slots=self._slots, groups=self._groups, states=flattened,
                                        targets=targets, normals=normals, limit=self.limits.max_atoms,
                                        predict=predict, fallback=generated, columns=columns,
                                        operand_depth=self.limits.operand_depth, check=self._check)
-            global_signatures = tuple(predict(atom) for atom in generated)
+                global_signatures = tuple(predict(atom) for atom in generated)
             retained = ()
         elif self._guided:
             union_rows = {case: tuple(flattened[index] for index in trace) for case, trace in unions.items()}
@@ -487,6 +522,7 @@ class Space:
         self._neutral_cases = self._pack_cases(nonempty_cases, 0, 0)
         self._true_cases = self._pack_cases(0, nonempty_cases, 0)
         self._flat = flattened
+        self._clamps = clamps
         self._environments = tuple(environments) if environments is not None else None
         self._cache.clear()
         self._signature_cache = signatures
@@ -528,9 +564,16 @@ class Space:
         self._indices, self._snapshots = indices, snapshots
 
     def _state_key(self, state):
-        return (state.registers, state.clamps, state.observation_values,
-                state.observation_status, state.observation_plan_crc32,
-                state.stack if self.patch_format == "ERM CWE-805" else b"")
+        clamps, stack = state.clamps, b""
+        if self.patch_format == "ERM CWE-805":
+            if not clamps:
+                raise ValueError("snapshot family does not match patch-format")
+            # Keep the FIRST visit in reverse scan order, including (0,0):
+            # it can trap or satisfy an observation even before a real bound.
+            clamps = tuple(reversed(dict.fromkeys(reversed(clamps))))
+            stack = state.stack[:self._stack_limit]
+        return (state.registers, clamps, state.observation_values,
+                state.observation_status, state.observation_plan_crc32, stack)
 
     def _signature(self, expression, states, environments, cache=None):
         if cache is None:
@@ -575,50 +618,46 @@ class Space:
             cache.popitem(last=False)
         return result
 
-    def _cwe_atoms(self, fallback, targets, normals, predict):
-        # Closed safe leaves only. Each candidate is evaluated as one complete
-        # same-clamp tree; generic rank_atoms must never score CWE leaves.
+    def _cwe_atoms(self, fallback, targets, normals, clamps, case_bits):
         def proposals():
             for slot in self._slots:
                 cell = f"o{slot['id']}"
-                for leaf in (_pointer(cell), *(_size(cell, scale) for scale in (1, 2, 4, 8))):
-                    yield f"valid({cell}) && ({leaf})"
+                yield f"valid({cell}) && ({_pointer(cell)})"
+                yield f"valid({cell})"
+                for scale in (1, 2, 4, 8):
+                    for leaf in _sizes(cell, scale):
+                        yield f"valid({cell}) && ({leaf})"
 
-        def activated(bits, population):
-            count = 0
-            for trace in population.values():
-                if self._check is not None:
-                    self._check()
-                for turn, index in enumerate(trace):
-                    if self._check is not None and turn % 256 == 0:
-                        self._check()
-                    if bits[index // 8] & (1 << (index % 8)):
-                        count += 1
-                        break
-            return count
-
-        ranked = []
-        for expression in _round_robin([iter(proposals()), iter(fallback)]):
+        comparisons = cwe_comparisons(slots=self._slots, states=clamps.states, targets=targets,
+                                      normals=normals, check=self._check)
+        target_mask = sum(case_bits[case] for case in targets)
+        normal_mask = sum(case_bits[case] for case in normals)
+        # Equal jump bits do NOT imply interchangeable factors. Two pointers
+        # can be safe on disjoint allocations. Check exact lane equality within
+        # hash buckets, without retaining every screened bitmap outside the LRU.
+        representatives = {}
+        stream = _round_robin([proposals(), iter(comparisons), iter(fallback)])
+        for turn, expression in enumerate(stream):
+            if turn >= 8 * self.limits.max_atoms:
+                break
             if self._check is not None:
                 self._check()
-            if len(ranked) >= 8 * self.limits.max_atoms:
-                break
-            try:
-                signature = predict(expression)
-            except ValueError:
-                continue
-            ones, traps = signature
-            covered, regressed = activated(ones, targets), activated(ones, normals)
-            rank = (any(traps), regressed, -covered, len(expression.encode("utf-8")), expression)
-            ranked.append((rank, signature, expression))
-        seen, result = set(), []
-        for _, signature, expression in sorted(ranked):
-            if signature not in seen:
-                seen.add(signature)
-                result.append(expression)
-                if len(result) == self.limits.max_atoms:
+            lanes = clamps.factor(expression)
+            bucket = representatives.setdefault(hash(lanes), [])
+            cost = ("*)s->rsp" in expression, bool(_CWE_LITERAL_THRESHOLD.search(expression)),
+                    " < i->end -" in expression, len(expression), expression)
+            for index, (rank, prior_cost) in enumerate(bucket):
+                if lanes == clamps.factor(prior_cost[-1]):
+                    if cost < prior_cost:
+                        bucket[index] = rank, cost
                     break
-        return tuple(result)
+            else:
+                ones, traps = clamps.reduce(lanes)
+                fired = clamps.project(ones) & ~clamps.project(traps)
+                rank = (bool(traps), (fired & normal_mask).bit_count(), -(fired & target_mask).bit_count())
+                bucket.append((rank, cost))
+        ranked = sorted(entry for bucket in representatives.values() for entry in bucket)
+        return tuple(cost[-1] for _, cost in ranked[:self.limits.max_atoms])
 
     def residual_atoms(self, *, targets, normals, captures=None):
         """Rank bounded generic factors on hit subsets; predictions never prove owners.
@@ -726,17 +765,18 @@ class Space:
                 traps_int |= active & clause_traps
                 ones_int |= active & clause_ones
             ones, traps = ones_int.to_bytes(size, "little"), traps_int.to_bytes(size, "little")
+            cases = [0, 0, 0]
+            for index, mask in enumerate(self._state_cases):
+                if self._check is not None and index % 256 == 0:
+                    self._check()
+                bit = 1 << (index % 8)
+                branch = 2 if traps[index // 8] & bit else int(bool(ones[index // 8] & bit))
+                cases[branch] |= mask
         else:
-            # A CWE leaf's jump bit has already reduced over clamps. Composing
-            # those bits would mix allocations; evaluate the whole safe tree.
-            ones, traps = self._signature(expression, self._flat, self._environments)
-        cases = [0, 0, 0]
-        for index, mask in enumerate(self._state_cases):
-            if self._check is not None and index % 256 == 0:
-                self._check()
-            bit = 1 << (index % 8)
-            branch = 2 if traps[index // 8] & bit else int(bool(ones[index // 8] & bit))
-            cases[branch] |= mask
+            ones_int, traps_int = self._clamps.branches(clauses)
+            zeros_int = self._clamps.universe & ~(ones_int | traps_int)
+            cases = tuple(self._clamps.project(bits) for bits in (zeros_int, ones_int, traps_int))
+            ones, traps = ones_int.to_bytes(size, "little"), traps_int.to_bytes(size, "little")
         prediction = _Prediction(ones, traps, self._pack_cases(*cases))
         self._cache[clauses] = prediction
         capacity = min(self._cache_limit, max(1, (16 << 20) // max(1, 2 * size + len(expression) + 128)))

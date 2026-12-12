@@ -17,7 +17,7 @@ from binradar.binradar_taosc_predicates import (
 import pytest
 from elftools.elf.elffile import ELFFile
 from taosc_llm.builder import generate_patch
-from taosc_llm.dataset import load_dataset
+from taosc_llm.dataset import load_dataset, read_capture_bytes
 from taosc_llm.fixture import prepare_fixture
 
 ASSEMBLY = """\
@@ -233,6 +233,7 @@ error_handler:
     ("s->rax >= i->begin && s->rax < i->end", 0, 32, 1),
     ("((uint64_t *)s->rsp)[1] >= i->begin && ((uint64_t *)s->rsp)[1] < i->end", 0, 32, 1),
     ("1 * s->rdx < i->end - i->begin", 0, 32, 1),
+    ("1 * s->rdx <= i->end - i->begin", 32, 33, 1),
     ("1 * ((uint32_t *)s->rsp)[0] < i->end - i->begin", 0, 31, 1),
     ("(s->rax >= i->begin && s->rax < i->end) && (1 * s->rdx < i->end - i->begin)", 0, 32, 1),
     ("(s->rax >= i->begin && s->rax < i->end) || (1 * ((uint32_t *)s->rsp)[0] < i->end - i->begin)", 0, 32, 1),
@@ -373,7 +374,7 @@ def test_real_cached_zero_runs_through_execution_worker(tmp_path):
         assert result['complete'], result
         assert result['branches'] == [branch]
         assert result['outcome']['outcome'] == 'normal'
-        snapshots, error = parse_cached_snapshots(Path(result['path']).read_bytes())
+        snapshots, error = parse_cached_snapshots(read_capture_bytes(Path(result['path'])))
         assert error is None and [state.branch for state in snapshots] == [branch]
         assert len(snapshots[0].stack) == 8
 
@@ -382,7 +383,8 @@ def test_manual_cli_publishes_evaluated_runtime_and_replays_held_out_inputs(tmp_
     from taosc_llm.cli import main
     from taosc_llm.fixture import verify_fixture
     require_native_tools()
-    prepared = prepare_fixture(tmp_path / 'caller')
+    # Manual publication and held-out runtime checks require no static views.
+    prepared = prepare_fixture(tmp_path / 'caller', rea=str(tmp_path / 'not-installed' / 'rea'))
     dataset = load_dataset(prepared['dataset'])
     binary = dataset.artifact('fixture.brcached')
     original_bytes = binary.read_bytes()
@@ -569,7 +571,7 @@ def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(
     replay_dataset = load_dataset(dataset.root)
     candidate = parse_candidate(dataset.patch_format, predicate, observation_count=1)
     actual = result['cases'][0]['capture']
-    payload = Path(actual['path']).read_bytes()
+    payload = read_capture_bytes(Path(actual['path']))
     state = run / 'replay' / 'actual.brch'
     state.write_bytes(payload)
     identity = {'mutation': 1, 'path': str(state), 'sha256': hashlib.sha256(payload).hexdigest(),

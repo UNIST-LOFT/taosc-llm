@@ -35,6 +35,7 @@ def child_contract(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode,outcome", [
     ("no-llm", "bounded-search-exhausted"), ("no-llm", "no-target-cases"), ("no-llm", "wall-time-reached"),
+    ("no-llm", "partial-evidence-stalled"),
     ("manual", "rejected"), ("manual", "abstained"), ("manual", "refinement_exhausted"),
     ("llm", "rejected"), ("llm", "abstained"), ("llm", "refinement_exhausted"),
     ("manual", "reject_predicate_trap"), ("llm", "no_candidate"),

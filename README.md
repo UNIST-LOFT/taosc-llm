@@ -187,7 +187,9 @@ uv run --project utils/taosc-llm taosc-llm-no-llm \
 
 - Uses no LLM provider, no Pi SDK, and (via `taosc-llm-run --mode no-llm`) prepares datasets with `--analysis-provider none`.
 - Direct standalone `taosc-llm-no-llm` defaults to `--search-policy balanced`; pass `--search-policy stratified-v2` when working with an observation-enabled dataset.
-- **Selection objective** (shared with `llm` mode): reject candidates with known predicate traps before ranking, then minimize designated target crashes on shared known outcomes, then minimize authenticated branch regressions on shared comparable vectors (ties retain the incumbent).
+- **Selection objective** (shared with `llm` mode): reject candidates with known predicate traps before ranking, then minimize designated target crashes on shared known outcomes, then minimize authenticated branch regressions on shared comparable vectors (ties retain the incumbent). Without admitted normal controls, generic search skips the unconditional `(1)` seed. A nonconstant expression still does not prove normal preservation.
+- **Stopping:** `observed-goals-met` requires complete evidence. When the selected candidate covers at least one target but evidence is partial, 32 further counted proposals without selection improvement stop as `partial-evidence-stalled`. This is a search limit, not success: unknowns, unresolved targets and regressions remain in the score. The runner accepts the completed partial result; it does not confer verification.
+- **Resume:** repeat the original search limits, policy, workers and replay options. Completed searches return the same selection, not a fresh budget. Implementation changes require a new output; do not rewrite or migrate saved journals.
 
 ---
 
@@ -218,7 +220,7 @@ uv run --project utils/taosc-llm taosc-llm \
 
 - **Predicate grammar**:
   - `ERM generic`: signed 64-bit register/observation expressions (`oN`, `valid(oN)`, `&&`/`||` short-circuit); **nonzero triggers the repair jump**.
-  - `ERM CWE-805`: closed pointer/size safe-clamp grammar over captured stack/observation slots.
+  - `ERM CWE-805`: closed safe-clamp grammar over registers, stack cells and bound observations. Size checks use `<` or `<=` against the whole clamp length, not the space remaining from a pointer. `<=` accepts an exact fit only on a nonempty clamp. Guard unsigned observation comparisons with `valid(oN) && ...` or `!valid(oN) || ...` and short-circuit logic; evaluating an unavailable slot traps.
 
 ### Results and artifacts
 
@@ -227,8 +229,9 @@ A completed run directory typically contains:
 | Path | Contents |
 |---|---|
 | `run.json` | Runner lifecycle, options, authenticated `patch_selection` / `observation_plan`, stage timings, and `verified` status. |
-| `dataset/` | Immutable schema-3 dataset (`manifest.json`, frozen inputs/captures, optional static views). |
-| `synthesis/` (or `--output` for direct CLIs) | Published `result.json` (terminal status, selected predicate, paired comparison, objective/diagnostics), `candidate.json`, and `search-journal.jsonl` (`no-llm`). |
+| `dataset/` | Immutable schema-3 dataset (`manifest.json`, frozen inputs/raw captures, optional static views). |
+| `cache/evaluation-v3/` (or configured cache) | Private evaluation records and `states/` captures. `.brch` is raw; `.brch.zlib` is a single zlib stream for compressible captures up to 64 MiB. Both use SHA-256 of the raw BRCH bytes. Keep the recorded paths; do not rename or recompress files. |
+| `result/` (or `--output` for direct CLIs) | Synthesis results. For `no-llm`, `identity.json`, `segments/*.jsonl` and `payloads/` form the append-only journal. `result_record` points to plain JSON; its selected `evaluation` is also plain JSON. Large private evaluations, checkpoints and captures may use `.json.zlib` or `.brch.zlib`; SHA-256 references bind **uncompressed** bytes. Preserve the full journal for resume. |
 | `trials/<round>/` | Per-round LLM proposals, evaluations, and Pi session logs. |
 | `session-feedback.md` | Optional tool-free post-run critique when `--session-feedback` is enabled (informational only; never alters the verdict). |
 

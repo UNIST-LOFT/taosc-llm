@@ -322,7 +322,7 @@ def test_host_evaluation_preserves_ignored_reason_without_success_or_cache(
     assert row['report']['neutral_baseline']['outcome'] == 'unknown'
     assert result['quality']['counts']['improved'] == 0
     assert not list(cache.rglob('*.representatives.json'))
-    assert not list(cache.rglob('*.brch'))
+    assert not list(cache.rglob('*.brch*'))
 
 
 def test_unexpected_execution_contract_error_is_not_ignored_timeout(tmp_path, monkeypatch):

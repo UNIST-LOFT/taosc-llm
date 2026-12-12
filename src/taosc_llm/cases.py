@@ -148,13 +148,7 @@ def _feature(dataset, record, name):
     raise ValueError("unknown similarity feature")
 
 
-def _register_matches(dataset, record, request):
-    value = request["value"]
-    if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", value):
-        raise ValueError("register comparison requires a signed decimal integer")
-    integer = int(value)
-    if not -(1 << 63) <= integer < (1 << 63):
-        raise ValueError("register comparison is outside signed 64-bit range")
+def _register_matches(dataset, record, request, integer):
     hit = request["hit"]
     if hit == "first_divergence":
         evaluated = record["evaluated"] or {}
@@ -175,7 +169,19 @@ def _register_matches(dataset, record, request):
     compare = COMPARISONS[request["op"]]
     slot = REGISTER_TO_VAR[request["register"]]
     matches = (compare(wrap64(state.registers[slot]), integer) for state in states)
-    return all(matches) if hit == "all" else any(matches)
+    if hit == 'first_divergence':
+        # This hit belongs to the reference, not the candidate preview.
+        return next(matches)
+    if hit == 'all':
+        if not all(matches):
+            return False
+        index = 0
+    else:
+        index = next((i for i, matched in enumerate(matches) if matched), None)
+        if index is None:
+            return False
+    record['_register_match'] = {'register': request['register'], 'hit_index': index}
+    return True
 
 
 def select_cases(dataset, records, domain="all", filters=None, same_as=None):
@@ -185,7 +191,8 @@ def select_cases(dataset, records, domain="all", filters=None, same_as=None):
     # Validate even an empty population: invalid searches never succeed vacuously.
     if register:
         value = register["value"]
-        if not re.fullmatch(r"-?(?:0|[1-9][0-9]*)", value) or not -(1 << 63) <= int(value) < (1 << 63):
+        integer = int(value) if re.fullmatch(r"-?(?:0|[1-9][0-9]*)", value) else None
+        if integer is None or not -(1 << 63) <= integer < (1 << 63):
             raise ValueError("register comparison requires a signed 64-bit decimal integer")
     reference = None
     features = {}
@@ -209,7 +216,8 @@ def select_cases(dataset, records, domain="all", filters=None, same_as=None):
                  ("activation", report.get("activation", {}).get("status", "unknown")))
         if any(name in filters and filters[name] != actual for name, actual in pairs):
             continue
-        if register and not _register_matches(dataset, record, register):
+        record.pop('_register_match', None)
+        if register and not _register_matches(dataset, record, register, integer):
             continue
         mutation_filter = filters.get("mutation")
         if mutation_filter:
@@ -329,16 +337,38 @@ def _project_observations(state, slots, *, include_all=False):
             if include_all or slot in selected or status != 0}
 
 
+def _preview_hits(record, states):
+    """Keep register and slot previews aligned, with a query witness first."""
+    first = record.get('_register_match', {}).get('hit_index', 0)
+    if len(states) == 1:
+        return (first,)
+    contrast = record.get('_obs_contrast')
+    second = contrast['hit_index'] if contrast else 0
+    if second == first:
+        second = 0 if first else 1
+    return first, second
+
+
 def relevant_registers(dataset, record, predicate):
     """Bounded examples from actual captures, never guessed register semantics."""
-    names = [name for name in REGISTER_TO_VAR if re.search(r"\b" + name + r"\b", predicate or "")]
+    match = record.get('_register_match')
+    names = [match['register']] if match else []
+    for name in REGISTER_TO_VAR:
+        if name not in names and re.search(r"\b" + name + r"\b", predicate or ""):
+            names.append(name)
+            if len(names) == 6:
+                break
     if not names:
         return None
-    states = _states(dataset, record)
-    if states is None:
+    states = _observation_states(dataset, record)
+    if not states:
         return None
-    return {"basis": "candidate_capture" if record["evaluated"] is not None else "prepared_capture",
-            "hits": [{"hit_index": index, "registers": {
-                name: str(wrap64(state.registers[REGISTER_TO_VAR[name]])) for name in names}}
-                     for index, state in enumerate(states[:2])],
-            "total_hits": len(states), "truncated": len(states) > 2}
+    result = {'basis': 'candidate_capture' if record['evaluated'] is not None else 'neutral_capture',
+              'hits': [{'hit_index': index, 'registers': {
+                  name: str(wrap64(states[index].registers[REGISTER_TO_VAR[name]])) for name in names}}
+                       for index in _preview_hits(record, states)]}
+    if match:
+        result['match'] = match
+    if len(states) > 2:
+        result['total_hits'] = len(states)
+    return result

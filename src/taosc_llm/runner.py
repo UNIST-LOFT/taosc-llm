@@ -567,7 +567,7 @@ class Experiment:
                          and result.get("engine") == "taosc-llm-no-llm"
                          and result.get("termination") in (
                              "observed-goals-met", "no-target-cases", "evidence-unavailable",
-                             "bounded-search-exhausted", "clause-budget-reached",
+                             "bounded-search-exhausted", "partial-evidence-stalled", "clause-budget-reached",
                              "wall-time-reached", "evaluation-budget-reached"))
         else:
             completed = result.get("status") in COMPLETED_SYNTHESIS_STATUSES

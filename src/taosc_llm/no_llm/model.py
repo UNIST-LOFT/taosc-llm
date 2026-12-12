@@ -6,7 +6,7 @@ import math
 
 
 SEARCH_POLICIES = ("baseline", "boundaries", "refine", "balanced", "composed", "adaptive", "stratified-v2")
-ATOM_POLICY_VERSION = "stratified-v2-1"
+ATOM_POLICY_VERSION = "stratified-v2-3"
 
 
 @dataclass(frozen=True)

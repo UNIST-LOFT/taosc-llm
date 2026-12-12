@@ -1,4 +1,4 @@
-"""Revision-local generic proposals, ranked only by captured branch predictions.
+"""Revision-local generic and CWE proposals ranked from captured evidence.
 
 Metadata restricts vocabulary; it never supplies a value, an outcome, or proof of
 repair. Only ``predict`` evaluates a proposed expression. Space may share bounded
@@ -53,6 +53,28 @@ class _Pool:
         return sorted(self.items.values())[:self.capacity]
 
 
+class _ComparisonPool:
+    """Keep both ranking objectives through pruning, not just cut selection."""
+
+    def __init__(self, capacity):
+        self.regression = _Pool(capacity)
+        self.coverage = _Pool(capacity)
+
+    def add(self, expression, rank, role):
+        self.regression.add(expression, rank, role)
+        self.coverage.add(expression, (rank[1], rank[0], *rank[2:]), role)
+
+    def ordered(self):
+        # Each queue holds up to the full budget so agreement costs no slots.
+        result = {}
+        for choices in zip(self.regression.ordered(), self.coverage.ordered()):
+            for _, expression, _ in choices:
+                result[expression] = None
+                if len(result) == self.regression.capacity:
+                    return tuple(result)
+        return tuple(result)
+
+
 def _poll(check, turn=0):
     if check is not None and turn % 256 == 0:
         check()
@@ -97,7 +119,7 @@ def _type(name, slot, distinct, address_like):
         return "enum"
     if address_like:
         return "pointer"
-    return "enum" if len(distinct) <= 16 else "scalar"
+    return "enum" if distinct is not None and len(distinct) <= 16 else "scalar"
 
 
 def _column(states, ordinal, slot_id, check, prior=None):
@@ -149,26 +171,42 @@ def _numeric(var):
     return var.kind in ("scalar", "size")
 
 
-def _cuts(entries, check):
-    """Best signed stumps per direction, plus target-enriched equalities.
+def _range_cuts(entries, check, unavailable=(0, 0), *, generic=False):
+    """Rank ordered firing tails using any-hit case masks, not hit counts.
 
-    Entries contain distinct values and case-membership masks. The two scans
-    implement any-hit case weighting without materializing per-cut hit vectors.
+    CWE considers both regression and coverage over actual splits. Generic
+    keeps the original regression-only search, including constant tails.
     """
-    best = {}
+    best, broad = {}, {}
     for reverse, strict, inclusive in ((False, "<", "<="), (True, ">", ">=")):
-        targets = normals = 0
+        targets, normals = unavailable
         sequence = reversed(entries) if reverse else entries
         for turn, (value, target, normal) in enumerate(sequence):
             _poll(check, turn)
             for operator, t, n in ((strict, targets, normals),
                                     (inclusive, targets | target, normals | normal)):
-                if t:
-                    rank = (n.bit_count(), -t.bit_count(), value)
-                    if operator not in best or rank < best[operator][0]:
-                        best[operator] = (rank, operator, value)
+                if not t:
+                    continue
+                # Exclude empty/full available tails *before* they can win.
+                if not generic and turn == (0 if operator == strict else len(entries) - 1):
+                    continue
+                rank = (n.bit_count(), -t.bit_count(), value)
+                if operator not in best or rank < best[operator][0]:
+                    best[operator] = (rank, operator, value)
+                if not generic:
+                    coverage = (rank[1], rank[0], value)
+                    if operator not in broad or coverage < broad[operator][0]:
+                        broad[operator] = (coverage, (rank, operator, value))
             targets |= target
             normals |= normal
+    result = list(best.values())
+    result.extend(cut for operator, (_, cut) in broad.items() if cut != best[operator])
+    return result
+
+
+def _cuts(entries, check):
+    """Signed generic stumps plus target-enriched equalities."""
+    result = _range_cuts(entries, check, generic=True)
     equalities = []
     for turn, (value, target, normal) in enumerate(entries):
         _poll(check, turn)
@@ -177,7 +215,7 @@ def _cuts(entries, check):
             if len(equalities) >= 32:
                 equalities = sorted(equalities)[:4]
     equalities = sorted(equalities)[:4]
-    result = list(best.values()) + equalities
+    result.extend(equalities)
     # Only four inequality scans, not one scan per distinct value.
     for _, _, value in equalities:
         targets = normals = 0
@@ -189,6 +227,161 @@ def _cuts(entries, check):
         if targets:
             result.append(((normals.bit_count(), -targets.bit_count(), value), "!=", value))
     return result
+
+
+def _cwe_examples(population, check):
+    """Spread 128 witness positions over cases, then over each ordered trace."""
+    traces = []
+    for turn, case in enumerate(sorted(population)):
+        _poll(check, turn)
+        if population[case]:
+            traces.append(population[case])
+    # Reserve both endpoints: an initial normal-sized request may be followed
+    # by the only distinguishing hit in a long trace.
+    count = min(64, len(traces))
+    masks = {}
+    for ordinal in range(count):
+        trace = traces[ordinal * (len(traces) - 1) // max(1, count - 1)]
+        hits = min(len(trace), 128 // count)
+        for turn in range(hits):
+            index = trace[turn * (len(trace) - 1) // max(1, hits - 1)]
+            masks[index] = masks.get(index, 0) | (1 << ordinal)
+    return masks
+
+
+def _cwe_columns(slots, states, witnesses, check):
+    """Keep unsigned witnesses, but screen addresses across the entire revision."""
+    cells = [(name, index, False) for name, index in predicates.REGISTER_TO_VAR.items()
+             if name not in ("rsp", "rbp")]
+    for index, slot in enumerate(slots):
+        name = f"o{index}"
+        if _type(name, slot, None, False) in ("scalar", "size"):
+            cells.append((name, index, True))
+    columns = {name: [] for name, _, _ in cells}
+    nullable = set()
+    for position, state in enumerate(states):
+        _poll(check, position)
+        live = [(begin, end) for begin, end in state.clamps if begin < end]
+        keep = position in witnesses
+        for name, index, observed in cells:
+            values = columns.get(name)
+            if values is None:
+                continue
+            if observed and state.observation_status[index]:
+                nullable.add(name)
+                if keep:
+                    values.append(None)
+                continue
+            value = (state.observation_values if observed else state.registers)[index] & _MASK64
+            if _address_literal(value) or (live and any(begin <= value < end for begin, end in live)):
+                del columns[name]
+            elif keep:
+                values.append(value)
+    return columns, nullable
+
+
+def cwe_comparisons(*, slots, states, targets, normals, check=None):
+    """Yield bounded, guarded safe comparisons, never reduced clamp predictions.
+
+    Unsigned order statistics on sampled cases prioritize proposals only. Space
+    evaluates complete safe trees over all states and owns behavior compression.
+    """
+    if len(slots) > 64:
+        raise ValueError("observation slot count exceeds 64")
+    if not slots or not states:
+        return
+    _poll(check)
+    target = _cwe_examples(targets, check)
+    if not target:
+        return
+    normal = _cwe_examples(normals, check)
+    witnesses = target.keys() | normal.keys()
+    masks = [(target.get(index, 0), normal.get(index, 0)) for index in sorted(witnesses)]
+    columns, nullable = _cwe_columns(slots, states, witnesses, check)
+    registers, thresholds, pairs = _ComparisonPool(64), _ComparisonPool(64), _ComparisonPool(32)
+    # A low-tail repair is a lower bound on *safe* flow, and vice versa.
+    safe = {"<": ">=", ">": "<=", "<=": ">", ">=": "<"}
+    for index, slot in enumerate(slots):
+        name = f"o{index}"
+        left = columns.get(name)
+        if left is None:
+            continue
+        role = _ROLES.get(slot.get("slice_role"), 3)
+        guard = f"valid({name})"
+        buckets = {}
+        bad_t = bad_n = 0
+        for value, (t, n) in zip(left, masks):
+            if value is None:
+                bad_t |= t
+                bad_n |= n
+            else:
+                prior_t, prior_n = buckets.get(value, (0, 0))
+                buckets[value] = prior_t | t, prior_n | n
+        if not buckets:
+            continue
+        if len(buckets) > 1:
+            entries = sorted((value, *bits) for value, bits in buckets.items())
+            cuts = _range_cuts(entries, check, (bad_t, bad_n))
+            policies = [(f"{guard} &&", cuts)]
+            if name in nullable:
+                # A case with a missing hit may also have a failing valid hit.
+                # Refit without the missing hits; do not subtract whole cases.
+                available = _range_cuts(entries, check) if bad_t or bad_n else cuts
+                policies.append((f"!{guard} ||", available))
+            for prefix, choices in policies:
+                for rank, op, value in choices:
+                    expression = f"{prefix} ({name} {safe[op]} {value})"
+                    thresholds.add(expression, (*rank[:2], safe[op] in ("<", ">"), role, index,
+                                                prefix.startswith("!")), role)
+
+        for other, right in columns.items():
+            _poll(check)
+            paired = other.startswith("o")
+            if paired and int(other[1:]) <= index:
+                continue
+            # Missing hits divert only for positive guards. Neither policy
+            # compares a payload unless both operands are available.
+            missing_t = missing_n = low_t = low_n = high_t = high_n = 0
+            less = greater = equal = False
+            for a, b, (t, n) in zip(left, right, masks):
+                if a is None or b is None:
+                    missing_t |= t
+                    missing_n |= n
+                elif a < b:
+                    less = True
+                    low_t |= t
+                    low_n |= n
+                elif a > b:
+                    greater = True
+                    high_t |= t
+                    high_n |= n
+                else:
+                    equal = True
+            # Even when every available value fails the comparison, absence
+            # can preserve normal flow under the OR policy alone.
+            fits = equal or (less and greater)
+            if not fits and not missing_n:
+                continue
+            prefix = f"{guard} && valid({other})" if paired else guard
+            rhs = other if paired else f"s->{other}"
+            pool = pairs if paired else registers
+            for op, t, n in ((">=", low_t, low_n), ("<=", high_t, high_n)):
+                if fits and (t or missing_t):
+                    rank = ((n | missing_n).bit_count(), -(t | missing_t).bit_count(),
+                            role, not equal, op != ">=", index, False)
+                    pool.add(f"{prefix} && ({name} {op} {rhs})", rank, role)
+                if t and (name in nullable or other in nullable):
+                    absent = f"!{guard} || !valid({other})" if paired else f"!{guard}"
+                    rank = (n.bit_count(), -t.bit_count(), role, not equal, op != ">=", index, True)
+                    pool.add(f"{absent} || ({name} {op} {rhs})", rank, role)
+
+    # Preserve an early opportunity for each stream even under a tiny budget.
+    streams = [pool.ordered() for pool in (registers, thresholds, pairs)]
+    for turn in range(max(map(len, streams))):
+        for stream in streams:
+            if turn < len(stream):
+                _poll(check)
+                yield stream[turn]
 
 
 def _fallback(expression, variables, operand_depth):

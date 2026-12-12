@@ -32,7 +32,7 @@ from binradar.binradar_verifier import CONCRETE_ORACLE
 
 from binradar.native_exec import ExecutionUnavailable, sha256
 
-from .dataset import load_dataset
+from .dataset import load_dataset, read_capture_bytes
 from .execution import execute_capture, execution_identity
 from .family import parse_candidate
 
@@ -185,7 +185,7 @@ def _read_validated_snapshots(dataset, capture, metadata):
     if parse is not None:
         snapshots = parse(capture)
     else:
-        raw = path.read_bytes()
+        raw = read_capture_bytes(path)
         if hashlib.sha256(raw).hexdigest() != capture['sha256']:
             raise ValueError('capture-hash-mismatch')
         sidecar = capture.get('sidecar')

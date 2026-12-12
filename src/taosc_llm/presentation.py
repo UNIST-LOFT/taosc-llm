@@ -70,26 +70,6 @@ def compact_case(dataset, report, *, predicate=None):
     return result
 
 
-def _registers(dataset, record, predicate):
-    # Preserve actual numeric values; these are machine registers, not inferred
-    # pointers, lengths or source-language types. Bound even a large predicate.
-    import re
-    names = [name for name in REGISTER_TO_VAR
-             if re.search(r'\b' + name + r'\b', predicate or _DEFAULT_REGISTERS)][:6]
-    if not names:
-        return None
-    if record['evaluated'] is None and not record['report'].get('neutral_baseline', {}).get('compatible_control'):
-        return None
-    registers = relevant_registers(dataset, record, ' '.join(names))
-    if registers is None or not registers['hits']:
-        return None
-    result = {'basis': 'candidate_capture' if record['evaluated'] is not None else 'neutral_capture',
-              'hits': registers['hits']}
-    if registers['truncated']:
-        result['total_hits'] = registers['total_hits']
-    return result
-
-
 def observation_inventory(dataset, records):
     """Allowlisted structural provenance, never private addresses or annotations."""
     import re
@@ -143,14 +123,14 @@ def observation_inventory(dataset, records):
 
 def _observations(dataset, record, predicate):
     """Project captured scalar slots; absent/non-OK payloads are never zeros."""
-    from .cases import _observation_states, _prepare_observations, _project_observations
+    from .cases import _observation_states, _prepare_observations, _preview_hits, _project_observations
     states = _observation_states(dataset, record)
     if not states or not states[0].observation_status:
         return None
     if '_obs_slots' not in record:
         _prepare_observations(dataset, [record], predicate)
     contrast = record.get('_obs_contrast')
-    indices = sorted({0, contrast['hit_index']}) if contrast and contrast['hit_index'] else range(min(2, len(states)))
+    indices = _preview_hits(record, states)
     result = {'basis': 'candidate_capture' if record['evaluated'] is not None else 'neutral_capture',
               'hits': [{'hit_index': index, 'slots': _project_observations(states[index], record['_obs_slots'])}
                        for index in indices],
@@ -164,7 +144,10 @@ def _basis(record):
     report = record['report']
     if record['evaluated'] is not None:
         # An evaluated unknown/other fault is never an old-baseline success.
-        return 'candidate', _outcome(report.get('candidate', {}))
+        candidate = report.get('candidate', {})
+        if candidate.get('applicable', True) and candidate.get('outcome') == 'other_crash':
+            return 'candidate', 'other_crash'
+        return 'candidate', _outcome(candidate)
     neutral = report.get('neutral_baseline', {})
     if neutral.get('outcome') != 'unknown':
         return 'neutral_baseline', _outcome(neutral)
@@ -206,7 +189,7 @@ def _example(dataset, record, predicate):
         activation = report.get('activation', {}).get('status')
         if activation in ('fired', 'not_fired', 'zero_hits', 'trapped'):
             result['activation'] = activation
-    registers = _registers(dataset, record, predicate)
+    registers = relevant_registers(dataset, record, predicate or _DEFAULT_REGISTERS)
     if registers is not None:
         result['registers'] = registers
     observations = _observations(dataset, record, predicate)
@@ -218,15 +201,19 @@ def _example(dataset, record, predicate):
     return result
 
 
-def sample_cases(dataset, records, *, predicate=None, check=None, population=None):
-    """At most three target-crash and three actual normal examples, never pages."""
+def sample_cases(dataset, records, *, predicate=None, check=None, population=None, include_other_crashes=False):
+    """Up to three examples per outcome; other crashes are a separate diagnostic."""
     from .cases import _prepare_observations
     _prepare_observations(dataset, records if population is None else population, predicate, check=check)
     groups = {'crash': [], 'non_crash': []}
+    if include_other_crashes:
+        groups['other_crashes'] = []
     for record in records:
         _, outcome = _basis(record)
         if outcome in _VISIBLE:
             groups['crash' if outcome == 'target_crash' else 'non_crash'].append(record)
+        elif include_other_crashes and outcome == 'other_crash':
+            groups['other_crashes'].append(record)
     return {key: [_example(dataset, record, predicate) for record in _representatives(group)]
             for key, group in groups.items()}
 
@@ -316,7 +303,7 @@ def poc_example(dataset, private_observation, *, records=()):
     from .cases import _prepare_observations
     record = {'case': case, 'evaluated': evaluated, 'report': report}
     _prepare_observations(dataset, [*records, record])
-    registers = _registers(dataset, record, None)
+    registers = relevant_registers(dataset, record, _DEFAULT_REGISTERS)
     if registers is not None:
         registers['basis'] = 'neutral_capture'
         result['registers'] = registers

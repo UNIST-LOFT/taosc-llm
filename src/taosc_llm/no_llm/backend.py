@@ -341,7 +341,7 @@ class Backend:
                     item["original_patch_hits"] = hits
             snapshots = self._prediction_snapshots(dataset, result)
             result = self._preserve(result, dataset)
-            reference = self.journal.store(result)
+            reference = self.journal.store(result, compress=True)
             self._remember_result(result, snapshots, reference)
             self.check_operation()
             self.journal.append("baseline", {"result": reference})
@@ -369,7 +369,7 @@ class Backend:
                                           execution_failures=self._execution_failures)
             snapshots = self._prediction_snapshots(dataset, result)
             result = self._preserve(result, dataset)
-            reference = self.journal.store(result)
+            reference = self.journal.store(result, compress=True)
             self._remember_result(result, snapshots, reference)
             self.check_operation()
             self.journal.append("evaluation", {"descriptor": candidate.descriptor, "result": reference})

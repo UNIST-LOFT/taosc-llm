@@ -87,6 +87,98 @@ def test_same_clamp_cwe_never_composes_independent_jump_bitsets():
     assert space.predict(((a, b),))["case"] == (0,)
 
 
+def test_cwe_lane_composition_matches_full_ordered_captures_across_revisions():
+    empty, small, large = (0, 0), (100, 102), (300, 310)
+    orders = ((empty,), (small, empty), (empty, small), (small, large, small),
+              (large, empty, small, empty), (small, empty, large, small))
+    rows = [replace(row(101, rbx=305, rdx=request, observed=0 if status else 2, status=status),
+                    stack=bytes([request & 255]) + bytes(24287),
+                    clamps=(empty,) * (256 - len(order)) + order)
+            for order, request, status in product(orders, (2, 3, (1 << 64) - 1), (0, 1))]
+    factors = ('s->rax >= i->begin && s->rax < i->end',
+               's->rbx >= i->begin && s->rbx < i->end',
+               '1 * s->rdx <= i->end - i->begin', '8 * s->rdx < i->end - i->begin',
+               '1 * ((uint8_t *)s->rsp)[0] <= i->end - i->begin',
+               'valid(o0) && o0 >= s->rdx', '!valid(o0) || o0 >= s->rdx', 'o0 < 3')
+    # Start off a byte boundary; later batches add both new states and wider
+    # clamp scans. Repeated hits and cases sharing a state must survive both.
+    initial = {'first': rows[:7], 'empty': []}
+    extra = {'later': rows[7:] + rows[:1], 'alias': [rows[2], rows[5], rows[2]]}
+    limits = SearchLimits(max_atoms=16)
+    space = Space(CWE, initial, limits)
+    for factor in factors:
+        space.predict(((factor,),))
+    space.update(extra)
+    for left, right in product(factors, repeat=2):
+        for program in (((left, right),), ((left,), (right,)),
+                        ((left, right), (factors[1], factors[3]))):
+            parsed = parse_candidate(CWE, space.expression(program), observation_count=1).parsed
+            expected = {case: tuple(predicates.evaluate_cached_predicate(parsed, trace))
+                        for case, trace in (initial | extra).items()}
+            assert space.predict(program) == expected
+            membership = space.branch_membership(program)
+            assert membership.trapped == space.case_mask(k for k, v in expected.items() if 2 in v)
+            assert membership.fired == space.case_mask(k for k, v in expected.items() if 1 in v and 2 not in v)
+
+
+def test_cwe_compaction_retains_first_empty_visit_and_only_visible_stack_bytes():
+    empty, live = (0, 0), (100, 102)
+    first = replace(row(101, rdx=(1 << 64) - 1), stack=b'\x02' + bytes(24287),
+                    clamps=(empty,) * 255 + (live,))
+    duplicate = replace(first, stack=first.stack[:-1] + b'\x01', clamps=(live, empty) * 127 + (empty, live))
+    empty_first = replace(first, clamps=(live,) + (empty,) * 255)
+    longer = replace(first, stack=b'\x03' + first.stack[1:])
+    space = Space(CWE, {'case': [first]}, SearchLimits(max_atoms=16))
+    guarded = (('s->rax >= i->begin && s->rax < i->end', '8 * s->rdx <= i->end - i->begin'),)
+    size = (('1 * ((uint8_t *)s->rsp)[0] <= i->end - i->begin',),)
+    assert space.predict(guarded)['case'] == (0,)
+    revision = space.revision
+    space.update({'case': [duplicate, first]})
+    assert space.revision == revision and space.predict(guarded)['case'] == (0, 0)
+    space.update({'case': [first, empty_first, longer, duplicate]})
+    assert space.predict(guarded)['case'] == (0, 2, 0, 0)
+    assert space.predict(size)['case'] == (0, 0, 1, 0)
+
+
+def test_cwe_stratified_empty_clamps_preserve_exact_fit_after_sparse_history_restore():
+    def hit(available, request):
+        return replace(row(observed=available, rdx=request), clamps=((0, 0),) * 256)
+
+    initial = {'target': [hit(474, 8), hit(8033, 8033), hit(8033, 8034)],
+               'normal': [hit(474, 8), hit(8033, 8033)]}
+    history = [{'normal': [hit(8034, 8034)]}, {'target': [hit(474, 475)]}]
+    kwargs = dict(slots=SLOTS, crashes=frozenset({'target'}), normals=frozenset({'normal'}))
+    limits = SearchLimits(max_atoms=32, search_policy='stratified-v2')
+    live = Space(CWE, initial, limits, **kwargs)
+    for batch in history:
+        live.update(batch)
+    live.update(initial)
+    restored = Space(CWE, initial, limits, **kwargs)
+    restored.update_history(history, require_revision=True)
+    restored.restore_capture_order({k: list(v) for k, v in live.capture_order().items()})
+    assert live.atoms == restored.atoms
+    expected = {'target': (0, 0, 1), 'normal': (0, 0)}
+    assert any(restored.predict(((atom,),)) == expected for atom in restored.atoms)
+    for atom in live.atoms:
+        program = ((atom,),)
+        assert live.predict(program) == restored.predict(program)
+        assert live.prediction_signature(program) == restored.prediction_signature(program)
+        assert live.branch_membership(program) == restored.branch_membership(program)
+
+
+def test_cwe_representative_tiebreak_prefers_relation_over_literal_threshold():
+    # On these captures, valid(o0) && (o0 >= s->rdx) and valid(o0) && (o0 >= 10)
+    # have identical lane bitmaps; prefer the relational register comparison.
+    rows = {
+        'target': [replace(row(observed=8, rdx=12), clamps=((0, 0),) * 256)],
+        'normal': [replace(row(observed=10, rdx=10), clamps=((0, 0),) * 256)],
+    }
+    space = Space(CWE, rows, SearchLimits(max_atoms=32, search_policy='stratified-v2'),
+                  slots=SLOTS, crashes=frozenset({'target'}), normals=frozenset({'normal'}))
+    assert 'valid(o0) && (o0 >= s->rdx)' in space.atoms
+    assert 'valid(o0) && (o0 >= 10)' not in space.atoms
+
+
 def test_residual_cache_shares_global_screening_and_repeated_subsets(monkeypatch):
     rows = {"target": [row(observed=9)], "other": [row(observed=5)],
             "normal": [row(observed=2)]}

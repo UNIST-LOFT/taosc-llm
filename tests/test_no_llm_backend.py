@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from taosc_llm import analysis, evaluation, poc
+from taosc_llm import analysis, evaluation, execution, poc, publication
+from taosc_llm.dataset import read_capture_bytes
 from taosc_llm.family import parse_candidate
 from taosc_llm.preparation import prepare_dataset
 from test_preparation import mutation_inputs, preparation_inputs
@@ -22,7 +23,7 @@ from taosc_llm.no_llm.model import SearchLimits, SearchStopped
 @pytest.mark.parametrize("termination", [
     "observed-goals-met", "no-target-cases", "evidence-unavailable",
     "bounded-search-exhausted", "clause-budget-reached", "wall-time-reached",
-    "evaluation-budget-reached", "interrupted",
+    "evaluation-budget-reached", "partial-evidence-stalled", "interrupted",
 ])
 def test_search_cli_completion_preserves_scoped_evidence(tmp_path, monkeypatch, capfd, termination):
     from taosc_llm.no_llm import cli, run
@@ -157,6 +158,69 @@ def prepared(tmp_path, monkeypatch, request):
     return dataset
 
 
+def test_compressed_warm_capture_reuses_normal_vector_and_survives_publication(tmp_path, monkeypatch):
+    import hashlib
+    from binradar import binradar_taosc_predicates as predicates
+
+    stack = bytes(range(256)) * 96
+    config, work, concrete = preparation_inputs(tmp_path, stack_size=len(stack))
+    with config.open("a") as stream:
+        stream.write(f"PATCH_LOC={(work / 'patch-location').read_text()}\n")
+    dataset = prepare_dataset(config, work, concrete, None, output=tmp_path / "dataset",
+                              analysis_provider="none")
+    monkeypatch.setattr(poc, "poc_case", lambda _: None)
+    monkeypatch.setattr(evaluation, "execution_identity", lambda: {"qemu": "fixture"})
+    header = predicates.CACHED_SNAPSHOT_HEADER.pack(
+        predicates.CACHED_SNAPSHOT_MAGIC, predicates.CACHED_SNAPSHOT_VERSION,
+        0, 0, len(stack), 0, 0, 0)
+    raw = (header + bytes(predicates.CACHED_SNAPSHOT_REGS.size) + stack) * 2
+    digest = hashlib.sha256(raw).hexdigest()
+
+    class NormalFixture(execution.PrivateQemuRunner):
+        def load_instruction_map(self, binary):
+            assert Path(binary).name == "fixture.brcached"
+            return {}
+
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            assert capture_cached and base_env["TAOSC_PRED"] == "p0"
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            probe = SimpleNamespace(exit_info="ok", patch_hit_cnt=2, concrete_fault_addr=None,
+                                    concrete_oracle=execution.verifier.CONCRETE_ORACLE)
+            return probe, b"[patch] [id 0] [br 0]\n" * 2, raw
+
+    monkeypatch.setattr(execution, "PrivateQemuRunner", NormalFixture)
+    cache = tmp_path / "cache"
+    warm, = evaluation.warm_dataset(dataset, cache_dir=cache)["cases"]
+    assert warm["status"] == "not_rejected" and warm["branches"] == [0, 0]
+    capture = warm["capture"]
+    cached = Path(capture["path"])
+    assert cached.name == digest + ".brch.zlib" and capture["sha256"] == digest
+    assert cached.stat().st_size < len(raw) // 10
+    assert dataset.capture_bytes(capture) == raw
+    monkeypatch.setattr(evaluation, "execute_capture", lambda *_: pytest.fail("warm cache missed"))
+    predicate = "rax != 0"
+    directory = tmp_path / "search"
+    identity = {"case": "normal-storage"}
+    with Journal(directory, identity) as journal:
+        backend = Backend(dataset, journal, SearchLimits(), cache_dir=cache)
+        result, reference = backend.evaluate(predicate)
+        row, = result["cases"]
+        assert row["reuse"] == "full-vector-equivalent" and row["branches"] == [0, 0]
+        assert row["neutral_baseline"]["reuse"] == "exact-descriptor"
+        owned = Path(row["capture"]["path"])
+        assert owned == directory / "payloads" / cached.name
+        assert read_capture_bytes(owned) == raw
+        record = publication.publish_candidate(dataset, predicate, evaluation=backend.load(reference))
+    cached.write_bytes(cached.read_bytes() + b"trailing")
+    missed, = evaluation.evaluate_dataset(dataset, predicate, cache_dir=cache, execute=False)["cases"]
+    assert missed["status"] == "unavailable" and missed["branches"] is None
+    with Journal(directory, identity, resume=True) as journal:
+        backend = Backend(dataset, journal, SearchLimits(), cache_dir=cache)
+        restored = backend.load(reference)
+        publication.validate_publication(dataset, record, predicate, evaluation=restored)
+        assert [state.stack for state in backend.snapshots(restored)["system:0"]] == [stack, stack]
+
+
 def offline_result(dataset, directory):
     with dataset.validation() as view:
         return evaluation._evaluate(view, None, "p0", case_ids=["function:2"], workers=1,
@@ -178,8 +242,8 @@ def test_repeated_captures_are_durable_without_rewriting_source(prepared, tmp_pa
         assert len(paths) == 1
         path = Path(paths.pop())
         assert path.parent == journal.directory / "payloads"
-        assert path.read_bytes() == (prepared.root / capture["path"]).read_bytes()
-        assert len(list((journal.directory / "payloads").glob("*.brch"))) == 1
+        assert read_capture_bytes(path) == (prepared.root / capture["path"]).read_bytes()
+        assert len(list((journal.directory / "payloads").glob("*.brch*"))) == 1
         assert capture == source
         assert result["cases"][0]["capture"]["path"] == source["path"]
         assert preserved["cases"][0]["capture"]["branches"] == source["branches"]
@@ -396,7 +460,7 @@ def test_preservation_interruption_never_publishes_evaluation(prepared, tmp_path
         assert backend.baseline_ref is None
         assert not backend.result_refs
         assert not any(event["kind"] in ("baseline", "evaluation", "commit") for event in journal.events)
-        assert len(list((journal.directory / "payloads").glob("*.brch"))) == 1
+        assert len(list((journal.directory / "payloads").glob("*.brch*"))) == 1
 
 
 @pytest.mark.parametrize("old_policy", [None, "allow-predicate-traps-v0"])
@@ -442,7 +506,7 @@ def test_run_authenticates_selected_evaluation_before_publication_or_reuse(tmp_p
     dataset = SimpleNamespace(dataset_id="run-fixture")
     parsed = parse_candidate("ERM generic", "rax != 0")
     selected = {"dataset_id": dataset.dataset_id, "predicate": parsed.expression,
-                "descriptor": parsed.descriptor, "cases": []}
+                "descriptor": parsed.descriptor, "cases": [], "diagnostic": "evidence" * 10000}
     if identity_mismatch:
         selected["dataset_id"] = "different-dataset"
     result = {"predicate": parsed.expression, "evaluation": None,
@@ -454,7 +518,7 @@ def test_run_authenticates_selected_evaluation_before_publication_or_reuse(tmp_p
 
         def __init__(self, dataset, journal, limits, **kwargs):
             self.journal = journal
-            result["evaluation"] = journal.store(selected)
+            result["evaluation"] = journal.store(selected, compress=True)
             if reuse:
                 publication = journal.store({"candidate": {"status": "published"}})
                 journal.append("publication", {"predicate": parsed.expression, "record": publication})
@@ -494,6 +558,10 @@ def test_run_authenticates_selected_evaluation_before_publication_or_reuse(tmp_p
         actual = run.synthesize(dataset, output=tmp_path / "search")
         assert actual["publication_status"] == "published"
         assert calls == ["load", "validate" if reuse else "publish"]
+        saved = json.loads(Path(actual["result_record"]).read_bytes())
+        assert saved["evaluation"] == actual["evaluation"]
+        assert saved["evaluation"]["sha256"] == result["evaluation"]["sha256"]
+        assert json.loads((tmp_path / "search" / saved["evaluation"]["path"]).read_bytes()) == selected
 
 
 def test_candidate_scoring_keeps_all_dataset_cases_outside_search_population(prepared, tmp_path, monkeypatch):

@@ -5,10 +5,11 @@ from dataclasses import FrozenInstanceError, replace
 import hashlib
 import os
 import threading
+import zlib
 
 import pytest
 
-from taosc_llm import analysis
+from taosc_llm import analysis, dataset as storage
 from taosc_llm.dataset import canonical, load_dataset, sha256
 from taosc_llm.preparation import prepare_dataset
 from test_preparation import mutation_inputs, preparation_inputs
@@ -338,6 +339,61 @@ def test_load_returns_independently_authenticating_unscoped_dataset(dataset):
     with pytest.raises(ValueError, match="hash mismatch"):
         with loaded.validation():
             pytest.fail("loaded dataset retained trust")
+
+
+def test_owned_capture_storage_preserves_raw_compatibility_and_size_limit(tmp_path, monkeypatch):
+    limit = 24 * 1024
+    monkeypatch.setattr(storage, "MAX_COMPRESSED_CAPTURE_BYTES", limit)
+    raw = bytes(limit)
+    suffix, encoded = storage.encode_capture_bytes(raw)
+    assert suffix == ".brch.zlib" and len(encoded) < len(raw) // 10
+    assert storage.decompress_capture_bytes(encoded) == raw
+    oversized = raw + b"x"
+    with pytest.raises(ValueError, match="too-large"):
+        storage.decompress_capture_bytes(zlib.compress(oversized))
+    with pytest.raises(ValueError, match="too-large"):
+        storage.decompress_capture_bytes(oversized)
+    path = tmp_path / "oversized.brch.zlib"
+    path.write_bytes(oversized)
+    with pytest.raises(ValueError, match="too-large"):
+        storage.read_capture_bytes(path)
+    # Raw files have no codec limit. Never guess compression from their contents.
+    for data in (b"", encoded, oversized, hashlib.shake_256(b"noise").digest(limit)):
+        suffix, physical = storage.encode_capture_bytes(data)
+        assert suffix == ".brch"
+        path = tmp_path / ("raw" + suffix)
+        path.write_bytes(physical)
+        assert storage.read_capture_bytes(path) == data
+
+
+def test_owned_capture_rejects_invalid_streams_and_unauthenticated_aliases(dataset, tmp_path):
+    original = dataset.case("function:2")["capture"]
+    raw = dataset.capture_bytes(original)
+    encoded = zlib.compress(raw)
+    path = tmp_path / "owned.brch.zlib"
+    path.write_bytes(encoded)
+    owned = {**original, "path": str(path)}
+    assert dataset.snapshots(owned) == dataset.snapshots(original)
+    with dataset.validation() as view:
+        assert view.capture_bytes(owned) == raw
+        with pytest.raises(ValueError, match="capture-hash-mismatch"):
+            view.capture_bytes({**owned, "sha256": sha256(path)})
+        with pytest.raises(ValueError, match="capture-hash-mismatch"):
+            view.capture_bytes({**owned, "sidecar": {"path": str(path), "sha256": owned["sha256"]}})
+        with pytest.raises(ValueError, match="vector-mismatch"):
+            view.capture_bytes({**owned, "branches": [0, 0]})
+        # A frozen dataset path must authenticate as raw, even with this suffix.
+        (view.root / path.name).write_bytes(encoded)
+        with pytest.raises(ValueError, match="dataset hash mismatch"):
+            view.snapshots({**owned, "path": path.name})
+    for damaged in (b"", raw, encoded[:-1], encoded + b"x", encoded + zlib.compress(b""),
+                    encoded[:-1] + bytes([encoded[-1] ^ 1])):
+        path.write_bytes(damaged)
+        with pytest.raises(ValueError, match="invalid-compressed-capture"):
+            dataset.capture_bytes(owned)
+    path.write_bytes(zlib.compress(raw + b"x"))
+    with pytest.raises(ValueError, match="capture-hash-mismatch"):
+        dataset.capture_bytes(owned)
 
 
 def test_operation_capture_bytes_and_vectors_do_not_expose_cached_mutability(dataset, tmp_path):

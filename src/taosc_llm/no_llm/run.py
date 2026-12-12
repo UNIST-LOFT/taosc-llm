@@ -84,6 +84,8 @@ def synthesize(dataset, *, output: Path, limits: SearchLimits | None = None,
         result["budgets"] = {"elapsed": backend.elapsed, "evaluations": backend.evaluations}
         result["limits"] = limits.to_dict()
         result["coverage"] = result.get("score", {}).get("coverage", "partial")
+        if "evaluation" in result:
+            result["evaluation"] = journal.public_json(result["evaluation"])
         reference = journal.store(result)
         journal.append("result", {"result": reference})
         journal.append("session_closed", {})

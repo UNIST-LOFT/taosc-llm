@@ -70,8 +70,10 @@ def grammar_contract(patch_format: str, *, observation_count: int = 0) -> dict:
             "semantics": "Evaluate the entire safe tree against the SAME tracked allocation clamp, in raw clamp index order 255..0. First true gives original flow (branch 0); all false repairs (branch 1); any visited size multiplication overflow immediately traps (branch 2), even if a later clamp could match.",
             "pointer": "CELL >= i->begin && CELL < i->end (identical CELL occurrences)",
             "pointer_cells": ["s->REGISTER", "((uint64_t *)s->rsp)[INDEX]", "oN"],
-            "size": "SCALE * CELL < i->end - i->begin",
+            "size": "SCALE * CELL < i->end - i->begin or SCALE * CELL <= i->end - i->begin; <= requires begin < end, even for size zero",
+            "observation_comparison": "oN OP s->REGISTER, oN OP oM or oN OP UINT64_DECIMAL; OP is == != < <= > >=; unsigned 64-bit, independent of clamp contents, including empty slots. Decimal literals must be in 0..18446744073709551615. Guard both observations if needed.",
             "size_cells": ["s->REGISTER", "((uint8_t *)s->rsp)[INDEX]", "((uint16_t *)s->rsp)[INDEX]", "((uint32_t *)s->rsp)[INDEX]", "oN"],
             "scales": [1, 2, 4, 8],
             "index": "decimal integer 0..65535; captured stack must include every complete cell in the whole tree, including skipped leaves",
-            "syntax": "Canonical pointer/size atoms as shown, combined with parentheses, && and || only; no logical !, arbitrary C or extra memory loads"}
+            "availability_guard": "!valid(oN) is true exactly for non-OK status. Use !valid(oN) || (oN >= s->rdx) to preserve flow when unavailable, valid(oN) && (oN >= s->rdx) to reject that safe alternative instead.",
+            "syntax": "Canonical pointer, size, observation comparison, valid(oN) and !valid(oN) atoms as shown, combined with parentheses, && and || only; no general negation, arbitrary C or extra memory loads"}

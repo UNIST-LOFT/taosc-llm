@@ -627,34 +627,58 @@ def test_target_count_drop_from_observation_loss_is_not_improvement():
     assert selected is False and comparison['reason'] == 'no-objective-improvement'
 
 
-@pytest.mark.parametrize("candidate,repeated", [
-    ({"normals": ("n2",), "branches": ("n1",), "predicate": "rax  < 0"}, True),
-    ({"normals": ("n1",), "branches": ("n2",)}, False),
-    ({"normals": ("n1", "n2")}, False),
-    ({"normals": ("n2",), "branches": ("n1",), "predicate": "rax <= 0"}, False),
-    ({"normals": ("n2",), "missing": ("n1",)}, False),
-])
-def test_stagnation_requires_same_predicate_and_unchanged_case_objective(candidate, repeated):
-    previous = quality_round(repaired=("target",), normals=("n2",), branches=("n1",))
-    current = quality_round(repaired=("target",), **candidate)
-    # Fresh versus cached acquisition is not a change in observed quality.
-    previous["evaluation"]["evaluation_mode"] = "host"
-    current["evaluation"]["evaluation_mode"] = "offline"
-    assert synthesis._repeated_result("ERM generic", previous, current) is repeated
+@pytest.mark.parametrize("checked", [False, True])
+def test_duplicate_requires_fresh_exact_check_and_does_not_replay_unknowns(tmp_path, monkeypatch, checked):
+    from taosc_llm import evaluation
 
+    context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "runs")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    evaluate = evaluation.evaluate_dataset
+    calls = []
+    reviews = []
 
-def test_failed_build_breaks_consecutive_evaluated_result_streak():
-    evaluated = quality_round(repaired=("target",), branches=("normal",))
-    failed = {"proposal": evaluated["proposal"], "status": "publication_failed"}
-    assert synthesis._repeated_result("ERM generic", evaluated, failed) is False
-    assert synthesis._repeated_result("ERM generic", failed, evaluated) is False
+    def observed(dataset, predicate, **kwargs):
+        calls.append((predicate, kwargs["execute"]))
+        return evaluate(dataset, predicate, **kwargs)
+
+    async def model(current, provider, command, run_id, journal, *, on_complete):
+        predicate = "rax  < 0" if reviews else "rax < 0"
+        if reviews:
+            previous = json.loads(current._feedback)[-1]
+            assert "context_id" not in previous["proposal"]
+            assert previous["incumbent"]["result_id"] in current._results
+        response = terminal(current, proposal(current, predicate=predicate),
+                            [predicate] if checked or not reviews else ["rax < 0"])
+        review = await on_complete(response)
+        reviews.append(None if review is None else json.loads(review.prompt[review.prompt.index('{'):]))
+        return response
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "run_adapter", model)
+    monkeypatch.setattr(evaluation, "evaluate_dataset", observed)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2, session_feedback=True))
+    assert calls == [("rax < 0", True)]
+    assert result["status"] == "unavailable" and result["objective"]["candidate_unknown"] == 2
+    assert result["selected_round"] == 1 and result["evaluation"] == result["rounds"][0]["evaluation"]
+    assert result["termination"] == ("repeated_proposal" if checked else "round_limit")
+    final = result["rounds"][-1]
+    assert final["status"] == ("repeated_proposal" if checked else "parse_rejected")
+    assert not {"result_id", "evaluation", "selection", "objective", "admission"}.intersection(final)
+    assert not (context.run_dir / "candidates" / "2").exists()
+    assert reviews[0] is None and reviews[1]["selected_round"] == 1
+    if checked:
+        assert final["repeated_proposal_of"] == reviews[1]["repeated_proposal_of"] == 1
+        assert reviews[1]["post_proposal_evaluation"] == "skipped_duplicate"
+    else:
+        assert "exact predicate" in final["reason"]
 
 
 @pytest.mark.parametrize("ending,termination,round_count", [
     ("abstain", "abstained", 4),
     ("malformed", "round_limit", 4),
     ("worse", "round_limit", 4),
-    ("repeat", "repeated_result", 3),
+    ("repeat", "repeated_proposal", 3),
+    ("oscillate", "repeated_proposal", 3),
 ])
 def test_provider_retains_crash_repair_before_minimizing_residual_branches(
         tmp_path, monkeypatch, ending, termination, round_count):
@@ -666,9 +690,13 @@ def test_provider_retains_crash_repair_before_minimizing_residual_branches(
     repaired = quality_round(repaired=("target", "other"), branches=("n1", "n2"), predicate="rax <= 0")
     worse = quality_round(repaired=("target",), misses=("other",), normals=("n1", "n2"),
                           predicate="rax < 1")
-    predicates = ["rax < 0", "rax <= 0", "rax <= 0" if ending == "repeat" else "rax < 1", "rax < 2"]
-    evaluated = [initial["evaluation"], repaired["evaluation"],
-                 repaired["evaluation"] if ending == "repeat" else worse["evaluation"], worse["evaluation"]]
+    third = {"repeat": "rax <= 0", "oscillate": "rax  < 0"}.get(ending, "rax < 1")
+    predicates = ["rax < 0", "rax <= 0", third, "rax < 2"]
+    evaluated = [initial["evaluation"], repaired["evaluation"]]
+    if termination != "repeated_proposal":
+        evaluated.append(worse["evaluation"])
+        if ending == "worse":
+            evaluated.append(worse["evaluation"])
     model_calls = []
     build_calls = []
 
@@ -716,7 +744,12 @@ def test_provider_retains_crash_repair_before_minimizing_residual_branches(
     assert json.loads((context.run_dir / "candidate.json").read_text()) == result["candidate"]
     assert result["rounds"][1]["selection"]["accepted"] is True
     assert json.loads((context.run_dir / "candidates" / "2" / "evaluation.json").read_text()) == result["evaluation"]
-    if ending != "repeat":
+    assert not evaluated
+    if termination == "repeated_proposal":
+        assert result["rounds"][2]["repeated_proposal_of"] == (2 if ending == "repeat" else 1)
+        assert "evaluation" not in result["rounds"][2]
+        assert not (context.run_dir / "candidates" / "3").exists()
+    else:
         assert result["rounds"][2]["selection"]["reason"] == "target-crashes-increased"
     assert result["candidate"]["predicate"] == "rax <= 0"
     assert result["verified"] is False and result["binradar_verification"] == "not_run"
@@ -896,13 +929,38 @@ def test_round_limit_does_not_construct_next_round_feedback(tmp_path, monkeypatc
     assert written == ["prepared", "reject_same_crash"]
 
 
-def test_repeated_result_ignores_other_crash_and_baseline_quality_penalties():
-    previous = quality_round(repaired=('target',), branches=('n1',))
-    current = quality_round(others=('target',), branches=('n1',), predicate='rax  < 0')
-    assert previous['evaluation']['quality'] != current['evaluation']['quality']
-    assert synthesis._repeated_result('ERM generic', previous, current) is True
-    current['evaluation']['cases'][1]['report']['original_baseline']['outcome'] = 'unknown'
-    assert synthesis._repeated_result('ERM generic', previous, current) is True
+@pytest.mark.parametrize("invalid", [{"context_id": "ctx-previous"}, {"evidence_ids": ["r98765"]},
+                                      {"evidence_ids": ["e98765"]}, {"extra": "field"}])
+def test_retry_prompt_binds_current_identity_after_rejected_text(tmp_path, monkeypatch, invalid):
+    from taosc_llm.bridge import _synthesis_prompt
+
+    context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "runs")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    rounds = []
+
+    async def model(current, *args):
+        rounds.append(current.context_id)
+        if len(rounds) == 1:
+            return terminal(current, proposal(current, **invalid), ["rax < 0"])
+        prompt = _synthesis_prompt(current, provider, session_feedback=False)
+        assert json.loads(current._feedback)[0]["error"]["kind"] == "parse_rejected"
+        # The last host instruction, not an old proposal or ID in the evidence,
+        # supplies the copyable fields for the next independent response.
+        contract = prompt.splitlines()[-1]
+        identity, _ = json.JSONDecoder().raw_decode(contract[contract.index("{"):])
+        assert identity == {"schema_version": 1, "context_id": current.context_id}
+        assert current.context_id != rounds[0] and "evidence_ids=[]" in contract
+        return terminal(current, proposal(current, **identity, evidence_ids=[]), ["rax < 0"])
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "_model_round", model)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
+    assert result["selected_round"] == 2 and result["proposal"]["context_id"] == rounds[1]
+    rejected = result["rounds"][0]
+    assert rejected["status"] == "parse_rejected" and "evaluation" not in rejected
+    original = json.loads(rejected["final_text"])
+    assert all(original[key] == value for key, value in invalid.items())
+    assert not (context.run_dir / "candidates" / "1").exists()
 
 
 def test_replay_binding_fails_before_provider_or_original_execution(tmp_path, monkeypatch):
@@ -994,7 +1052,9 @@ def test_zero_objective_trap_never_becomes_final_candidate_or_early_success(tmp_
     assert result["status"] == "no_candidate" and result["termination"] != "observed_objective_minimum"
     assert len(calls) == (1 if ending == "round_limit" else 2)
     if ending == "repeat":
-        assert result["termination"] == "repeated_result"
+        assert result["termination"] == "repeated_proposal"
+        assert result["rounds"][1]["repeated_proposal_of"] == 1
+        assert "evaluation" not in result["rounds"][1]
     assert result["admission"]["status"] == "rejected-predicate-trap"
     assert result["evaluation"] == evaluated
     assert "selected_round" not in result and "candidate" not in result

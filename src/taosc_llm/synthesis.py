@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from .bridge import FinalReview, adapter_command, review_max_tokens, run_adapter
 from .collection_metrics import candidate_admission, compare_selection, selection_case_sets, selection_objective
 from .context import SynthesisContext, canonical, prepare_context
+from .family import parse_candidate
 from .poc import poc_observation
 from .presentation import feedback as predicate_feedback
 from .provider import ProviderConfig, load_provider
@@ -123,19 +124,6 @@ def _select_candidate(previous: dict | None, candidate: dict) -> tuple[bool, dic
         selection_case_sets(candidate["evaluation"]))
 
 
-def _repeated_result(patch_format: str, previous: dict, current: dict) -> bool:
-    """Ignore diagnostics/acquisition, but retain case-level objective support."""
-    from .family import parse_candidate
-
-    before, after = previous.get("evaluation"), current.get("evaluation")
-    if before is None or after is None:
-        return False
-    return (parse_candidate(patch_format, previous["proposal"]["predicate"]).descriptor
-            == parse_candidate(patch_format, current["proposal"]["predicate"]).descriptor
-            and selection_objective(before) == selection_objective(after)
-            and selection_case_sets(before) == selection_case_sets(after))
-
-
 def _check_replay(context: SynthesisContext) -> None:
     if context.replay_socket is not None:
         from .replay import validate_dataset
@@ -159,6 +147,9 @@ def _review_prompt(context: SynthesisContext, result: dict, round_result: dict,
                             for key in ("decision", "predicate")},
                "objective": result.get("objective"), "admission": result.get("admission"),
                "candidate_present": "candidate" in result, "feedback": observations}
+    if "repeated_proposal_of" in round_result:
+        outcome.update(repeated_proposal_of=round_result["repeated_proposal_of"],
+                       post_proposal_evaluation="skipped_duplicate")
     return ("Host review phase: synthesis and the final host decision are complete. "
             "For this phase ONLY return Markdown self-review instead of proposal JSON. "
             "Do not change the candidate, invoke tools or request new evidence. The original seven synthesis "
@@ -197,6 +188,7 @@ async def synthesize_context(context: SynthesisContext, provider: ProviderConfig
     _start_run(context, result)
     feedback = []
     prior_results = {}
+    evaluated_rounds: dict[str, int] = {}
     prior_evidence = set(context._evidence_ids)
     prior_references = dict(context._references)
     incumbent = None
@@ -244,6 +236,12 @@ async def synthesize_context(context: SynthesisContext, provider: ProviderConfig
                         else:
                             result.update(status="abstained", proposal=proposal, termination="abstained")
                         round_result["status"] = "abstained"
+                    elif (descriptor := parse_candidate(current.dataset.patch_format,
+                                                        proposal["predicate"]).descriptor) in evaluated_rounds:
+                        # A proposal cycle ends refinement; it is not a new observation.
+                        # Never copy an earlier evaluation into this round or rerank it.
+                        round_result.update(status="repeated_proposal",
+                                            repeated_proposal_of=evaluated_rounds[descriptor])
                     else:
                         from .evaluation import evaluate_dataset
                         evaluation = await _blocking(evaluate_dataset, current.dataset, proposal["predicate"],
@@ -251,6 +249,7 @@ async def synthesize_context(context: SynthesisContext, provider: ProviderConfig
                             cache_dir=current.cache_dir or current.run_dir / "cache",
                             replay_socket=current.replay_socket)
                         write_record(run_dir / "candidates" / str(index + 1) / "evaluation.json", evaluation)
+                        evaluated_rounds[descriptor] = index + 1
                         result_id = hashlib.sha256(canonical(evaluation)).hexdigest()
                         public_result_id = current.reference(result_id, kind="r")
                         prior_results[public_result_id] = evaluation
@@ -275,16 +274,13 @@ async def synthesize_context(context: SynthesisContext, provider: ProviderConfig
                             and round_result["status"] == "parse_rejected" and index + 1 == max_rounds):
                         raise ValueError(round_result["reason"])
                     minimized = incumbent is not None and _observed_minimum(incumbent["objective"])
-                    repeated = (len(result["rounds"]) >= 2 and _repeated_result(
-                        current.dataset.patch_format, result["rounds"][-2], round_result))
-                    if repeated:
-                        round_result["repeated_result_of"] = result["rounds"][-2]["round"]
+                    repeated = "repeated_proposal_of" in round_result
                     if minimized:
                         result.update(status="not_rejected", termination="observed_objective_minimum")
                     elif repeated or index + 1 == max_rounds:
                         result.update(status=_objective_outcome(incumbent["objective"]) if incumbent
                                       else "no_candidate" if "evaluation" in result else "refinement_exhausted",
-                                      termination="repeated_result" if repeated else "round_limit")
+                                      termination="repeated_proposal" if repeated else "round_limit")
                     else:
                         observed = round_result.get("evaluation")
                         observations = None
@@ -293,7 +289,10 @@ async def synthesize_context(context: SynthesisContext, provider: ProviderConfig
                                 observations = predicate_feedback(dataset, observed)
                         update = {"round": index + 1, "remaining_rounds": max_rounds - index - 1}
                         if "proposal" in round_result:
-                            update["proposal"] = round_result["proposal"]
+                            # Each round has a different context. Keep the original identity
+                            # in the private record, not as a competing ID in the next prompt.
+                            update["proposal"] = {key: value for key, value in round_result["proposal"].items()
+                                                  if key != "context_id"}
                         if observations is not None:
                             update.update(feedback=observations, objective=round_result["objective"],
                                           admission=round_result["admission"], selection=round_result["selection"],
@@ -360,7 +359,6 @@ def generate_manual(dataset: Path, predicate: str, *, execution_workers=1, outpu
                     replay_socket: Path | None = None, cache_dir: Path | None = None) -> dict:
     """Evaluate a host predicate, publishing only after complete trap admission."""
     _check_output(output)
-    from .family import parse_candidate
     context = prepare_context(dataset, run_dir=output, workers=execution_workers,
                               replay_socket=replay_socket, cache_dir=cache_dir)
     parsed = parse_candidate(context.dataset.patch_format, predicate)

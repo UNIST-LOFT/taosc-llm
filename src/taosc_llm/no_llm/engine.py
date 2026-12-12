@@ -19,6 +19,9 @@ from .score import Population, Score, improves, new_owners, preserves
 from .space import Clause, Space, compose
 
 
+_PARTIAL_STALL_PROPOSALS = 32
+
+
 class _Ranking(NamedTuple):
     before: tuple[Clause, ...]
     after: tuple[Clause, ...]
@@ -124,6 +127,9 @@ class SearchEngine:
         self._prediction_complete = False
         self._true_descriptor = (parse_candidate(self.family, "1").descriptor
                                  if self.family == "ERM generic" else None)
+        # Without admitted normal controls, a literal true seed can win every
+        # observed tie before any data-dependent predicate has been tried.
+        self._allow_true_seed = self._true_descriptor is not None and bool(self.population.normals)
         if self.state["atoms"]:
             if set(self.state["atoms"]) != set(self.space.atoms):
                 raise ValueError("checkpoint atom corpus mismatch")
@@ -146,6 +152,14 @@ class SearchEngine:
         if self.state["best_result"] is not None:
             self._authenticate_best()
         self._validate_learning()
+        if self.state["best_result"] is not None:
+            selected_at = self.state["best_result"].get("selected_at")
+            if type(selected_at) is not int or not 0 <= selected_at <= self._proposal_count():
+                raise ValueError("invalid checkpoint archive proposal count")
+
+    def _proposal_count(self):
+        counts = self.state["work_counts"]
+        return counts["introduce"] + counts["refine"]
 
     @staticmethod
     def _operator_families(program):
@@ -231,7 +245,8 @@ class SearchEngine:
         program = tuple(tuple(row) for row in saved["program"])
         expression = self.space.expression(program)
         expected = parse_candidate(self.family, expression)
-        if (evaluated["predicate"] != expected.expression
+        if (not self._allow_true_seed and expected.descriptor == self._true_descriptor
+                or evaluated["predicate"] != expected.expression
                 or evaluated["descriptor"] != expected.descriptor
                 or saved["predicate"] != expected.expression):
             raise ValueError("checkpoint archive expression/evidence mismatch")
@@ -326,7 +341,7 @@ class SearchEngine:
         self._working = {key: value for key, value in self._working.items() if key in retained}
         self.state["atoms"] = list(self.space.atoms)
         self.state["prediction_captures"] = self.space.capture_order()
-        reference = self.journal.store(self.state)
+        reference = self.journal.store(self.state, compress=True)
         self.journal.append("commit" if commit else "checkpoint",
                             {"state": reference, **({"operation": commit} if commit else {})})
         self.backend.checkpoint_budget()
@@ -341,8 +356,10 @@ class SearchEngine:
         if expression is None:
             return None
         try:
-            parse_candidate(self.family, expression)
+            candidate = parse_candidate(self.family, expression)
         except ValueError:
+            return None
+        if not self._allow_true_seed and candidate.descriptor == self._true_descriptor:
             return None
         with self.backend.operation():
             result, reference = self.backend.evaluate(expression)
@@ -526,7 +543,7 @@ class SearchEngine:
             if draft["kind"] == "refine":
                 for index in range(len(parent)):
                     factors = parent[:index] + parent[index + 1:]
-                    if factors in seen or not factors and self.family == "ERM CWE-805":
+                    if factors in seen or not factors and not self._allow_true_seed:
                         continue
                     proposal = self._proposal(factors, ranking)
                     if proposal is not None:
@@ -543,7 +560,7 @@ class SearchEngine:
             # One exploitation slot in four; all other slots retain the original
             # coverage/regression/membership exploration roles. A width-one
             # beam receives the same floor over consecutive durable proposals.
-            turn = sum(self.state["work_counts"][kind] for kind in ("introduce", "refine"))
+            turn = self._proposal_count()
             slots = range(3, len(selected), 4) if width >= 4 else ([len(selected) - 1] if turn % 4 == 3 else [])
             for slot in slots:
                 choices = [row for row in pool if row not in selected or row == selected[slot]]
@@ -588,7 +605,7 @@ class SearchEngine:
 
     def _start_draft(self, kind, anchor, *, index=None):
         factors = list(self.state["clauses"][index]["factors"]) if kind == "refine" else []
-        initial = [factors] if kind == "introduce" and self.family == "ERM generic" else []
+        initial = [factors] if kind == "introduce" and self._allow_true_seed else []
         self.state["draft"] = {"kind": kind, "anchor": anchor, "index": index,
                                "beam": [factors], "queue": initial, "offset": 0, "depth": 0,
                                "seen": [], "best": None, "attempt": None,
@@ -742,7 +759,7 @@ class SearchEngine:
             return
         self.state["best_result"] = {
             "program": [list(row) for row in program], "predicate": result["predicate"],
-            "clauses": [], "evaluation": reference}
+            "clauses": [], "evaluation": reference, "selected_at": self._proposal_count()}
         self.best_score, self.best_evaluation, self.best_sets = score, result, after
 
     def _remember_proofs(self, clauses, reference):
@@ -1049,6 +1066,17 @@ class SearchEngine:
                 and self.population.crashes <= score.covered and not score.regressions
                 and not score.target_failures and score.complete(self.population))
 
+    def _partial_stalled(self):
+        # Count proposals, including cache hits, not wall time, target runs or
+        # predictions. The durable attempt precedes admission: on interruption
+        # first finish that proposal, including any global refinement proof.
+        saved = self.state["best_result"]
+        draft = self.state["draft"]
+        return (saved is not None and bool(self.best_score.covered)
+                and self._proposal_count() - saved["selected_at"] >= _PARTIAL_STALL_PROPOSALS
+                and (draft is None or draft["attempt"] is None)
+                and not self.best_score.complete(self.population))
+
     def _pending_minimum_proof(self):
         """Recognize only the counted operation that produced the archive.
 
@@ -1122,6 +1150,10 @@ class SearchEngine:
                     self.state["rotation_pending"] = False
                     self._rotate()
                 self.backend.check()
+                if self._partial_stalled():
+                    self.state["termination"] = "partial-evidence-stalled"
+                    self._save()
+                    break
                 if self.state["exhausted_revision"] is not None:
                     if not self._rotate():
                         self.state["termination"] = self._exhaustion_reason()
@@ -1210,5 +1242,8 @@ class SearchEngine:
                 "budgets": {"elapsed": self.backend.elapsed, "evaluations": self.backend.evaluations},
                 "search_diagnostics": {**self.state["work_counts"],
                                        "evaluated_programs": len(self.state["processed_evaluations"]),
+                                       "partial_stall_proposals": _PARTIAL_STALL_PROPOSALS,
+                                       "archive_selected_at": (self.state["best_result"]["selected_at"]
+                                                               if self.state["best_result"] is not None else None),
                                        "operator_stats": copy.deepcopy(self.state["operator_stats"])},
                 "limits": self.limits.to_dict()}

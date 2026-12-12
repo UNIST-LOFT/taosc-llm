@@ -1488,6 +1488,83 @@ def test_incomplete_coverage_never_becomes_minimum_or_permanent_exclusion(tmp_pa
         assert not engine._observed_goals_met()
 
 
+def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknowns(
+        tmp_path, finite_grammar, monkeypatch):
+    monkeypatch.setattr("taosc_llm.no_llm.engine._PARTIAL_STALL_PROPOSALS", 4)
+    # Keep this finite search small while exercising real compressed recovery.
+    monkeypatch.setattr("taosc_llm.no_llm.journal._MIN_JSON_COMPRESSION", 1)
+    finite_grammar("rax == 2", *(f"rax != {value}" for value in range(10, 20)))
+
+    class PartialExecution(PartitionExecution):
+        cases = (((2,), "target_crash", True), ((0,), "normal", True), ((2,), "target_crash", True))
+
+        def _result(self, source):
+            result = super()._result(source)
+            row = result["cases"][2]
+            row.update(case_id="function:2", domain="function")
+            if source != "0":
+                report = row["report"]
+                report["candidate"].update(outcome="unknown", reason="unsupported-external-state",
+                                           capture={"status": "unavailable"})
+                report["activation"]["status"] = "unknown"
+                report["branch_comparison"]["status"] = "unavailable"
+            return result
+
+    limits = SearchLimits(max_factors=1, max_clauses=1, beam_width=12, max_evaluations=64)
+    identity = {"case": "partial-stall"}
+    with Journal(tmp_path / "continuous", identity) as journal:
+        expected = SearchEngine(PartialExecution(journal, limits)).run()
+        diagnostics = expected["search_diagnostics"]
+        assert expected["termination"] == "partial-evidence-stalled"
+        assert diagnostics["archive_selected_at"] > 1  # The narrower predicate beats the true seed.
+        assert diagnostics["introduce"] + diagnostics["refine"] == diagnostics["archive_selected_at"] + 4
+        assert expected["score"]["coverage"] == "partial"
+        assert expected["score"]["covered"] == ["system:0"]
+        assert expected["score"]["branch_regressions"] == []
+        assert expected["score"]["unresolved_targets"] == ["function:2"]
+        assert expected["score"]["ignored"] == {"function:2": "unsupported-external-state"}
+        assert expected["verified"] is False and expected["binradar_verification"] == "not_run"
+    output = tmp_path / "interrupted"
+    with Journal(output, identity) as journal:
+        backend = PartialExecution(journal, limits, interrupt_at=3)
+        assert SearchEngine(backend).run()["termination"] == "interrupted"
+        checkpoint = next(e["data"]["state"] for e in reversed(journal.events) if e["kind"] == "checkpoint")
+        assert checkpoint["path"].endswith(".json.zlib")
+    with Journal(output, identity, resume=True) as journal:
+        actual = SearchEngine(PartialExecution(journal, limits)).run()
+        for key in ("termination", "program", "score", "search_diagnostics", "budgets", "evaluation"):
+            assert actual[key] == expected[key]
+    with Journal(output, identity, resume=True) as journal:
+        backend = PartialExecution(journal, limits)
+        assert SearchEngine(backend).run()["termination"] == "partial-evidence-stalled"
+        assert backend.requests == []
+
+
+def test_partial_patience_does_not_cut_off_complete_evidence_search(tmp_path, finite_grammar, monkeypatch):
+    monkeypatch.setattr("taosc_llm.no_llm.engine._PARTIAL_STALL_PROPOSALS", 1)
+    finite_grammar("rax < 0", "rax > 0", "rax == 2", "rax == -2")
+    with Journal(tmp_path / "search", {"case": "complete-evidence"}) as journal:
+        result = SearchEngine(AdaptiveExecution(journal, SearchLimits(max_factors=1))).run()
+        assert result["termination"] == "observed-goals-met"
+        assert result["score"]["coverage"] == "complete"
+        assert result["score"]["branch_regressions"] == []
+        assert len(result["clauses"]) == 2
+
+
+def test_no_normal_controls_searches_atoms_instead_of_constant_incumbent(tmp_path, finite_grammar):
+    class TargetsOnly(PartitionExecution):
+        cases = (((-2,), "target_crash", True), ((2,), "target_crash", True))
+
+    finite_grammar("rax == -2", "rax == 2")
+    with Journal(tmp_path / "search", {"case": "targets-only"}) as journal:
+        backend = TargetsOnly(journal, SearchLimits(max_factors=1, max_evaluations=12))
+        result = SearchEngine(backend).run()
+        assert result["score"]["domains"]["system"]["normal_cases"] == 0
+        assert result["score"]["covered"] == ["system:0", "system:1"]
+        assert len(result["clauses"]) == 2
+        assert all("rax" in source and "(1)" not in source for source in backend.requests)
+
+
 def test_ordered_tautology_and_duplicate_pruning_preserves_prior_traps(tmp_path):
     with Journal(tmp_path / "tautologies", {"case": "ordered-tautologies"}) as journal:
         engine = SearchEngine(FiniteExecution(journal, SearchLimits(operand_depth=1)))

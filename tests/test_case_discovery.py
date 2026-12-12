@@ -29,7 +29,9 @@ def test_search_returns_bounded_matching_examples_not_population(tmp_path):
         "register": "rax", "op": "eq", "value": "-3", "hit": "any"}}}
     response = query(context, "list_cases", **args)
     assert response["ok"] and len(response["non_crash"]) == 3 and not response["crash"]
-    assert response['search'] == {'offset': 0, 'examined': 64, 'total': 70, 'complete': False}
+    search = response['search']
+    assert (search['offset'], search['examined'], search['matched'], search['total']) == (0, 64, 64, 70)
+    assert not search['complete'] and search['remaining'] == 6 and 'next_cursor' in search['next_action']
     assert response['next_cursor'] and 'items' not in response
     assert len(json.dumps(response).encode()) < 8192
     for example in response["non_crash"]:
@@ -42,6 +44,7 @@ def test_search_returns_bounded_matching_examples_not_population(tmp_path):
 @pytest.mark.parametrize("args", [
     {"filters": {"candidate_outcome": "normal"}},
     {"filters": {"candidate_outcome": "target_crash"}},
+    {"filters": {"candidate_outcome": "other_crash"}},
     {"filters": {"activation": "fired"}},
     {"filters": {"activation": "not_fired"}},
     {"filters": {"register": {"register": "rax", "op": "eq", "value": "0", "hit": "first_divergence"}}},
@@ -134,7 +137,10 @@ def test_feedback_finds_late_target_failure_and_unavailable_evidence(tmp_path):
         case = {"case_id": prepared["id"], "domain": "function", "source": "offline",
                 "status": "not_rejected", "reason": "observed-not-same-crash",
                 "capture": capture, "branches": [0], "outcome": {"outcome": "normal"}}
-        if index == 68:
+        if index in (3, 4):
+            capture.update(outcome={'outcome': 'crash'}, same_crash=False)
+            case.update(outcome={'outcome': 'other-crash'})
+        elif index == 68:
             capture.update(outcome={"outcome": "crash"}, same_crash=True)
             case.update(status="reject_same_crash", reason="same-crash", outcome={"outcome": "target-crash"})
         elif index == 69:
@@ -150,7 +156,17 @@ def test_feedback_finds_late_target_failure_and_unavailable_evidence(tmp_path):
     assert result['diagnostics']['quality']['counts']['unavailable'] == 1
     assert [case['case_id'] for case in result['diagnostics']['examples']['unavailable']] == ['function:69']
     assert "cases" not in result and "summary" not in result
-    assert query(context, "list_cases", filters={"candidate_outcome": "other_crash"})["error"]["code"] == "invalid_arguments"
+    other = query(context, 'list_cases', result_id='many', filters={'candidate_outcome': 'other_crash'})
+    assert other['ok'] and other['crash'] == other['non_crash'] == []
+    assert other['search']['matched'] == 2
+    assert [(row['case_id'], row['basis'], row['outcome']) for row in other['other_crashes']] == [
+        ('function:3', 'candidate', 'other_crash'), ('function:4', 'candidate', 'other_crash')]
+    similar = query(context, 'list_cases', result_id='many',
+                    same_as={'case_id': 'function:3', 'features': ['candidate_outcome']})
+    assert [row['case_id'] for row in similar['other_crashes']] == ['function:4']
+    last = query(context, 'list_cases', result_id='many', filters={'candidate_outcome': 'other_crash'},
+                 cursor=other['next_cursor'])
+    assert last['search']['complete'] and last['other_crashes'] == []
 
 
 def warm_system_context(tmp_path, monkeypatch):
@@ -317,10 +333,11 @@ def test_case_search_continuation_reaches_late_register_match_without_repeating_
     context = context_for(tmp_path, 130)
     dataset = context.dataset
     rows = dataset.cases()
-    raw = (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 0, 0, 0)
-           + predicates.CACHED_SNAPSHOT_REGS.pack(99, *([0] * 15)))
+    header = predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 0, 0, 0)
+    raw = b''.join(header + predicates.CACHED_SNAPSHOT_REGS.pack(*([0] * 15), value)
+                   for value in [0] * 8 + [4294967295])
     (dataset.root / 'late.brch').write_bytes(raw)
-    rows[-1]['capture'].update(path='late.brch', sha256=digest(raw))
+    rows[-1]['capture'].update(path='late.brch', sha256=digest(raw), branches=[0] * 9)
     encoded = b''.join(canonical(row) + b'\n' for row in rows)
     (dataset.root / 'cases.jsonl').write_bytes(encoded)
     manifest = dataset.manifest
@@ -336,7 +353,7 @@ def test_case_search_continuation_reaches_late_register_match_without_repeating_
         return original(dataset, case, *args, **kwargs)
     monkeypatch.setattr(discovery, '_neutral_record', observed)
     args = {'domain': 'function', 'filters': {'baseline_outcome': 'normal',
-            'register': {'register': 'rax', 'op': 'eq', 'value': '99', 'hit': 'any'}}}
+            'register': {'register': 'r15', 'op': 'eq', 'value': '4294967295', 'hit': 'any'}}}
     result = query(context, 'list_cases', **args)
     assert result['ok'] and result['non_crash'] == [] and not result['search']['complete']
     cursor = result['next_cursor']
@@ -357,6 +374,11 @@ def test_case_search_continuation_reaches_late_register_match_without_repeating_
             break
         result = query(context, 'list_cases', **args, cursor=result['next_cursor'])
     assert offsets == [0, 64, 128] and examples == ['function:129']
+    witness = result['non_crash'][0]['registers']
+    assert witness['basis'] == 'neutral_capture' and witness['total_hits'] == 9
+    assert witness['match'] == {'hit_index': 8, 'register': 'r15'}
+    assert witness['hits'][0]['hit_index'] == 8 and witness['hits'][0]['registers']['r15'] == '4294967295'
+    assert len(witness['hits']) <= 2
     assert seen == [f'function:{number}' for number in range(130)]
     assert result['search']['complete']
     schema = next(tool for tool in context.tool_definitions() if tool['name'] == 'list_cases')
@@ -380,6 +402,9 @@ def test_case_search_continuation_reaches_late_register_match_without_repeating_
             break
         result = query(context, 'list_cases', **scoped_args, cursor=result['next_cursor'])
     assert matches == ['function:129']
+    candidate = result['non_crash'][0]['registers']
+    assert candidate['basis'] == 'candidate_capture' and candidate['match'] == witness['match']
+    assert candidate['hits'][0] == {'hit_index': 8, 'registers': {'r15': '4294967295'}}
 
 
 def test_cold_readonly_discovery_bounds_cache_io_and_skips_unrelated_system_scope(tmp_path, monkeypatch):
@@ -393,7 +418,8 @@ def test_cold_readonly_discovery_bounds_cache_io_and_skips_unrelated_system_scop
     input_path = dataset.root / 'system-input'
     input_path.write_bytes(b'one authenticated shared input')
     rows += [{'id': f'system:{index}', 'domain': 'system', 'input_path': input_path.name,
-              'input_sha256': digest(input_path.read_bytes()), 'source': {}, 'capture': None,
+              'input_sha256': digest(input_path.read_bytes()), 'source': {},
+              'capture': rows[0]['capture'] if index == 315 else None,
               'observation': {'outcome': 'normal'}} for index in range(2048)]
     raw = b''.join(canonical(row) + b'\n' for row in rows)
     (dataset.root / 'cases.jsonl').write_bytes(raw)
@@ -441,6 +467,16 @@ def test_cold_readonly_discovery_bounds_cache_io_and_skips_unrelated_system_scop
     assert cold['ok'] and cold['non_crash'] == [] and cold['next_cursor']
     assert len(hydrated) == 64 and len(opened) <= 128
     assert 'authenticated neutral p0' in cold['note'] and not cache.exists()
+    for offset in (64, 128, 192, 256):
+        assert cold['search']['matched'] == 0 and cold['search']['remaining'] == 2048 - offset
+        assert 'next_cursor' in cold['search']['next_action'] and 'list_cases' in cold['search']['next_action']
+        opened.clear(); hydrated.clear()
+        cold = query(context, 'list_cases', domain='system', filters={'baseline_outcome': 'normal'},
+                     cursor=cold['next_cursor'])
+        assert cold['ok'] and cold['search']['offset'] == offset
+        assert len(hydrated) == 64 and len(opened) <= 128
+    assert cold['search']['matched'] == 1 and not cold['search']['complete']
+    assert [row['case_id'] for row in cold['non_crash']] == ['system:315']
     assert not list(cache.parent.rglob('*.lock'))
     # Offline evaluator and POC collection share the same write-free cache path.
     offline = evaluation.evaluate_dataset(dataset, '0', case_ids=['function:0'], include_poc=False,

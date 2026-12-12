@@ -15,7 +15,10 @@ import os
 import re
 import stat
 import uuid
+import zlib
 from pathlib import Path
+
+from ..dataset import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes, encode_capture_bytes
 
 
 class JournalError(ValueError):
@@ -24,6 +27,22 @@ class JournalError(ValueError):
 
 _PAYLOAD_PATH = re.compile(r"payloads/([0-9a-f]{64})\.[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
 _RecoveryFiles = dict[str, tuple[os.stat_result, str]]
+_MIN_JSON_COMPRESSION = 64 * 1024
+_MAX_JSON_COMPRESSION = 512 * 1024 * 1024
+_COMPRESSED = (".json.zlib", ".brch.zlib")
+
+
+def _inflate(name: str, data: bytes) -> bytes:
+    try:
+        if name.endswith(".brch.zlib"):
+            return decompress_capture_bytes(data)
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(data, _MAX_JSON_COMPRESSION + 1)
+    except (ValueError, zlib.error) as exc:
+        raise JournalError("invalid compressed journal payload") from exc
+    if not decoder.eof or decoder.unused_data or len(raw) > _MAX_JSON_COMPRESSION:
+        raise JournalError("invalid compressed journal payload")
+    return raw
 
 
 # Linux renameat2 is the atomic no-overwrite operation required here. A
@@ -163,6 +182,9 @@ class Journal:
         # the extracted graph; every traversal still opens and hashes all bytes.
         # No report objects or caller-owned mutable values are retained here.
         self._dependency_graph: dict[str, tuple[str, ...]] = {}
+        # References always name the original bytes. Once that binding has
+        # been proved, warm graph walks can stream-hash the stored form.
+        self._encoded_digests: dict[str, str] = {}
 
     def _keep(self, fd: int) -> int:
         self._fds.append(fd)
@@ -185,8 +207,18 @@ class Journal:
         try:
             info = os.fstat(fd)
             _immutable(info)
+            remaining = None
+            if name.endswith(_COMPRESSED):
+                remaining = (MAX_COMPRESSED_CAPTURE_BYTES if name.endswith(".brch.zlib")
+                             else _MAX_JSON_COMPRESSION)
+                if info.st_size > remaining:
+                    raise JournalError("oversized compressed journal payload")
             chunks = []
             while chunk := os.read(fd, 1024 * 1024):
+                if remaining is not None:
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise JournalError("oversized compressed journal payload")
                 chunks.append(chunk)
             data = b"".join(chunks)
             if recovered is not None:
@@ -516,7 +548,14 @@ class Journal:
         except OSError as exc:
             raise JournalError("missing or unsafe journal payload") from exc
         checksum = _digest(data) if recovered is None else recovered[name][1]
-        if checksum != digest:
+        if name.endswith(_COMPRESSED):
+            if checksum != self._encoded_digests.get(name, checksum):
+                raise JournalError("payload checksum mismatch")
+            data = _inflate(name, data)
+            if _digest(data) != digest:
+                raise JournalError("decoded payload checksum mismatch")
+            self._encoded_digests[name] = checksum
+        elif checksum != digest:
             raise JournalError("payload checksum mismatch")
         return data
 
@@ -571,14 +610,17 @@ class Journal:
     def _payload_dependencies(self, name: str, *, recovered: _RecoveryFiles | None,
                               owned_prefix: str) -> tuple[str, ...]:
         digest = name[:64]
-        if name.endswith(".json") and name not in self._dependency_graph:
+        if name.endswith((".json", ".json.zlib")) and name not in self._dependency_graph:
             raw = self._load_bytes(name, digest, recovered=recovered)
             # Duplicate-key/constant validation happens before graph reuse is
             # possible. A later byte edit must pass the same full SHA-256 first.
             dependencies = self._dependencies(_decode(raw), owned_prefix)
             self._dependency_graph[name] = dependencies
             return dependencies
-        self._verify_payload(name, digest, recovered=recovered)
+        if name.endswith(".brch.zlib") and name not in self._encoded_digests:
+            self._load_bytes(name, digest, recovered=recovered)
+            return ()
+        self._verify_payload(name, self._encoded_digests.get(name, digest), recovered=recovered)
         return self._dependency_graph.get(name, ())
 
     def _visit_references(self, node: dict | list, seen: set[str] | _RecoveryFiles,
@@ -596,19 +638,44 @@ class Journal:
             pending.extend(self._payload_dependencies(name, recovered=recovered,
                                                        owned_prefix=owned_prefix))
 
-    def store(self, value: dict) -> dict:
+    def store(self, value: dict, *, compress: bool = False) -> dict:
         if not isinstance(value, dict):
             raise TypeError("journal JSON payload must be a dict")
-        return self.store_bytes(_canonical(value), suffix=".json")
+        data = _canonical(value)
+        if compress and _MIN_JSON_COMPRESSION <= len(data) <= _MAX_JSON_COMPRESSION:
+            self._require_active()
+            encoded = zlib.compress(data, level=1)
+            if len(encoded) < len(data):
+                return self._store(encoded, ".json.zlib", _digest(data))
+        return self.store_bytes(data, suffix=".json")
+
+    def public_json(self, reference: dict) -> dict:
+        """Keep the selected evaluation readable by plain-JSON result consumers."""
+        self._require_active()
+        digest = reference["sha256"]
+        name = self._reference(reference["path"], digest)
+        if not name.endswith(".json.zlib"):
+            return reference
+        return self._store(self._load_bytes(name, digest), ".json", digest)
 
     def store_bytes(self, data: bytes, suffix: str = ".bin") -> dict:
         """Publish immutable bytes only after their contents have reached storage."""
         self._require_active()
         if not isinstance(data, bytes):
             raise TypeError("journal byte payload must be bytes")
-        if not isinstance(suffix, str) or not re.fullmatch(r"\.[A-Za-z0-9][A-Za-z0-9._-]{0,31}", suffix):
+        if (not isinstance(suffix, str) or suffix.endswith(_COMPRESSED)
+                or not re.fullmatch(r"\.[A-Za-z0-9][A-Za-z0-9._-]{0,31}", suffix)):
             raise JournalError("unsafe payload suffix")
         digest = _digest(data)
+        if suffix == ".brch":
+            name = digest + ".brch.zlib"
+            if name in self._encoded_digests:
+                self._verify_payload(name, self._encoded_digests[name])
+                return {"path": "payloads/" + name, "sha256": digest}
+            suffix, data = encode_capture_bytes(data)
+        return self._store(data, suffix, digest)
+
+    def _store(self, data: bytes, suffix: str, digest: str) -> dict:
         name = digest + suffix
         reference = {"path": "payloads/" + name, "sha256": digest}
         try:
@@ -616,7 +683,10 @@ class Journal:
         except FileNotFoundError:
             pass
         else:
-            self._load_bytes(name, digest)
+            if suffix in _COMPRESSED and name not in self._encoded_digests:
+                self._load_bytes(name, digest)
+            else:
+                self._verify_payload(name, self._encoded_digests.get(name, digest))
             return reference
         temporary = ".pending-" + uuid.uuid4().hex
         try:
@@ -625,11 +695,14 @@ class Journal:
             try:
                 _write_all(fd, data)
                 os.fsync(fd)
+                winner: _RecoveryFiles | None = None
                 try:
                     _publish(self._payloads, temporary, name)
                 except FileExistsError:
-                    # A substituted file must be authenticated, never overwritten.
-                    self._load_bytes(name, digest)
+                    # The winner may encode the same content differently. Sync its
+                    # inode and bind its actual bytes, not the discarded temporary.
+                    winner = {}
+                    self._load_bytes(name, digest, recovered=winner)
             finally:
                 os.close(fd)
                 try:
@@ -638,7 +711,14 @@ class Journal:
                     pass
             os.fsync(self._payloads)
             self._check_storage()
-            self._load_bytes(name, digest)
+            if winner is not None:
+                self._check_recovered_files(self._payloads, winner)
+            elif suffix in _COMPRESSED:
+                encoded_digest = _digest(data)
+                self._verify_payload(name, encoded_digest)
+                self._encoded_digests[name] = encoded_digest
+            else:
+                self._verify_payload(name, digest)
         except BaseException:
             # In particular, a failed directory fsync can leave a visible but
             # not durable payload. Do not let deduplication commit it on retry.

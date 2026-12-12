@@ -373,10 +373,13 @@ def _observation_cache_bytes():
     return image
 
 
-def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False, alloc_sites=False):
+def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False, alloc_sites=False,
+                        clamps=None, stack=b''):
     """Authenticated schema-3/BRCH-v3 evidence; no native/provider execution."""
     import struct
-    dataset = make_dataset(tmp_path / 'dataset', concrete_run=None, cached=_observation_cache_bytes())
+    family = 'ERM generic' if clamps is None else 'ERM CWE-805'
+    dataset = make_dataset(tmp_path / 'dataset', concrete_run=None, cached=_observation_cache_bytes(),
+                           patch_format=family, stack=stack)
     manifest = dataset.manifest
     slots = [{'id': index, 'kind': 'global', 'rva': hex(0xABCDEF00 + index * 8),
               'width': 8, 'signed': True, 'semantic_kind': 'scalar', 'slice_role': 'direct_fault'}
@@ -420,9 +423,14 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
             status[62] = 2
             registers = [0] * 16
             registers[15] = number if differing_register else 0
-            raw += (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0,
-                    predicates.CACHED_SNAPSHOT_FLAG_HAS_OBS, 64, binding['plan_crc32'])
-                    + predicates.CACHED_SNAPSHOT_REGS.pack(*registers) + bytes(status)
+            flags = predicates.CACHED_SNAPSHOT_FLAG_HAS_OBS
+            pairs = b''
+            if clamps is not None:
+                flags |= predicates.CACHED_SNAPSHOT_FLAG_CWE805
+                pairs = predicates.CACHED_SNAPSHOT_CLAMPS.pack(*(v for pair in clamps[hit] for v in pair))
+            raw += (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0,
+                    len(stack), flags, 64, binding['plan_crc32']) + pairs
+                    + predicates.CACHED_SNAPSHOT_REGS.pack(*registers) + stack + bytes(status)
                     + struct.pack('<64Q', *values))
         path = dataset.root / f'obs-{number}.brch'
         path.write_bytes(raw)
@@ -505,6 +513,54 @@ def test_bound_slot_inventory_and_distinguishing_benign_example(tmp_path, monkey
     filtered = query(context, 'list_cases', filters={'baseline_outcome': 'normal'})
     assert filtered['ok'] and not filtered['crash']
     assert 'o61' in filtered['non_crash'][0]['observations']['hits'][0]['slots']
+
+
+def test_cwe_observation_pages_bound_clamps_and_preserve_exact_hit_detail(tmp_path, monkeypatch):
+    stack = bytes(range(256)) * 96
+    zeros = [(0, 0)] * 256
+    sparse = zeros.copy()
+    sparse[137] = ((1 << 64) - 2, (1 << 64) - 1)
+    dense = [(i, i + 5) for i in range(256)]
+    context = observation_context(tmp_path, monkeypatch, clamps=[sparse, dense, zeros, sparse], stack=stack)
+    args = {'case_id': 'function:0', 'include_all_obs': True}
+    result = query(context, 'get_case', **args)
+    assert result['ok'] and 'stack' not in result and len(canonical(result)) < 16384
+    assert 'clamp_index' in result['capture_view'] and 'stack_offset' in result['capture_view']
+    a, b, c = result['states']['items']
+    for state in (a, b, c):
+        assert len(state['observations']) == 64 and state['stack_bytes'] == len(stack)
+        assert 'stack' not in state
+    assert a['clamps'] == {'total': 256, 'zero_pairs': 255, 'omitted_nonzero': 0, 'items': [
+        {'index': 137, 'begin': '18446744073709551614', 'end': '18446744073709551615'}]}
+    assert b['clamps']['omitted_nonzero'] == 248
+    assert [pair['index'] for pair in b['clamps']['items']] == list(range(255, 247, -1))
+    assert c['clamps']['zero_pairs'] == 256 and not c['clamps']['items']
+
+    exact = {**args, 'state_id': b['state_id'], 'clamp_index': 3}
+    raw = query(context, 'get_case', **exact)
+    assert raw['ok'] and 'stack' not in raw and raw['state']['hit_index'] == 1
+    assert raw['clamps']['items'] == [{'index': i, 'begin': str(i), 'end': str(i + 5)} for i in range(3, 19)]
+    cursor = raw['clamps']['next_cursor']
+    more = query(context, 'get_case', **exact, cursor=cursor)
+    assert more['clamps']['items'][0] == {'index': 19, 'begin': '19', 'end': '24'}
+    for change in ({'clamp_index': 4}, {'state_id': a['state_id']}, {'include_all_obs': False}):
+        wrong = query(context, 'get_case', **{**exact, **change}, cursor=cursor)
+        assert wrong['error']['code'] == 'invalid_cursor'
+    raw_zero = query(context, 'get_case', **args, state_id=c['state_id'], clamp_index=255)
+    assert raw_zero['clamps']['items'] == [{'index': 255, 'begin': '0', 'end': '0'}]
+    assert 'next_cursor' not in raw_zero['clamps']
+
+    stack_args = {**args, 'state_id': a['state_id'], 'stack_offset': len(stack) - 517}
+    page = query(context, 'get_case', **stack_args)['stack']
+    assert page['hex'] == stack[-517:-5].hex() and page['total_bytes'] == len(stack)
+    tail = query(context, 'get_case', **stack_args, cursor=page['next_cursor'])['stack']
+    assert tail == {'byte_offset': len(stack) - 5, 'hex': stack[-5:].hex(), 'total_bytes': len(stack)}
+    assert query(context, 'get_case', **stack_args, cursor=cursor)['error']['code'] == 'invalid_cursor'
+    assert query(context, 'get_case', **args, state_id=a['state_id'],
+                 cursor=page['next_cursor'])['error']['code'] == 'invalid_cursor'
+    for invalid in ({'clamp_index': 1}, {'stack_offset': 0}, {'state_id': a['state_id'], 'clamp_index': 256},
+                    {**stack_args, 'clamp_index': 0}, {**stack_args, 'stack_offset': len(stack)}):
+        assert query(context, 'get_case', **{**args, **invalid})['error']['code'] == 'invalid_arguments'
 
 
 def test_full_observation_pages_preserve_i64_and_cursor_scope(tmp_path, monkeypatch):

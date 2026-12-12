@@ -184,12 +184,14 @@ globalThis.fetch = async (input, init) => {
     data = chunk({role:'assistant',content:'Intermediate explanation '+count,reasoning_content:'Intermediate reasoning '+count,
       tool_calls:[{index:0,id:'call-'+count,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
     data += chunk({},'tool_calls') + 'data: [DONE]\n\n';
-  } else if (count === 3 && mode === 'results') {
+  } else if (count === 3 && (mode === 'results' || mode === 'slots')) {
     const tool = body.messages.filter(m => m.role === 'tool').at(-1);
     const result = JSON.parse(typeof tool.content === 'string' ? tool.content : tool.content[0].text);
     if (!result.ok || !/^r[1-9][0-9]*$/.test(result.result_id)) throw Error('missing short host result');
     const args = {context_id:context,result_id:result.result_id};
-    data = chunk({role:'assistant',tool_calls:[{index:0,id:'result-call',type:'function',function:{name:'get_candidate_result',arguments:JSON.stringify(args)}}]});
+    const name = mode === 'slots' ? 'list_cases' : 'get_candidate_result';
+    if (mode === 'slots') args.filters = {candidate_outcome:'other_crash'};
+    data = chunk({role:'assistant',tool_calls:[{index:0,id:'result-call',type:'function',function:{name,arguments:JSON.stringify(args)}}]});
     data += chunk({},'tool_calls') + 'data: [DONE]\n\n';
   } else {
     const abstain = mode === 'abstain' || mode.endsWith('-final');
@@ -439,8 +441,9 @@ def test_pi_retrieves_high_slot_and_submits_evaluated_expression(tmp_path, monke
     expression = 'valid(o61) && o61 < 0'
     assert result['host_checked_predicates'] == [expression]
     assert context.validate_proposal(result['final_text'])['predicate'] == expression
-    case, evaluation = [r['frame']['result'] for r in native_records(tmp_path / 'turn.jsonl')
-                        if r['direction'] == 'host' and r['frame']['type'] == 'tool_result']
+    case, evaluation, search = [r['frame']['result'] for r in native_records(tmp_path / 'turn.jsonl')
+                                if r['direction'] == 'host' and r['frame']['type'] == 'tool_result']
+    assert search['ok'] and search['other_crashes'] == [] and search['search']['matched'] == 0
     slots = case['states']['items'][0]['observations']
     assert slots['o61']['value'] == '-9223372036854775808' and slots['o62']['value'] is None
     assert slots['o63']['value'] == '9223372036854775807'  # hidden on a default page
