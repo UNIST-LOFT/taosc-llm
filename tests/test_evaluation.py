@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from binradar import binradar_taosc_predicates as predicates
 from binradar.binradar_taosc_predicates import (
     CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION,
     CACHED_SNAPSHOT_REGS, CACHED_SNAPSHOT_CLAMPS, CACHED_SNAPSHOT_FLAG_CWE805,
@@ -28,9 +29,8 @@ class Dataset:
         self.workdir.mkdir()
         for name in ('harmless.orig', 'harmless.brcached'):
             (self.workdir / name).write_bytes(b'harmless-' + name.encode())
-        (self.workdir / 'brpatches.json').write_text(json.dumps({
-            'version': 2, 'kind': 'generic-erm', 'predicates': [],
-            'observation': self.observation_binding()}))
+        predicates.write_runtime_predicates(self.workdir / 'brpatches.sbsv',
+            predicates.PredicateFamily.GENERIC_ERM, [], observation=self.observation_binding())
         self.manifest = {'artifacts': {name: {'sha256': sha256(path)} for name, path in
                                      ((p.name, p) for p in self.workdir.iterdir())},
                          'patch': {'location': '0x10', 'destination': '0x20', 'address_domain': 'elf-va'},
@@ -43,11 +43,13 @@ class Dataset:
     def artifact(self, name):
         return self.workdir / name
 
+    def _runtime_manifest(self):
+        return predicates.load_runtime_manifest(self.artifact('brpatches.sbsv'), include_source_lines=False)
+
     def observation_binding(self):
-        return {'schema_version': 1, 'count': 0, 'plan_sha256': '0' * 64, 'plan_crc32': 0}
+        return predicates.empty_runtime_observation()
 
     def validate_descriptor(self, descriptor):
-        from binradar import binradar_taosc_predicates as predicates
         parsed = predicates.parse_predicate_descriptor(descriptor)
         predicates.validate_predicate_observations(parsed, self.observation_binding()['count'])
         return parsed
@@ -425,7 +427,7 @@ def test_bounded_workers_and_duplicate_lock(dataset, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('qemu', ['fixture', None])
-@pytest.mark.parametrize('plan_identity', ['matching', 'missing', 'mismatch'])
+@pytest.mark.parametrize('plan_identity', ['matching', 'missing', 'mismatch', 'legacy-table', 'wrong-table'])
 def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(
         dataset, tmp_path, monkeypatch, qemu, plan_identity):
     import json
@@ -443,17 +445,27 @@ def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(
     assert first['status'] == 'not_rejected'
     assert first['cases'][0]['status'] == 'unavailable'
     header = {'version': 1, 'channel': 'baseline', 'candidates': 'none',
-              'brpatches.json': sha256(dataset.artifact('brpatches.json')), 'binradar.env': None,
+              'brpatches.sbsv': sha256(dataset.artifact('brpatches.sbsv')), 'binradar.env': None,
               'context': {'observation': dataset.observation_binding(), 'original_sha256': sha256(dataset.artifact('harmless.orig')), 'qemu_sha256': qemu}}
     if plan_identity == 'missing':
         header['context'].pop('observation')
     elif plan_identity == 'mismatch':
         header['context']['observation']['plan_sha256'] = 'f' * 64
+    elif plan_identity == 'legacy-table':
+        header.pop('brpatches.sbsv')
+        legacy = json.dumps({'version': 2, 'kind': 'generic-erm', 'predicates': [],
+                             'observation': dataset.observation_binding()}).encode()
+        header['brpatches.json'] = hashlib.sha256(legacy).hexdigest()
+    elif plan_identity == 'wrong-table':
+        header['brpatches.sbsv'] = 'f' * 64
     (channel / 'header.json').write_text(json.dumps(header))
     (states / (committed['sha256'] + '.brch')).write_bytes(Path(committed['path']).read_bytes())
     input_row = {'kind': 'input', 'case': 0, 'file': 'input', 'sha256': dataset.rows[0]['input_sha256']}
-    trace = {'kind': 'trace', 'representative': 0, 'artifact': committed['artifact_sha256'],
+    trace = {'kind': 'trace', 'key': 'c0-b1', 'representative': 0, 'members': 'none',
+             'artifact': committed['artifact_sha256'], 'artifact_name': 'harmless.brcached',
              'state_reason': 'none', 'state_sha256': committed['sha256'], 'capture_id': 0,
+             'observation': 'unobserved', 'fault_source': 'native', 'raw_fault_addr': 33,
+             'fault_image': 'none', 'fault_offset': 0,
              'hits': 1, 'branches': '00', **committed['outcome']}
     journal = channel / '0.jsonl'
     journal.write_text(json.dumps(input_row) + '\n' + json.dumps(trace))
@@ -472,30 +484,30 @@ def test_late_journal_commit_requires_tracer_identity_and_preserves_producer(
 
 
 def test_republished_producer_header_is_reauthenticated_between_cases(dataset, tmp_path, monkeypatch):
-    import json
+    from types import SimpleNamespace
+    from binradar.binradar_feedback_capture import CaptureJournal
+
     committed = capture(dataset)
     run = tmp_path / 'producer'
-    channel = run / 'feedback-capture' / 'baseline'
-    states = run / 'feedback-capture' / 'states'
-    channel.mkdir(parents=True)
-    states.mkdir()
+    (run / 'minimized').mkdir(parents=True)
+    (run / 'minimized/input').write_bytes((dataset.root / 'input').read_bytes())
     dataset.manifest['sources']['concrete_run'] = str(run)
     dataset.rows[0]['source'] = {'case_id': 0, 'filename': 'input'}
     dataset.rows.append({**dataset.rows[0], 'id': 'system:1',
                          'source': {'case_id': 1, 'filename': 'input'}})
-    header = {'version': 1, 'channel': 'baseline', 'candidates': 'none',
-              'brpatches.json': sha256(dataset.artifact('brpatches.json')), 'binradar.env': None,
-              'context': {'observation': dataset.observation_binding(), 'original_sha256': sha256(dataset.artifact('harmless.orig')),
-                          'qemu_sha256': 'fixture'}}
-    header_path = channel / 'header.json'
-    header_path.write_text(json.dumps(header))
-    (states / (committed['sha256'] + '.brch')).write_bytes(Path(committed['path']).read_bytes())
-    input_row = {'kind': 'input', 'case': 1, 'file': 'input',
-                 'sha256': dataset.rows[1]['input_sha256']}
-    trace = {'kind': 'trace', 'representative': 0, 'artifact': committed['artifact_sha256'],
-             'state_reason': 'none', 'state_sha256': committed['sha256'], 'capture_id': 0,
-             'hits': 1, 'branches': '00', **committed['outcome']}
-    (channel / '1.jsonl').write_text(json.dumps(input_row) + '\n' + json.dumps(trace) + '\n')
+    source = 'rax == 0'
+    table = dataset.artifact('brpatches.sbsv')
+    predicates.write_runtime_predicates(table, predicates.PredicateFamily.GENERIC_ERM,
+        [predicates.PredicateRecord(1, 7, source, predicates.predicate_to_branch_patch_str(source))])
+    dataset.manifest['artifacts'][table.name]['sha256'] = sha256(table)
+    journal = CaptureJournal(str(run), 'baseline', workdir=str(dataset.workdir), candidates=[1],
+        context={'original_sha256': sha256(dataset.artifact('harmless.orig')), 'qemu_sha256': 'fixture'})
+    journal.record(1, 'input', representative=1, members=[1], branches=[0],
+        artifact=str(dataset.artifact('harmless.brcached')),
+        snapshots=[predicates.CachedSnapshot(1, 0, (0,) * 16)],
+        probe=SimpleNamespace(exit_info='crash', concrete_fault_addr=33, concrete_oracle='qasan-main-v2'))
+    header_path = run / 'feedback-capture/baseline/header.json'
+    header = json.loads(header_path.read_text())
 
     def execute_after_republication(ds, case, descriptor, directory):
         if case['id'] == 'system:0':

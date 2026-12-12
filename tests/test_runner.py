@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from binradar import binradar_taosc_predicates as predicates
 from taosc_llm.runner import _directory_lock, main
 
 
@@ -367,7 +368,9 @@ def selected_contract(tmp_path, monkeypatch):
     (workdir / "fixture.orig").write_bytes(b"original fixture")
     (workdir / "fixture.brpatched").write_bytes(b"selected fixed fixture")
     (workdir / "fixture.brcached").write_bytes(b"selected cached fixture")
-    (workdir / "brpatches.json").write_text("selected predicate manifest")
+    source = "rax == 0"
+    predicates.write_runtime_predicates(workdir / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM,
+        [predicates.PredicateRecord(1, 1, source, predicates.predicate_to_branch_patch_str(source))])
     (workdir / "poc").mkdir()
     (workdir / "poc/input").write_bytes(b"fixture")
     (workdir / "trace").mkdir()
@@ -633,7 +636,7 @@ def test_selected_erm_preserves_selection_and_uses_authenticated_private_inputs(
             assert command == ["binradar.binradar_setup", "--generate-binradar",
                                "-c", str(private), "-w", str(private)]
             (private / "fixture.brcached").write_bytes(b"rebuilt cached fixture")
-            (private / "brpatches.json").write_text("rebuilt predicate manifest")
+            predicates.write_runtime_predicates(private / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM, [])
         else:
             assert name == "dataset" and command[0] == "setup_main"
             if mode == "no-llm":

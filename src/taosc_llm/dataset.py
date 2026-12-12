@@ -93,6 +93,16 @@ def bound_path(root: Path, relative: str) -> Path:
     return path
 
 
+def _load_runtime_manifest(path: Path, family: predicates.PredicateFamily | None) -> predicates.RuntimeManifest:
+    try:
+        runtime = predicates.load_runtime_manifest(path, include_source_lines=False)
+    except ValueError as exc:
+        raise ValueError(f"invalid {path.name}; regenerate the cached runtime and dataset: {exc}") from exc
+    if runtime.family != family:
+        raise ValueError("runtime manifest family disagrees with patch-format")
+    return runtime
+
+
 def _capture_selector(capture: dict) -> int:
     branches = capture.get("branches")
     if (not isinstance(branches, list)
@@ -216,17 +226,24 @@ class PreparedDataset:
                 return row
         raise ValueError(f"unknown dataset case: {case_id}")
 
+    def _runtime_manifest(self) -> predicates.RuntimeManifest:
+        """Share the table with journal readers only within this validation scope."""
+        def load():
+            name = predicates.RUNTIME_MANIFEST_NAME
+            record = self.manifest["artifacts"].get(name)
+            if not record or record.get("path") != f"workdir/{name}":
+                raise ValueError(f"dataset requires workdir/{name}; regenerate the cached runtime and dataset")
+            return _load_runtime_manifest(self._verify(record), predicates.PATCH_FORMAT_TO_FAMILY[self.patch_format])
+        return self._memo("runtime-manifest", None, load)
+
     def _observation_metadata(self) -> tuple[dict, dict]:
         """Bind synthesis metadata to the exact plan used by the cached runtime."""
         def load():
+            binding = self._runtime_manifest().observation
             for name in ("brobs_plan.inc", "br-observation.h", self.binary + ".brcached.brobs.json"):
                 if name not in self.manifest["artifacts"]:
                     raise ValueError(f"dataset observation runtime artifact unavailable: {name}")
                 self._verify(self.manifest["artifacts"][name])
-            binding = predicates.load_runtime_observation(self.artifact("brpatches.json"))
-            family, _ = predicates.load_runtime_predicates(self.artifact("brpatches.json"))
-            if family != predicates.PATCH_FORMAT_TO_FAMILY[self.patch_format]:
-                raise ValueError("runtime manifest family mismatch")
             if self.manifest.get("observation") != binding:
                 raise ValueError("dataset observation plan identity mismatch")
             name = "observation-plan.json"

@@ -10,7 +10,6 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from types import MappingProxyType
 import fcntl
 import hashlib
 import json
@@ -24,7 +23,7 @@ import time
 from binradar import binradar_utils
 from binradar.binradar_feedback_capture import read_case, read_header, unpack_branches
 from binradar.binradar_taosc_predicates import (
-    evaluate_cached_predicate, load_runtime_predicates, parse_cached_snapshots,
+    RUNTIME_MANIFEST_NAME, RuntimeManifest, evaluate_cached_predicate, parse_cached_snapshots,
     parse_predicate_descriptor, predicate_descriptor, predicate_stack_bytes,
     prepare_generic_environments,
 )
@@ -235,7 +234,7 @@ def _vector(descriptor, snapshots, dataset=None):
 @dataclass(frozen=True)
 class _ProducerMetadata:
     run: str
-    descriptors: object
+    runtime: RuntimeManifest
     manifest_sha256: str
     environment_sha256: str | None
     original_sha256: str
@@ -244,7 +243,7 @@ class _ProducerMetadata:
 
 def _producer_metadata(dataset, identity):
     """Freeze expected identities, never trust mutable producer records ahead of use."""
-    return _memo(dataset, 'producer-metadata', _digest(identity),
+    return _memo(dataset, 'producer-metadata', identity.get('qemu'),
                  lambda: _read_producer_metadata(dataset, identity))
 
 
@@ -252,12 +251,9 @@ def _read_producer_metadata(dataset, identity):
     run = dataset.manifest.get('sources', {}).get('concrete_run')
     if run is None or not identity.get('qemu'):
         return None
-    _, predicates = load_runtime_predicates(dataset.artifact('brpatches.json'))
     artifacts = dataset.manifest['artifacts']
     env_entry = artifacts.get('binradar.env')
-    return _ProducerMetadata(run, MappingProxyType({
-        number: predicate_descriptor(predicate) for number, predicate in predicates.items()
-    }), artifacts['brpatches.json']['sha256'],
+    return _ProducerMetadata(run, dataset._runtime_manifest(), artifacts[RUNTIME_MANIFEST_NAME]['sha256'],
         env_entry['sha256'] if env_entry else None,
         artifacts[dataset.binary + '.orig']['sha256'], identity['qemu'])
 
@@ -274,12 +270,12 @@ def _external_captures(dataset, case, producer, metadata):
             # Producers may republish this channel between cases. Authenticate
             # its current header before consuming any of its mutable commits.
             header = read_header(producer.run, channel)
-            if not header or header.get('brpatches.json') != producer.manifest_sha256:
+            if not header or header.get(RUNTIME_MANIFEST_NAME) != producer.manifest_sha256:
                 continue
             if header.get('binradar.env') != producer.environment_sha256:
                 continue
             context = header['context']
-            if (context.get('observation') != dataset.observation_binding()
+            if (context.get('observation') != producer.runtime.observation
                     or context.get('original_sha256') != producer.original_sha256
                     or context.get('qemu_sha256') != producer.qemu_sha256):
                 continue
@@ -295,8 +291,9 @@ def _external_captures(dataset, case, producer, metadata):
                 representative = row.get('representative')
                 if representative == 0:
                     descriptor = 'p0'
-                elif representative in producer.descriptors:
-                    descriptor = producer.descriptors[representative]
+                elif representative in producer.runtime.predicates:
+                    descriptor = _memo(dataset, 'producer-descriptor', representative,
+                        lambda: predicate_descriptor(producer.runtime.predicates[representative]))
                 else:
                     continue
                 branches = unpack_branches(row['hits'], row['branches'])

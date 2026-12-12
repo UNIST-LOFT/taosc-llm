@@ -651,20 +651,6 @@ def test_replay_socket_never_appears_in_the_model_projection(run_dir, dataset):
 
 def test_evaluation_keeps_concrete_cases_on_their_own_path(run_dir, dataset, tmp_path, monkeypatch):
     # Give the dataset a concrete case and a function case with no capture.
-    manifest_path = dataset.workdir / "brpatches.json"
-    manifest_path.write_text(json.dumps({"version": 2, "kind": "generic-erm", "predicates": [],
-                                         "observation": dataset.observation_binding()}))
-    from taosc_llm.context import digest
-    base_manifest = {**dataset.manifest, "artifacts": {
-        **dataset.manifest["artifacts"],
-        "brpatches.json": {"path": "workdir/brpatches.json",
-                           "sha256": digest(manifest_path.read_bytes())}}}
-    from taosc_llm.dataset import canonical as dataset_canonical
-    base_manifest.pop("dataset_id", None)
-    base_manifest["dataset_id"] = digest(dataset_canonical(base_manifest))
-    (dataset.root / "manifest.json").write_text(json.dumps(base_manifest))
-    from taosc_llm.dataset import load_dataset
-    dataset = load_dataset(dataset.root)
     cases = {row["id"]: dict(row) for row in dataset.cases()}
     concrete = {**cases["function:2"], "id": "system:0", "domain": "system",
                 "source": {"case_id": 0, "filename": "input"}}

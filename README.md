@@ -195,6 +195,11 @@ uv run --project utils/taosc-llm taosc-llm-no-llm \
 
 ## Standalone Dataset, Evaluation & Manual/LLM CLIs
 
+Setup and evaluation require a matching BinRadar checkout with the v3 runtime
+manifest (`brpatches.sbsv`). Rebuild cached artifacts and regenerate producer
+runs and datasets that used `brpatches.json`, even for schema-3 datasets. Renaming
+files or transferring hashes does not migrate evidence.
+
 For lower-level debugging or dataset iteration outside `taosc-llm-run`:
 
 ```sh

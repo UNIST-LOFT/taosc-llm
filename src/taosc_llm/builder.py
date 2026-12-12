@@ -128,7 +128,7 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
             "use the Guix package or a complete BinRadar source checkout")
 
     names = [
-        "patch-format", "predicates", "brpatches.json", "brpatches.inc", "brpatch.c",
+        "patch-format", "predicates", predicates.RUNTIME_MANIFEST_NAME, "brpatches.inc", "brpatch.c",
         "taosc-llm-runtime.c", "taosc-llm-selector.c", "predicate.h",
         "brobs_plan.inc", "br-observation.h",
         *(["observation-plan.json"] if (workdir / "observation-plan.json").is_file() else []),
@@ -156,7 +156,7 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
         records = [predicates.PredicateRecord(1, 1, safe_predicate, candidate.parsed)]
         predicates._emit_brpatches_inc(stage / "brpatches.inc", records)
         predicates.write_runtime_predicates(
-            stage / "brpatches.json", candidate.family, records, observation=binding)
+            stage / predicates.RUNTIME_MANIFEST_NAME, candidate.family, records, observation=binding)
         # STATE.rip relocates nonzero ELF destinations for PIE. Zero instead
         # selects exit(128), independent of the image's runtime load address.
         destination_expression = ("0" if destination == 0 else

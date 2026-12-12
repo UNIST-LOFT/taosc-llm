@@ -478,6 +478,21 @@ def test_cooperative_validation_interrupts_and_does_not_retain_trust(dataset):
                 pytest.fail('cancelled nested operation yielded')
 
 
+def test_schema_three_dataset_with_legacy_runtime_requires_regeneration(dataset):
+    manifest = deepcopy(dataset.manifest)
+    manifest["artifacts"].pop("brpatches.sbsv")
+    legacy = dataset.workdir / "brpatches.json"
+    legacy.write_bytes(canonical({"version": 2, "kind": "generic-erm", "predicates": [],
+                                  "observation": manifest["observation"]}))
+    manifest["artifacts"][legacy.name] = {"path": "workdir/brpatches.json", "sha256": sha256(legacy)}
+    manifest.pop("dataset_id")
+    manifest["dataset_id"] = hashlib.sha256(canonical(manifest)).hexdigest()
+    (dataset.root / "manifest.json").write_bytes(canonical(manifest))
+    # An unlisted SBSV file beside the old table cannot upgrade its provenance.
+    with pytest.raises(ValueError, match=r"brpatches\.sbsv.*regenerate"):
+        load_dataset(dataset.root)
+
+
 @pytest.mark.parametrize("version", [1, 2])
 def test_legacy_dataset_schema_cannot_be_reinterpreted(dataset, version):
     manifest = deepcopy(dataset.manifest)

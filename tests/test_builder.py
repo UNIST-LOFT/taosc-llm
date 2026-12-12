@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from binradar import binradar_taosc_predicates as predicates
 from elftools.elf.elffile import ELFFile
 from taosc_llm.builder import generate_patch
 
@@ -37,6 +38,7 @@ def prepared_workdir(tmp_path: Path) -> tuple[Path, Path]:
     (workdir / "patch-format").write_text("ERM generic\n")
     for name in OUTPUTS:
         (workdir / name).write_bytes(f"previous {name}\n".encode())
+    predicates.write_runtime_predicates(workdir / "brpatches.sbsv", predicates.PredicateFamily.GENERIC_ERM, [])
     return config, workdir
 
 

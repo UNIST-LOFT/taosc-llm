@@ -21,10 +21,9 @@ def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None
                 "fixture.orig": b"harmless fixture identity",
                 "fixture.brcached": cached, "patch-format": patch_format.encode(),
                 "patch-location": b"1000", "patch-destination": f"{destination:x}".encode()}
-    observation = {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}
-    payloads["brpatches.json"] = canonical({"version": 2,
-        "kind": "CWE805-erm" if patch_format == "ERM CWE-805" else "generic-erm",
-        "predicates": [], "observation": observation})
+    observation = predicates.empty_runtime_observation()
+    predicates.write_runtime_predicates(workdir / "brpatches.sbsv",
+        predicates.PATCH_FORMAT_TO_FAMILY[patch_format], [], observation=observation)
     payloads["fixture.brcached.brobs.json"] = canonical({"schema_version": 1,
         "artifact_sha256": digest(payloads["fixture.brcached"]),
         "original_sha256": digest(payloads["fixture.orig"]),
@@ -38,7 +37,7 @@ def make_dataset(root, *, count=2, patch_format="ERM generic", binradar_run=None
         path.write_bytes(data)
         artifacts[name] = {"path": "workdir/" + name, "sha256": digest(data)}
     observation_plan.prepare_observation_plan(workdir, workdir / "fixture.orig", 4096)
-    for name in ("brobs_plan.inc", "br-observation.h"):
+    for name in ("brpatches.sbsv", "brobs_plan.inc", "br-observation.h"):
         artifacts[name] = {"path": "workdir/" + name, "sha256": digest((workdir / name).read_bytes())}
     analysis_records = []
     procedure = {"address": "0x1000", "body": {"available": True,
@@ -405,9 +404,8 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
     # region inspection is supplied; plan/table/runtime/capture binding is real.
     monkeypatch.setattr(observation_plan, '_elf_regions', lambda _: ([(4096, 4608)], [(0xABCDEF00, 0xABCDF100)]))
     binding = observation_plan.prepare_observation_plan(dataset.workdir, dataset.artifact('fixture.orig'), 4096)
-    table = json.loads(dataset.artifact('brpatches.json').read_text())
-    table['observation'] = binding
-    dataset.artifact('brpatches.json').write_bytes(canonical(table))
+    predicates.write_runtime_predicates(dataset.artifact('brpatches.sbsv'),
+        predicates.PATCH_FORMAT_TO_FAMILY[family], [], observation=binding)
     observation_plan.publish_artifact_observations(
         dataset.artifact('fixture.brcached'), dataset.artifact('fixture.orig'))
     manifest['artifacts']['observation-plan.json'] = {'path': 'workdir/observation-plan.json'}

@@ -9,7 +9,7 @@ import zlib
 
 import pytest
 from elftools.elf.elffile import ELFFile
-from binradar import binradar_verifier, observation_plan
+from binradar import binradar_feedback_capture, binradar_verifier, observation_plan
 from binradar import binradar_taosc_predicates as predicates
 from taosc_llm import analysis
 from taosc_llm.dataset import canonical, load_dataset, sha256
@@ -46,10 +46,9 @@ def preparation_inputs(tmp_path, patch_format="ERM generic", *, stack_size=None)
     observation_plan.prepare_observation_plan(work, work / "fixture.orig", address)
     (work / "generate-binradar.env").write_text(
         config.read_text() + f"BRCACHE_STACK_SIZE={stack_size}\n")
-    kind = "generic-erm" if patch_format == "ERM generic" else "CWE805-erm"
-    observation = {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}
-    (work / "brpatches.json").write_text(json.dumps({"version": 2, "kind": kind, "predicates": [],
-                                                   "observation": observation}))
+    observation = predicates.empty_runtime_observation()
+    predicates.write_runtime_predicates(work / "brpatches.sbsv",
+        predicates.PATCH_FORMAT_TO_FAMILY[patch_format], [], observation=observation)
     (work / "fixture.brcached.brobs.json").write_bytes(canonical({"schema_version": 1,
         "artifact_sha256": sha256(work / "fixture.brcached"),
         "original_sha256": sha256(work / "fixture.orig"),
@@ -183,7 +182,7 @@ def test_rejects_mismatched_setup_identity(tmp_path, defect):
     elif defect == "family":
         (work / "patch-format").write_text("CWE-805")
     else:
-        (work / "brpatches.json").write_text('{"version":1,"kind":"CWE805-erm","predicates":[]}')
+        predicates.write_runtime_predicates(work / "brpatches.sbsv", predicates.PredicateFamily.CWE805_ERM, [])
     with pytest.raises(ValueError):
         prepare_dataset(config, work, run, None, output=tmp_path / "dataset")
     assert not (tmp_path / "dataset").exists()
@@ -200,13 +199,9 @@ def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
     run = tmp_path / "mutation"
     directory = run / "binradar-feedback"
     directory.mkdir(parents=True)
-    (run / "feedback-capture").mkdir()
-    (run / "feedback-capture/mutation.json").write_text(json.dumps({"version": 1,
-        "artifact": sha256(work / "fixture.brcached"), "artifact_name": "fixture.brcached",
-        "brpatches.json": sha256(work / "brpatches.json"),
-        "generate-binradar.env": sha256(work / "generate-binradar.env"),
-        "input_sha256": sha256(work / "poc"),
-        "observation": predicates.load_runtime_observation(work / "brpatches.json")}))
+    binradar_feedback_capture.write_mutation_context(
+        str(run), workdir=str(work), artifact=str(work / "fixture.brcached"),
+        candidates=[], input_file=str(work / "poc"), configuration_file="generate-binradar.env")
     def group(crash, missing=False):
         # One typed v4 patch0 group, member 0; a null vector stays distinct from empty.
         return struct.pack("<IBBHQII", 0, 2 if crash else 1, 1 if missing else 0, 1 if crash else 0,
@@ -319,14 +314,14 @@ def test_discarded_timeout_pair_does_not_hide_later_valid_target_mutation(tmp_pa
 def test_imports_patch0_mutations_after_predicate_table_changes(tmp_path, family):
     config, work, concrete = preparation_inputs(tmp_path, family)
     mutation = mutation_inputs(tmp_path, work)
-    runtime_family, _ = predicates.load_runtime_predicates(work / "brpatches.json")
+    runtime_family = predicates.PATCH_FORMAT_TO_FAMILY[family]
     if family == "ERM generic":
         source = "rax != 0"
         parsed = predicates.predicate_to_branch_patch_str(source)
     else:
         source = "s->rax >= i->begin && s->rax < i->end"
         parsed = predicates.parse_CWE805_predicate(source)
-    predicates.write_runtime_predicates(work / "brpatches.json", runtime_family,
+    predicates.write_runtime_predicates(work / "brpatches.sbsv", runtime_family,
         [predicates.PredicateRecord(1, 1, source, parsed)])
 
     dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
@@ -1074,12 +1069,33 @@ def test_cfg_never_infers_blocks_across_body_gaps(tmp_path, monkeypatch, address
     assert calls == collected_calls
 
 
-@pytest.mark.parametrize("defect", ["legacy-manifest", "missing-runtime-sidecar", "plan-sha"])
+@pytest.mark.parametrize("defect", ["legacy-manifest", "renamed-json", "legacy-context"])
+def test_preparation_requires_current_manifest_and_provenance(tmp_path, defect):
+    config, work, run = preparation_inputs(tmp_path)
+    legacy = canonical({"version": 2, "kind": "generic-erm", "predicates": [],
+                        "observation": predicates.empty_runtime_observation()})
+    mutation = None
+    if defect == "legacy-context":
+        mutation = mutation_inputs(tmp_path, work)
+        path = mutation / "feedback-capture/mutation.json"
+        context = json.loads(path.read_text())
+        context.pop("brpatches.sbsv")
+        context["brpatches.json"] = hashlib.sha256(legacy).hexdigest()
+        path.write_bytes(canonical(context))
+    elif defect == "legacy-manifest":
+        (work / "brpatches.sbsv").unlink()
+        (work / "brpatches.json").write_bytes(legacy)
+    else:
+        (work / "brpatches.sbsv").write_bytes(legacy)
+    with pytest.raises(ValueError, match=r"brpatches\.sbsv.*regenerate"):
+        prepare_dataset(config, work, run, mutation, output=tmp_path / "dataset")
+    assert not (tmp_path / "dataset").exists()
+
+
+@pytest.mark.parametrize("defect", ["missing-runtime-sidecar", "plan-sha"])
 def test_preparation_never_relabels_legacy_or_mismatched_runtime(tmp_path, defect):
     config, work, run = preparation_inputs(tmp_path)
-    if defect == "legacy-manifest":
-        (work / "brpatches.json").write_text('{"version":1,"kind":"generic-erm","predicates":[]}')
-    elif defect == "missing-runtime-sidecar":
+    if defect == "missing-runtime-sidecar":
         (work / "fixture.brcached.brobs.json").unlink()
     else:
         path = work / "fixture.brcached.brobs.json"

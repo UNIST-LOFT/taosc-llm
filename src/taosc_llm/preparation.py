@@ -14,7 +14,7 @@ from elftools.elf.elffile import ELFFile
 from binradar import binradar_taosc_predicates as predicates
 
 from .analysis import prepare_analysis
-from .dataset import PreparedDataset, canonical, load_dataset, read_json, sha256
+from .dataset import PreparedDataset, _load_runtime_manifest, canonical, load_dataset, read_json, sha256
 
 
 def _copy(source: Path, root: Path, relative: str) -> dict:
@@ -27,9 +27,12 @@ def _copy(source: Path, root: Path, relative: str) -> dict:
     shutil.copyfile(source, destination)
     shutil.copymode(source, destination)
     after = source.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) or sha256(source) != sha256(destination):
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         raise ValueError(f"input changed during preparation: {source}")
-    return {"path": relative, "sha256": sha256(destination)}
+    digest = sha256(destination)
+    if sha256(source) != digest:
+        raise ValueError(f"input changed during preparation: {source}")
+    return {"path": relative, "sha256": digest}
 
 
 def _address(path: Path, *, allow_zero: bool = False) -> int:
@@ -105,7 +108,8 @@ def _original_cases(root: Path, run: Path, location: int) -> list[dict]:
     return rows
 
 
-def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts: dict) -> tuple[list[dict], dict | None]:
+def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts: dict,
+                    observation: dict) -> tuple[list[dict], dict | None]:
     context_path = run / "feedback-capture" / "mutation.json"
     if not context_path.is_file():
         raise ValueError("mutation run lacks artifact-bound capture context")
@@ -114,11 +118,14 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
     context = read_json(root / context_record["path"])
     if context.get("version") != 1:
         raise ValueError("unsupported mutation capture context version")
-    # Generation patch-0 captures do not depend on the producer's predicate table.
+    # Patch-0 needs current producer provenance, not equality with today's table.
+    digest = context.get(predicates.RUNTIME_MANIFEST_NAME)
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError(f"mutation capture lacks a valid {predicates.RUNTIME_MANIFEST_NAME} digest; "
+                         "regenerate the mutation run and dataset")
     checks = {"artifact": artifacts[binary + ".brcached"]["sha256"], "artifact_name": binary + ".brcached",
               "generate-binradar.env": artifacts["generate-binradar.env"]["sha256"],
-              "input_sha256": artifacts["poc"]["sha256"]}
-    checks["observation"] = predicates.load_runtime_observation(root / "workdir/brpatches.json")
+              "input_sha256": artifacts["poc"]["sha256"], "observation": observation}
     if any(context.get(key) != value for key, value in checks.items()):
         raise ValueError("mutation capture context artifact/configuration/POC identity mismatch")
     evidence_record = _copy(run / "binradar.br", root, "sources/mutation-evidence.br")
@@ -159,7 +166,7 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
             continue  # Unknown is not a complete zero-hit capture.
         binradar_feedback._validate_mutation_pair(reference,
             (str(root / brch["path"]), str(root / metadata["path"])), iteration, group, parser,
-            checks["observation"])
+            observation)
         branches = [] if data["branches"] == "none" else [int(value) for value in data["branches"].split(",")]
         outcome = {"outcome": data["outcome"], "fault_valid": data["fault-valid"],
                    "fault_addr": data["fault-addr"], "fault_source": data["fault-source"],
@@ -168,7 +175,7 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
         capture = {**brch, "artifact_sha256": checks["artifact"], "branches": branches,
                    "outcome": outcome, "same_crash": same_crash, "timeout_excluded": True,
                    "complete": True, "descriptor": "p0",
-                   "observation": predicates.load_runtime_observation(root / "workdir/brpatches.json"),
+                   "observation": observation,
                    "sidecar": metadata, "oracle": "selected-artifact-attempt1", "patch_id": 0}
         cases.append({"id": f"function:{iteration}", "domain": "function", "input_path": None,
                       "input_sha256": None, "source": {"kind": "committed-mutation", "run": str(run),
@@ -197,6 +204,9 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
     patch_format = (workdir / "patch-format").read_text().strip()
     if patch_format not in ("ERM generic", "ERM CWE-805"):
         raise ValueError("only explicit ERM generic and ERM CWE-805 families are supported")
+    if not (workdir / predicates.RUNTIME_MANIFEST_NAME).is_file():
+        raise ValueError(f"workdir requires {predicates.RUNTIME_MANIFEST_NAME}; "
+                         "regenerate the cached runtime before preparing a dataset")
     location = _address(workdir / "patch-location")
     destination = _address(workdir / "patch-destination", allow_zero=True)
     parent = Path(output).absolute().parent if output is not None else workdir / "taosc-llm-datasets"
@@ -207,7 +217,7 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         root = Path(temporary)
         artifacts = {"config.env": _copy(config, root, "workdir/config.env")}
         required = [f"{binary}.orig", f"{binary}.brcached", f"{binary}.brcached.json",
-                    f"{binary}.brcached.e9map.json", "brpatches.json", "patch-format", "patch-location",
+                    f"{binary}.brcached.e9map.json", predicates.RUNTIME_MANIFEST_NAME, "patch-format", "patch-location",
                     "patch-destination", "generate-concrete.env", f"{binary}.brcached.brobs.json",
                     "brobs_plan.inc", "br-observation.h"]
         if binradar_run is not None:
@@ -253,10 +263,9 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
             probe = binradar_verifier.BinRadarProbeResult.from_sbsv(str(root / probe_record["path"]))
             if probe is not None and probe.patch_loc == location and probe.concrete_oracle == binradar_verifier.CONCRETE_ORACLE:
                 concrete_reference = probe.concrete_fault_addr
-        observation = predicates.load_runtime_observation(root / "workdir/brpatches.json")
-        family, _ = predicates.load_runtime_predicates(root / "workdir/brpatches.json")
-        if family != predicates.parse_patch_format(root / "workdir"):
-            raise ValueError("runtime manifest family disagrees with patch-format")
+        observation = _load_runtime_manifest(
+            root / "workdir" / predicates.RUNTIME_MANIFEST_NAME,
+            predicates.parse_patch_format(root / "workdir")).observation
         if patch_format == "ERM CWE-805":
             if "stack-size" not in artifacts or predicates.parse_allocator_trace(root / "workdir/trace") is None:
                 raise ValueError("CWE-805 requires complete allocator traces and stack-size")
@@ -266,7 +275,7 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         cases = _original_cases(root, concrete_run, location)
         oracle = None
         if binradar_run is not None:
-            mutations, oracle = _mutation_cases(root, workdir, binradar_run, binary, artifacts)
+            mutations, oracle = _mutation_cases(root, workdir, binradar_run, binary, artifacts, observation)
             cases.extend(mutations)
         case_path = root / "cases.jsonl"
         with case_path.open("wb") as stream:
@@ -288,7 +297,6 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         (root / "manifest.json").write_bytes(canonical(manifest) + b"\n")
         dataset = PreparedDataset(root, manifest)
         dataset.verify_artifacts()
-        dataset.execution_environment()
         destination_root = Path(output).absolute() if output is not None else parent / manifest["dataset_id"]
         if destination_root.exists():
             if output is None:
