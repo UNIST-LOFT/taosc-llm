@@ -18,7 +18,7 @@ from binradar.process_supervisor import RunnerInterrupted, RunnerTimeout, Superv
 from .cli import COMPLETED_SYNTHESIS_STATUSES
 from .runner_options import allocate_run, parse_args
 
-_SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "max_atoms",
+_SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "partial_stall_evaluations", "max_atoms",
                    "beam_width", "max_clauses", "max_factors", "operand_depth", "search_policy")
 
 

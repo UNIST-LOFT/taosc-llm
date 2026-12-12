@@ -6,7 +6,7 @@ import math
 
 
 SEARCH_POLICIES = ("baseline", "boundaries", "refine", "balanced", "composed", "adaptive", "stratified-v2")
-ATOM_POLICY_VERSION = "stratified-v2-3"
+ATOM_POLICY_VERSION = "stratified-v2-4"
 
 
 @dataclass(frozen=True)
@@ -19,8 +19,11 @@ class SearchLimits:
     max_factors: int = 6
     operand_depth: int = 2
     search_policy: str = "balanced"
+    partial_stall_evaluations: int = 32
 
     def __post_init__(self):
+        if type(self.partial_stall_evaluations) is not int or self.partial_stall_evaluations < 0:
+            raise ValueError("partial_stall_evaluations must be a nonnegative integer")
         if self.search_policy not in SEARCH_POLICIES:
             raise ValueError("search_policy must be one of " + ", ".join(SEARCH_POLICIES))
         if isinstance(self.timeout, bool) or not isinstance(self.timeout, (int, float)) or not math.isfinite(self.timeout) or self.timeout <= 0:

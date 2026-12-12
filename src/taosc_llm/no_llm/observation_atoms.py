@@ -60,7 +60,7 @@ class _ComparisonPool:
         self.regression = _Pool(capacity)
         self.coverage = _Pool(capacity)
 
-    def add(self, expression, rank, role):
+    def add(self, expression, rank, role=None):
         self.regression.add(expression, rank, role)
         self.coverage.add(expression, (rank[1], rank[0], *rank[2:]), role)
 
@@ -281,61 +281,67 @@ def _cwe_cuts(states, index, targets, normals, nullable, check):
                 yield n, t, preserve, inclusive, adjacent
 
 
-def _cwe_examples(population, check):
-    """Spread relation witnesses over cases, then over each ordered trace."""
-    traces = []
-    for turn, case in enumerate(sorted(population)):
+def _cwe_trace_ends(population, hits, check):
+    """Group all hits of a case together and mark its last byte for voting."""
+    start = len(hits)
+    ends = bytearray()
+    for turn, trace in enumerate(population.values()):
         _poll(check, turn)
-        if population[case]:
-            traces.append(population[case])
-    # Reserve both endpoints: an initial normal-sized request may be followed
-    # by the only distinguishing hit in a long trace.
-    count = min(64, len(traces))
-    masks = {}
-    for ordinal in range(count):
-        trace = traces[ordinal * (len(traces) - 1) // max(1, count - 1)]
-        hits = min(len(trace), 128 // count)
-        for turn in range(hits):
-            index = trace[turn * (len(trace) - 1) // max(1, hits - 1)]
-            masks[index] = masks.get(index, 0) | (1 << ordinal)
-    return masks
+        for hit, position in enumerate(trace):
+            if hit and hit % 256 == 0:
+                _poll(check)
+            hits.append(position)
+            ends.append(0)
+        if trace:
+            ends[-1] = 0x80
+    return int.from_bytes(ends, "little") << (8 * start)
 
 
-def _cwe_columns(slots, states, witnesses, check):
-    """Keep unsigned witnesses, but screen addresses across the entire revision."""
+def _cwe_columns(slots, states, hits, high, check):
+    """Pack unsigned within-state order classes; screen the whole revision."""
     cells = [(name, index, False) for name, index in predicates.REGISTER_TO_VAR.items()
              if name not in ("rsp", "rbp")]
     for index, slot in enumerate(slots):
         name = f"o{index}"
         if _type(name, slot, None, False) in ("scalar", "size"):
             cells.append((name, index, True))
-    columns = {name: [] for name, _, _ in cells}
+    columns = {name: bytearray(len(states)) for name, _, _ in cells}
     nullable = set()
     for position, state in enumerate(states):
         _poll(check, position)
-        live = [(begin, end) for begin, end in state.clamps if begin < end]
-        keep = position in witnesses
+        lowest = min((begin for begin, end in state.clamps if begin < end), default=1 << 64)
+        present = []
         for name, index, observed in cells:
-            values = columns.get(name)
-            if values is None:
+            column = columns.get(name)
+            if column is None:
                 continue
             if observed and state.observation_status[index]:
                 nullable.add(name)
-                if keep:
-                    values.append(None)
                 continue
             value = (state.observation_values if observed else state.registers)[index] & _MASK64
-            if _address_literal(value) or (live and any(begin <= value < end for begin, end in live)):
+            if _address_literal(value) or (value >= lowest and any(begin <= value < end
+                                                                    for begin, end in state.clamps)):
                 del columns[name]
-            elif keep:
-                values.append(value)
-    return columns, nullable
+            else:
+                present.append((column, value))
+        # <= 64 slots + 14 registers. Zero denotes missing, equal values get
+        # the same rank, and bit 7 stays free for borrow-free comparisons.
+        order = {v: i for i, v in enumerate(sorted({v for _, v in present}), 1)}
+        for column, value in present:
+            column[position] = order[value]
+
+    packed = {}
+    bias = high - (high >> 7)  # 0x7f per byte: nonzero ranks set the high bit.
+    for name, column in columns.items():
+        _poll(check)
+        ranks = int.from_bytes(map(column.__getitem__, hits), "little")
+        packed[name] = ranks, (ranks + bias) & high
+    return packed, nullable
 
 
 def cwe_comparisons(*, slots, states, targets, normals, check=None):
-    """Yield bounded, guarded safe comparisons, never reduced clamp predictions.
+    """Rank guarded safe comparisons by every participating case and hit.
 
-    Scalar cuts use all participating hits; only pairwise relations sample.
     Space evaluates complete safe trees and owns behavior compression.
     """
     if len(slots) > 64:
@@ -343,19 +349,28 @@ def cwe_comparisons(*, slots, states, targets, normals, check=None):
     if not slots or not states:
         return
     _poll(check)
-    target = _cwe_examples(targets, check)
+    hits = []
+    target = _cwe_trace_ends(targets, hits, check)
     if not target:
         return
-    normal = _cwe_examples(normals, check)
-    witnesses = target.keys() | normal.keys()
-    masks = [(target.get(index, 0), normal.get(index, 0)) for index in sorted(witnesses)]
-    columns, nullable = _cwe_columns(slots, states, witnesses, check)
+    normal = _cwe_trace_ends(normals, hits, check)
+    high = int.from_bytes(b"\x80" * len(hits), "little")
+    fill = ((1 << (8 * len(hits))) - 1) ^ (target | normal)
+    columns, nullable = _cwe_columns(slots, states, hits, high, check)
+
+    def votes(fired):
+        # Each trace is an independent integer with its top bit reserved.
+        # Adding any nonzero hit pattern to all lower bits set raises that
+        # bit exactly once, without carrying into the next case.
+        covered = fill + (fired >> 1)
+        return (covered & normal).bit_count(), -(covered & target).bit_count()
+
     registers, thresholds, pairs = _ComparisonPool(64), _ComparisonPool(64), _ComparisonPool(32)
     for index, slot in enumerate(slots):
         name = f"o{index}"
-        left = columns.get(name)
-        if left is None:
+        if name not in columns:
             continue
+        left, left_ok = columns[name]
         role = _ROLES.get(slot.get("slice_role"), 3)
         guard = f"valid({name})"
         cuts = _cwe_cuts(states, index, targets, normals, name in nullable, check)
@@ -364,46 +379,34 @@ def cwe_comparisons(*, slots, states, targets, normals, check=None):
             expression = f"{prefix} ({name} {op} {value})"
             thresholds.add(expression, (n, neg_t, op in ("<", ">"), role, index, preserve), role)
 
-        for other, right in columns.items():
+        for other, (right, right_ok) in columns.items():
             _poll(check)
             paired = other.startswith("o")
             if paired and int(other[1:]) <= index:
                 continue
-            # Missing hits divert only for positive guards. Neither policy
-            # compares a payload unless both operands are available.
-            missing_t = missing_n = low_t = low_n = high_t = high_n = 0
-            less = greater = equal = False
-            for a, b, (t, n) in zip(left, right, masks):
-                if a is None or b is None:
-                    missing_t |= t
-                    missing_n |= n
-                elif a < b:
-                    less = True
-                    low_t |= t
-                    low_n |= n
-                elif a > b:
-                    greater = True
-                    high_t |= t
-                    high_n |= n
-                else:
-                    equal = True
-            # Even when every available value fails the comparison, absence
-            # can preserve normal flow under the OR policy alone.
-            fits = equal or (less and greater)
-            if not fits and not missing_n:
-                continue
+            # A byte's high bit survives subtraction iff the minuend's
+            # rank is >= the other rank. Strict order excludes equal hits.
+            available = left_ok & right_ok
+            ge = (high + left - right) & available
+            le = (high + right - left) & available
+            equal = bool(ge & le)
             prefix = f"{guard} && valid({other})" if paired else guard
             rhs = other if paired else f"s->{other}"
             pool = pairs if paired else registers
-            for op, t, n in ((">=", low_t, low_n), ("<=", high_t, high_n)):
-                if fits and (t or missing_t):
-                    rank = ((n | missing_n).bit_count(), -(t | missing_t).bit_count(),
-                            role, not equal, op != ">=", index, False)
-                    pool.add(f"{prefix} && ({name} {op} {rhs})", rank, role)
-                if t and (name in nullable or other in nullable):
-                    absent = f"!{guard} || !valid({other})" if paired else f"!{guard}"
-                    rank = (n.bit_count(), -t.bit_count(), role, not equal, op != ">=", index, True)
-                    pool.add(f"{absent} || ({name} {op} {rhs})", rank, role)
+            can_preserve = name in nullable or other in nullable
+            for op, safe in ((">=", ge), ("<=", le), (">", available ^ le), ("<", available ^ ge)):
+                # Missing hits divert only for valid &&. Require a possible
+                # safe hit, which may be absence alone for !valid ||.
+                preference = (role, not equal, len(op) == 1, op.startswith("<"), index)
+                if safe and safe != high:
+                    n, neg_t = votes(high ^ safe)
+                    if neg_t:
+                        pool.add(f"{prefix} && ({name} {op} {rhs})", (n, neg_t, *preference, False), role)
+                if can_preserve and safe != available and (safe or available != high):
+                    n, neg_t = votes(available ^ safe)
+                    if neg_t:
+                        absent = f"!{guard} || !valid({other})" if paired else f"!{guard}"
+                        pool.add(f"{absent} || ({name} {op} {rhs})", (n, neg_t, *preference, True), role)
 
     # Preserve an early opportunity for each stream even under a tiny budget.
     streams = [pool.ordered() for pool in (registers, thresholds, pairs)]

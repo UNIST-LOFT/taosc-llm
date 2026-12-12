@@ -510,6 +510,46 @@ def test_residual_pool_excludes_global_behaviors_and_cannot_borrow_changed_owner
     assert space.residual_atoms(targets={"b": (0,)}, normals={"normal": None}, captures=rows) == ()
 
 
+@pytest.mark.parametrize("decoys_cover_low", [False, True])
+def test_stratified_cwe_atom_cap_keeps_broad_cut_and_composition_factors(decoys_cover_low):
+    # Each of the 72 distinct scaled sizes fits the largest clamp. In the
+    # second variant those same factors all divert just the low target, so
+    # moving no-fire factors to the end of a regression-only sort won't do.
+    decoys = tuple(range(11, 46, 2))
+    sizes = {value * scale for value in decoys for scale in (1, 2, 4, 8)}
+    clamps = tuple((4096, 4096 + size) for size in sorted(sizes | {512}))
+
+    def hit(value):
+        operands = (600,) * len(decoys) if decoys_cover_low and value == 3 else decoys
+        return observation_snapshot(*operands, value, 1 << 63, clamps=clamps)
+
+    rows = {"low": [hit(3)], "high": [hit(4)], "collision": [hit(4)], "fit": [hit(5)]}
+    limits = SearchLimits(search_policy="stratified-v2", max_atoms=64)
+    labels = dict(slots=observation_slots(len(decoys) + 2), crashes=frozenset({"low", "high"}),
+                  normals=frozenset({"collision", "fit"}))
+    space = Space(CWE, rows, limits, **labels)
+    assert len(space.atoms) == limits.max_atoms
+    vectors = [space.predict(((atom,),)) for atom in space.atoms]
+    # The broad cut incurs one unavoidable regression; the narrower one
+    # reaches only the low target. Both must survive the final cap.
+    assert {"low": (1,), "high": (1,), "collision": (1,), "fit": (0,)} in vectors
+    assert {"low": (1,), "high": (0,), "collision": (0,), "fit": (0,)} in vectors
+    assert any(vector["low"] == (2,) for vector in vectors)
+    assert any(all(value == (0,) for value in vector.values()) for vector in vectors)
+    assert space.atoms == Space(CWE, dict(reversed(rows.items())), limits, **labels).atoms
+
+
+def test_stratified_cwe_no_fire_factors_survive_for_same_clamp_composition():
+    clamps = ((100, 200), (300, 400))
+    rows = {"target": [observation_snapshot(110, 310, clamps=clamps)],
+            "normal": [observation_snapshot(110, 120, clamps=clamps)]}
+    space = Space(CWE, rows, SearchLimits(search_policy="stratified-v2", max_atoms=8),
+                  slots=observation_slots(2), crashes=frozenset({"target"}), normals=frozenset({"normal"}))
+    no_fire = [atom for atom in space.atoms if space.predict(((atom,),)) == {"target": (0,), "normal": (0,)}]
+    assert any(space.predict(((a,), (b,))) == {"target": (1,), "normal": (0,)}
+               for a in no_fire for b in no_fire)
+
+
 def test_stratified_cwe_observation_leaves_use_guarded_canonical_same_clamp_trees():
     rows = {"target": [observation_snapshot(250, 350, clamps=((100, 200), (300, 400)))],
             "normal": [observation_snapshot(150, 350, clamps=((100, 200), (300, 400)))],

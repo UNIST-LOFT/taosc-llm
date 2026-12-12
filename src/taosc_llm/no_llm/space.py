@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
+from itertools import islice
 import re
 from typing import NamedTuple
 
@@ -15,7 +16,7 @@ from binradar import binradar_taosc_predicates as predicates
 from ..family import parse_candidate
 from .cwe import ClampIndex
 from .model import SearchLimits
-from .observation_atoms import _address_literal, cwe_comparisons, rank_atoms
+from .observation_atoms import _ComparisonPool, _address_literal, cwe_comparisons, rank_atoms
 
 Clause = tuple[str, ...]
 _FORMATS = ("ERM generic", "ERM CWE-805")
@@ -656,8 +657,24 @@ class Space:
                 fired = clamps.project(ones) & ~clamps.project(traps)
                 rank = (bool(traps), (fired & normal_mask).bit_count(), -(fired & target_mask).bit_count())
                 bucket.append((rank, cost))
-        ranked = sorted(entry for bucket in representatives.values() for entry in bucket)
-        return tuple(cost[-1] for _, cost in ranked[:self.limits.max_atoms])
+        # Interleave low regression and broad coverage *after* exact lane
+        # compression. A factor that never fires alone can still exclude the
+        # prefix's last safe clamp, and earlier leaves may mask a later trap.
+        limit = self.limits.max_atoms
+        useful, trapping = _ComparisonPool(limit), _ComparisonPool(limit)
+        continuations = []
+        for bucket in representatives.values():
+            for (traps, n, neg_t), cost in bucket:
+                if traps or neg_t:
+                    pool = trapping if traps else useful
+                    pool.add(cost[-1], (n, neg_t, cost))
+                else:
+                    continuations.append((n, cost))
+        standalone = iter(useful.ordered())
+        factors = _round_robin([(cost[-1] for _, cost in sorted(continuations)), iter(trapping.ordered())])
+        # Two standalone turns, then one composition turn. Empty streams
+        # yield their remaining budget to the others, even at very small caps.
+        return tuple(islice(_round_robin([standalone, standalone, factors]), limit))
 
     def residual_atoms(self, *, targets, normals, captures=None):
         """Rank bounded generic factors on hit subsets; predictions never prove owners.

@@ -19,9 +19,6 @@ from .score import Population, Score, improves, new_owners, preserves
 from .space import Clause, Space, compose
 
 
-_PARTIAL_STALL_PROPOSALS = 32
-
-
 class _Ranking(NamedTuple):
     before: tuple[Clause, ...]
     after: tuple[Clause, ...]
@@ -154,8 +151,16 @@ class SearchEngine:
         self._validate_learning()
         if self.state["best_result"] is not None:
             selected_at = self.state["best_result"].get("selected_at")
-            if type(selected_at) is not int or not 0 <= selected_at <= self._proposal_count():
-                raise ValueError("invalid checkpoint archive proposal count")
+            descriptor = self.best_evaluation["descriptor"]
+            # Archiving precedes capture processing. Only an unfinished attempt
+            # for this very descriptor can be one ahead of the durable list.
+            if descriptor in positions:
+                valid = type(selected_at) is int and positions[descriptor] < selected_at <= len(processed)
+            else:
+                valid = (type(selected_at) is int and selected_at == len(processed) + 1
+                         and self._pending_minimum_proof())
+            if not valid:
+                raise ValueError("invalid checkpoint archive evaluation count")
 
     def _proposal_count(self):
         counts = self.state["work_counts"]
@@ -757,9 +762,13 @@ class SearchEngine:
         accepted, _ = compare_selection(self.best_sets, after)
         if not accepted:
             return
+        # Count the just-admitted descriptor even if capture processing is
+        # interrupted. A replay or cached local/global proof adds no admission.
+        processed = self.state["processed_evaluations"]
         self.state["best_result"] = {
             "program": [list(row) for row in program], "predicate": result["predicate"],
-            "clauses": [], "evaluation": reference, "selected_at": self._proposal_count()}
+            "clauses": [], "evaluation": reference,
+            "selected_at": len(processed) + int(result["descriptor"] not in processed)}
         self.best_score, self.best_evaluation, self.best_sets = score, result, after
 
     def _remember_proofs(self, clauses, reference):
@@ -1067,15 +1076,22 @@ class SearchEngine:
                 and not score.target_failures and score.complete(self.population))
 
     def _partial_stalled(self):
-        # Count proposals, including cache hits, not wall time, target runs or
-        # predictions. The durable attempt precedes admission: on interruption
-        # first finish that proposal, including any global refinement proof.
+        patience = self.limits.partial_stall_evaluations
         saved = self.state["best_result"]
         draft = self.state["draft"]
-        return (saved is not None and bool(self.best_score.covered)
-                and self._proposal_count() - saved["selected_at"] >= _PARTIAL_STALL_PROPOSALS
-                and (draft is None or draft["attempt"] is None)
-                and not self.best_score.complete(self.population))
+        score = self.best_score
+        # Finish an interrupted attempt, including its global ownership proof.
+        # Each distinct candidate descriptor counts once, not once per proposal.
+        if (not patience or saved is None or not score.covered or score.target_failures or score.regressions
+                or draft is not None and draft["attempt"] is not None
+                or len(self.state["processed_evaluations"]) - saved["selected_at"] < patience
+                or score.complete(self.population)):
+            return False
+        # Ignored is not synonymous with unavailable: a known other crash or
+        # normal outcome without a repair hit still leaves work to do.
+        known = score.selection["known"]
+        return all(case in score.covered or case in score.ignored and case not in known
+                   for case in self.population.crashes)
 
     def _pending_minimum_proof(self):
         """Recognize only the counted operation that produced the archive.
@@ -1242,7 +1258,7 @@ class SearchEngine:
                 "budgets": {"elapsed": self.backend.elapsed, "evaluations": self.backend.evaluations},
                 "search_diagnostics": {**self.state["work_counts"],
                                        "evaluated_programs": len(self.state["processed_evaluations"]),
-                                       "partial_stall_proposals": _PARTIAL_STALL_PROPOSALS,
+                                       "partial_stall_evaluations": self.limits.partial_stall_evaluations,
                                        "archive_selected_at": (self.state["best_result"]["selected_at"]
                                                                if self.state["best_result"] is not None else None),
                                        "operator_stats": copy.deepcopy(self.state["operator_stats"])},

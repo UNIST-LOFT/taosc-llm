@@ -122,28 +122,19 @@ def test_cwe_lane_composition_matches_full_ordered_captures_across_revisions():
             assert membership.fired == space.case_mask(k for k, v in expected.items() if 1 in v and 2 not in v)
 
 
-def test_cwe_cold_screening_reuses_operands_without_merging_traps_or_clamp_order(monkeypatch):
+def test_cwe_cold_screening_reuses_operands_without_merging_traps_or_clamp_order():
     empty, low, high = (0, 0), (100, 110), (120, 129)
     visits = ((low, empty), (empty, low), (empty,), (high, empty, low))
     rows = []
     for i in range(192):
         size = (1, 257, 65537)[i // 4 % 3]
         pointer = (104, 123)[i // 12 % 2]
-        # rax and the trailing stack bytes make every full state distinct.
         rows.append(replace(row(i, rbx=pointer, rdx=2 if i % 3 else (1 << 64) - 1),
                             clamps=visits[i % 4],
                             stack=size.to_bytes(8, 'little') + pointer.to_bytes(8, 'little') + bytes([i]),
                             observation_values=(4, 3 if i % 3 else 7),
                             observation_status=(i // 24 % 2, i // 48 % 2)))
     index = ClampIndex(rows, [1] * len(rows), 2, 32, None)
-    oracle = predicates.evaluate_CWE805_clamp_masks
-    screened = []
-
-    def evaluate(tree, states, **kwargs):
-        screened.append(len(states))
-        return oracle(tree, states, **kwargs)
-
-    monkeypatch.setattr(predicates, 'evaluate_CWE805_clamp_masks', evaluate)
     pointer = '((uint64_t *)s->rsp)[1]'
     inside = f'{pointer} >= i->begin && {pointer} < i->end'
     overflow = '8 * s->rdx < i->end - i->begin'
@@ -158,8 +149,53 @@ def test_cwe_cold_screening_reuses_operands_without_merging_traps_or_clamp_order
         f'valid(o0) && ((o0 >= o1) || ({inside}))',
     ):
         tree = parse_candidate(CWE, expression, observation_count=2).parsed
-        assert index.factor(expression) == oracle(tree, rows)
-    assert screened and max(screened) < len(rows)
+        assert index.factor(expression) == predicates.evaluate_CWE805_clamp_masks(tree, rows)
+
+
+@pytest.mark.parametrize('diverse_sizes', [False, True])
+def test_cwe_packed_columns_preserve_high_cardinality_bounds_and_overflow(diverse_sizes):
+    rows = []
+    maximum = (1 << 64) - 1
+    values = (0, 1, 2, 7, 8, 255, 256, 65536, maximum // 8, maximum // 8 + 1, maximum)
+    for i in range(521):
+        begin = 0x10000 + i * 0x1000
+        length = i + 1 if diverse_sizes else (8 if i % 2 else 16)
+        value = values[i % len(values)]
+        spans = ((0, 0), (begin, begin + length))
+        if i % 3 == 0:
+            spans = tuple(reversed(spans))
+        if i % 17 == 0:
+            spans += ((200, 100),)  # Legacy strict subtraction is unsigned.
+        rows.append(replace(row(i, rbx=begin + value, rdx=value), clamps=spans,
+                            stack=value.to_bytes(8, 'little') + begin.to_bytes(8, 'little'),
+                            observation_values=(value, length), observation_status=(i % 5, 0)))
+    index = ClampIndex(rows, [1] * len(rows), 2, 16, None)
+    pointer = 's->rbx >= i->begin && s->rbx < i->end'
+    expressions = [pointer, 'valid(o0)', '!valid(o0)',
+                   '((uint64_t *)s->rsp)[1] >= i->begin && ((uint64_t *)s->rsp)[1] < i->end']
+    expressions += [f'o0 {op} {rhs}' for op, rhs in product(('==', '!=', '<', '<=', '>', '>='), ('o1', 's->rdx', str(maximum)))]
+    expressions += [f'{scale} * {cell} {op} i->end - i->begin'
+                    for scale, cell, op in product((1, 2, 4, 8),
+                        ('s->rdx', 'o0', '((uint8_t *)s->rsp)[0]', '((uint16_t *)s->rsp)[0]', '((uint32_t *)s->rsp)[0]'), ('<', '<='))]
+    expressions += [f'({pointer}) || (8 * s->rdx <= i->end - i->begin)',
+                    f'(8 * s->rdx <= i->end - i->begin) || ({pointer})']
+    for expression in expressions:
+        parsed = parse_candidate(CWE, expression, observation_count=2).parsed
+        assert index.factor(expression) == predicates.evaluate_CWE805_clamp_masks(parsed, rows)
+
+
+def test_cwe_packed_column_eviction_and_zero_prefix_preserve_results(monkeypatch):
+    monkeypatch.setattr('taosc_llm.no_llm.cwe._COLUMN_BUDGET', 2048)
+    rows = [replace(row(i, observed=i % 3), clamps=((i * 17, i * 17 + 8),)) for i in range(259)]
+    index = ClampIndex(rows, [1] * len(rows), 1, 1, None)
+    for expression in ('o0 < 2', '!valid(o0)', '8 * s->rax < i->end - i->begin', 'o0 < 2'):
+        tree = parse_candidate(CWE, expression, observation_count=1).parsed
+        assert index.factor(expression) == predicates.evaluate_CWE805_clamp_masks(tree, rows)
+    empty = ClampIndex([], [], 1, 1, None)
+    assert empty.factor('valid(o0)') == ()
+    grown = ClampIndex(rows, [1] * len(rows), 1, 1, None, prior=empty)
+    tree = parse_candidate(CWE, 'o0 < 2', observation_count=1).parsed
+    assert grown.factor('o0 < 2') == predicates.evaluate_CWE805_clamp_masks(tree, rows)
 
 
 @pytest.mark.parametrize('bad,expression,reason', [

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from functools import lru_cache
 from itertools import zip_longest
+from struct import Struct
 
 from binradar import binradar_taosc_predicates as predicates
 
@@ -11,6 +12,11 @@ from ..family import parse_candidate
 
 
 _SET_BITS = tuple(tuple(i for i in range(8) if byte & (1 << i)) for byte in range(256))
+_NONZERO = bytes(int(i != 0) for i in range(256))
+_U64 = Struct('<Q')
+_STACK = {width: Struct(code) for width, code in ((8, '<B'), (16, '<H'), (32, '<I'), (64, '<Q'))}
+_MASK64 = (1 << 64) - 1
+_COLUMN_BUDGET = 64 << 20
 
 
 def _case_projection(state_cases, check):
@@ -42,91 +48,26 @@ def _case_projection(state_cases, check):
     return project
 
 
-def _dependencies(tree):
-    """Only equality of inputs is needed; leave evaluation to the canonical tree."""
-    cells = {}
-    clamps = False
-    pending = [tree]
-    while pending:
-        node = pending.pop()
-        if isinstance(node, predicates.CWE805LogicalPredicate):
-            pending.extend((node.right, node.left))
-        elif isinstance(node, (predicates.CWE805ValidPredicate, predicates.CWE805ComparisonPredicate)):
-            cells[predicates.ObservationCell(node.index)] = None
-            if isinstance(node, predicates.CWE805ComparisonPredicate) and not isinstance(node.right, int):
-                cells[node.right] = None
-        else:
-            cells[node.cell] = None
-            clamps = True
-    return tuple(cells), clamps
-
-
-def _operand(cell):
-    if isinstance(cell, predicates.RegisterCell):
-        index = cell.register_index
-        return lambda row: row.registers[index]
-    if isinstance(cell, predicates.ObservationCell):
-        index = cell.index
-        return lambda row: (row.observation_status[index], row.observation_values[index])
-    width = cell.width_bits // 8
-    span = slice(cell.index * width, (cell.index + 1) * width)
-    return lambda row: row.stack[span]
-
-
-def _partition(states, start, cells, clamps, limit, check):
-    """Group suffix positions, abandoning high-cardinality projections early."""
-    readers = tuple(map(_operand, cells))
-    if len(readers) == 1:
-        key = readers[0]
-    elif len(readers) == 2:
-        left, right = readers
-        key = lambda row: (left(row), right(row))
-    else:
-        key = lambda row: tuple(read(row) for read in readers)
-    if clamps is not None:
-        operands = key
-        key = lambda row: (operands(row), clamps(row))
-
-    size = (len(states) - start + 7) // 8
-    groups, examples = {}, []
-    for position in range(start, len(states)):
-        i = position - start
-        if check is not None and i % 256 == 0:
-            check()
-        row = states[position]
-        value = key(row)
-        mask = groups.get(value)
-        if mask is None:
-            if len(groups) >= limit:
-                return None
-            examples.append(row)
-            mask = groups[value] = bytearray(size)
-        mask[i // 8] |= 1 << (i % 8)
-    return examples, tuple(int.from_bytes(group, 'little') for group in groups.values())
-
-
-def _expand(lanes, masks, check):
-    def scatter(bits):
-        result = 0
-        while bits:
-            bit = bits & -bits
-            result |= masks[bit.bit_length() - 1]
-            bits ^= bit
-        return result
-
-    for safe, trap in lanes:
-        if check is not None:
-            check()
-        yield scatter(safe), scatter(trap)
+def _bits(flags):
+    """Pack one Boolean byte per state using eight native byte slices."""
+    result = 0
+    for bit in range(8):
+        result |= int.from_bytes(flags[bit::8], 'little') << bit
+    return result
 
 
 class ClampIndex:
-    """One safe/trap bitmap per factor and ordered distinct clamp position.
+    """Exact safe/trap bitmaps, using packed unsigned columns for cold leaves.
 
-    Positions within a bitmap are the append-only Space state indices. An
-    absent lane is false and nontrapping for every factor (including leaf
-    ``!valid(oN)``). Without subtree negation, padding never decides a state,
-    unlike a real ``(0, 0)``.
+    Each integer column has one 72-bit digit per state: 64 value bits and eight
+    guard bits. A scale at most eight occupies at most 67 bits; subtraction with
+    bit 71 set cannot borrow across digits. The high bit therefore implements
+    an independent unsigned comparison for every state, without a Python loop
+    per predicate/state pair. Column construction alone visits the snapshots.
+
+    Scalar canonical evaluation remains the admission/error and differential
+    oracle. Missing lanes have neither safe nor trap bits, unlike real (0,0)
+    visits. Whole-tree masks compose before ordered clamp reduction.
     """
 
     def __init__(self, states, state_cases, observation_count, limit, check, prior=None):
@@ -136,80 +77,203 @@ class ClampIndex:
         self.check = check
         self.observation_count = observation_count
         self.cache = OrderedDict(prior.cache) if prior is not None else OrderedDict()
-        # Shape checks must cover even unvisited subtrees and nonrepresentatives.
-        # Nonuniform observation layouts and malformed records stay on the full
-        # evaluator, which owns admission errors. Clamp-free trees only need the
-        # lane count; equal counts never imply equal clamps for pointers/sizes.
         self.width = prior.width if prior else 0
         self._aligned = prior._aligned if prior else True
-        self._same_width = prior._same_width if prior else True
-        self._same_clamps = prior._same_clamps if prior else True
         self._extent = prior._extent if prior else predicates.CACHED_SNAPSHOT_MAX_STACK_SIZE
         for i in range(prior.universe.bit_length() if prior else 0, len(states)):
-            if check is not None and i % 256 == 0:
-                check()
+            self._poll(i)
             row = states[i]
             self.width = max(self.width, len(row.clamps))
             self._extent = min(self._extent, len(row.stack))
-            self._same_width &= len(row.clamps) == len(states[0].clamps)
-            self._same_clamps = self._same_clamps and row.clamps == states[0].clamps
             self._aligned = (self._aligned and row.is_CWE805 and len(row.registers) == 16
                              and len(row.observation_values) == len(row.observation_status)
                              == len(states[0].observation_values))
-        self._partitions = OrderedDict()
-        self._partition_capacity = min(8192, (16 << 20) // (512 + (len(states) + 7) // 8))
-        self._available = self._partition_capacity
-        # Cache immutable prefixes, not every compound in the beam cross product.
+        # Columns/subtrees are revision-local and memory-bounded, not bounded by
+        # the number of distinct addresses, sizes or operand combinations.
+        self._data = OrderedDict()
+        self._data_bytes = 0
         per_entry = 256 + self.width * (128 + 2 * ((len(states) + 7) // 8))
         self.capacity = min(max(32, 8 * limit), max(1, (64 << 20) // per_entry))
         while len(self.cache) > self.capacity:
             self.cache.popitem(last=False)
 
-    def _projection(self, candidate, start):
-        count = len(self.states) - start
-        if count < 8 or not self._aligned or candidate.required_stack_bytes > self._extent:
-            return None
-        slots = len(self.states[0].observation_values)
-        if slots != self.observation_count:
-            predicates.validate_predicate_observations(candidate.parsed, slots)
-        cells, needs_clamps = _dependencies(candidate.parsed)
-        key = start, cells, needs_clamps
-        if key in self._partitions:
-            self._partitions.move_to_end(key)
-            return self._partitions[key][0]
+    def _poll(self, turn=0):
+        if self.check is not None and turn % 256 == 0:
+            self.check()
 
-        clamps = None
-        if needs_clamps and not self._same_clamps:
-            clamps = lambda row: row.clamps
-        elif not self._same_width:
-            clamps = lambda row: len(row.clamps)
-        # Charge one bitmap slot per group plus key overhead. A failed
-        # partition is worth remembering across scales/operators too.
-        limit = min(256, count // 2, self._partition_capacity - len(cells) - 1)
-        if limit < 1:
-            return None
-        result = _partition(self.states, start, cells, clamps, limit, self.check)
-        cost = len(cells) + 1 + (len(result[1]) if result else 0)
-        while self._available < cost:
-            self._available += self._partitions.popitem(last=False)[1][1]
-        self._available -= cost
-        self._partitions[key] = result, cost
+    def _get(self, key):
+        entry = self._data.get(key)
+        if entry is not None:
+            self._data.move_to_end(key)
+            return entry[0]
+        return None
+
+    def _put(self, key, value):
+        # Integer payload sizes include their actual significant digits. A zero
+        # stack column need not be charged as a full-width allocation.
+        cost = 256 + sum(item.__sizeof__() for item in value)
+        if cost <= _COLUMN_BUDGET:
+            while self._data and self._data_bytes + cost > _COLUMN_BUDGET:
+                self._data_bytes -= self._data.popitem(last=False)[1][1]
+            self._data[key] = value, cost
+            self._data_bytes += cost
+        return value
+
+    def _layout(self, start):
+        key = start, 'layout'
+        result = self._get(key)
+        if result is None:
+            count = len(self.states) - start
+            ones = int.from_bytes(b'\x01\0\0\0\0\0\0\0\0' * count, 'little')
+            result = self._put(key, (ones, ones << 71, (1 << count) - 1))
         return result
 
+    def _available(self, index, start):
+        key = start, 'available', index
+        result = self._get(key)
+        if result is None:
+            flags = bytearray(len(self.states) - start)
+            for i in range(start, len(self.states)):
+                self._poll(i - start)
+                flags[i - start] = self.states[i].observation_status[index] == 0
+            result = self._put(key, (_bits(flags),))
+        return result[0]
+
+    def _column(self, cell, start):
+        key = start, 'column', cell
+        result = self._get(key)
+        if result is not None:
+            return result
+        ones, _, universe = self._layout(start)
+        if isinstance(cell, int):
+            return self._put(key, (ones * cell, universe))
+        if isinstance(cell, predicates.RegisterCell):
+            read = lambda row: row.registers[cell.register_index]
+            available = universe
+        elif isinstance(cell, predicates.ObservationCell):
+            read = lambda row: row.observation_values[cell.index]
+            available = self._available(cell.index, start)
+        else:
+            unpack = _STACK[cell.width_bits].unpack_from
+            offset = cell.index * (cell.width_bits // 8)
+            read = lambda row: unpack(row.stack, offset)[0]
+            available = universe
+        data = bytearray(9 * (len(self.states) - start))
+        pack = _U64.pack_into
+        for i in range(start, len(self.states)):
+            self._poll(i - start)
+            pack(data, 9 * (i - start), read(self.states[i]) & _MASK64)
+        return self._put(key, (int.from_bytes(data, 'little'), available))
+
+    def _bounds(self, lane, start):
+        key = start, 'bounds', lane
+        result = self._get(key)
+        if result is not None:
+            return result
+        count = len(self.states) - start
+        begins, ends, spans = (bytearray(9 * count) for _ in range(3))
+        present, nonempty = bytearray(count), bytearray(count)
+        pack = _U64.pack_into
+        for i in range(start, len(self.states)):
+            at = i - start
+            self._poll(at)
+            clamps = self.states[i].clamps
+            if lane < len(clamps):
+                begin, end = clamps[-1 - lane]
+                pack(begins, 9 * at, begin)
+                pack(ends, 9 * at, end)
+                pack(spans, 9 * at, (end - begin) & _MASK64)
+                present[at] = 1
+                nonempty[at] = begin < end
+        result = (int.from_bytes(begins, 'little'), int.from_bytes(ends, 'little'),
+                  int.from_bytes(spans, 'little'), _bits(present), _bits(nonempty))
+        return self._put(key, result)
+
+    def _ge(self, left, right, start):
+        _, guard, _ = self._layout(start)
+        flags = (((left | guard) - right) & guard).to_bytes(
+            9 * (len(self.states) - start), 'little')[8::9]
+        return _bits(flags.translate(_NONZERO))
+
+    def _node(self, node, start):
+        self._poll()
+        key = start, 'node', node
+        stored = self._get(key)
+        if stored is not None:
+            return tuple(zip(stored[::2], stored[1::2]))
+        ones, _, universe = self._layout(start)
+        if isinstance(node, predicates.CWE805LogicalPredicate):
+            left, right = self._node(node.left, start), self._node(node.right, start)
+            if node.op == '&&':
+                lanes = tuple((a & b, x | (a & y)) for (a, x), (b, y) in zip(left, right))
+            else:
+                lanes = tuple((a | (b & ~(a | x)), x | (y & ~(a | x)))
+                              for (a, x), (b, y) in zip(left, right))
+        else:
+            safe = trap = None
+            if isinstance(node, predicates.CWE805ValidPredicate):
+                safe = self._available(node.index, start)
+                if node.negated:
+                    safe ^= universe
+                trap = 0
+            elif isinstance(node, predicates.CWE805ComparisonPredicate):
+                left, available = self._column(predicates.ObservationCell(node.index), start)
+                right, other_available = self._column(node.right, start)
+                trap = universe ^ (available & other_available)
+                if node.op in ('>=', '<'):
+                    safe = self._ge(left, right, start)
+                    if node.op == '<':
+                        safe ^= universe
+                elif node.op in ('<=', '>'):
+                    safe = self._ge(right, left, start)
+                    if node.op == '>':
+                        safe ^= universe
+                else:
+                    safe = self._ge(left, right, start) & self._ge(right, left, start)
+                    if node.op == '!=':
+                        safe ^= universe
+                safe &= ~trap
+            if safe is not None:
+                lanes = tuple((safe & self._bounds(lane, start)[3],
+                               trap & self._bounds(lane, start)[3]) for lane in range(self.width))
+            else:
+                value, available = self._column(node.cell, start)
+                trap = universe ^ available
+                if isinstance(node, predicates.CWE805SizePredicate):
+                    scaled = value << (node.scale.bit_length() - 1)
+                    if node.scale != 1:
+                        high = scaled.to_bytes(9 * (len(self.states) - start), 'little')[8::9]
+                        trap |= _bits(high.translate(_NONZERO))
+                lanes = []
+                for lane in range(self.width):
+                    self._poll()
+                    begin, end, span, present, nonempty = self._bounds(lane, start)
+                    if isinstance(node, predicates.CWE805PointerPredicate):
+                        safe = self._ge(value, begin, start) & (universe ^ self._ge(value, end, start))
+                    elif node.inclusive:
+                        safe = self._ge(span, scaled, start) & nonempty
+                    else:
+                        safe = self._ge(span, scaled + ones, start)
+                    lanes.append((safe & present & ~trap, trap & present))
+                lanes = tuple(lanes)
+        self._put(key, tuple(bitset for pair in lanes for bitset in pair))
+        return lanes
+
     def factor(self, expression):
+        self._poll()
         start, previous = self.cache.get(expression, (0, ()))
         if start == len(self.states) and previous:
             self.cache.move_to_end(expression)
             return previous
         candidate = parse_candidate('ERM CWE-805', expression, observation_count=self.observation_count)
-        projection = self._projection(candidate, start)
-        if projection is None:
+        if not self._aligned or candidate.required_stack_bytes > self._extent:
+            # Admission errors must still cover all states and skipped operands.
             lanes = predicates.evaluate_CWE805_clamp_masks(candidate.parsed, self.states,
                                                            start=start, check=self.check)
         else:
-            examples, masks = projection
-            compact = predicates.evaluate_CWE805_clamp_masks(candidate.parsed, examples, check=self.check)
-            lanes = tuple(_expand(compact, masks, self.check))
+            if self.states:
+                predicates.validate_predicate_observations(candidate.parsed, len(self.states[0].observation_values))
+            lanes = self._node(candidate.parsed, start)
         if start:
             lanes = tuple((safe | (more_safe << start), trap | (more_trap << start))
                           for (safe, trap), (more_safe, more_trap) in
@@ -239,8 +303,6 @@ class ClampIndex:
             for lane in range(self.width):
                 if self.check is not None:
                     self.check()
-                # The safe CNF visits each OR block only where all preceding
-                # blocks were safe. Inside a block, stop on true OR trap.
                 active, trapped = self.universe, 0
                 for block in factors:
                     safe = 0

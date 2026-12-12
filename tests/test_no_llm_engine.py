@@ -1488,36 +1488,140 @@ def test_incomplete_coverage_never_becomes_minimum_or_permanent_exclusion(tmp_pa
         assert not engine._observed_goals_met()
 
 
-def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknowns(
-        tmp_path, finite_grammar, monkeypatch):
-    monkeypatch.setattr("taosc_llm.no_llm.engine._PARTIAL_STALL_PROPOSALS", 4)
-    # Keep this finite search small while exercising real compressed recovery.
-    monkeypatch.setattr("taosc_llm.no_llm.journal._MIN_JSON_COMPRESSION", 1)
-    finite_grammar("rax == 2", *(f"rax != {value}" for value in range(10, 20)))
+class PartialExecution(PartitionExecution):
+    cases = (((2,), "target_crash", True), ((0,), "normal", True), ((100,), "target_crash", True))
 
-    class PartialExecution(PartitionExecution):
-        cases = (((2,), "target_crash", True), ((0,), "normal", True), ((2,), "target_crash", True))
+    def _result(self, source):
+        result = super()._result(source)
+        row = result["cases"][2]
+        row.update(case_id="function:2", domain="function")
+        if source != "0":
+            report = row["report"]
+            report["candidate"].update(outcome="unknown", reason="unsupported-external-state",
+                                       capture={"status": "unavailable"})
+            report["activation"]["status"] = "unknown"
+            report["branch_comparison"]["status"] = "unavailable"
+        return result
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_partial_stall_skips_cached_descriptors_and_zero_disables_it(tmp_path, disabled):
+    options = {"partial_stall_evaluations": 0} if disabled else {}
+    limits = SearchLimits(max_factors=1, beam_width=80, max_evaluations=78, **options)
+    with Journal(tmp_path / "cached", limits.to_dict()) as journal:
+        backend = PartialExecution(journal, limits)
+        engine = SearchEngine(backend)
+        # Forty already evaluated programs reappear on a different draft.
+        # They fire only on the unavailable function target, not system:0.
+        queue = [[f"rax >= {value}"] for value in range(10, 90)]
+        for factors in queue[:40]:
+            engine._run((tuple(factors),))
+        engine._run((("rax == 2",),))
+        engine._start_draft("introduce", "function:2")
+        engine.state["draft"].update(queue=queue, depth=1)
+        result = engine.run()
+        stats = result["search_diagnostics"]
+        assert stats["archive_selected_at"] == 41
+        assert stats["partial_stall_evaluations"] == (0 if disabled else 32)
+        fresh = 37 if disabled else 32
+        assert stats["introduce"] == 40 + fresh
+        assert stats["evaluated_programs"] == backend.evaluations == 41 + fresh
+        assert result["termination"] == ("evaluation-budget-reached" if disabled else "partial-evidence-stalled")
+        assert result["score"]["covered"] == ["system:0"]
+        assert result["score"]["unresolved_targets"] == ["function:2"]
+
+
+@pytest.mark.parametrize("obligation", ["second-clause", "regressions"])
+def test_one_unknown_cannot_cut_off_late_known_improvement(tmp_path, obligation):
+    class WithObligation(PartialExecution):
+        cases = PartialExecution.cases + ((((-2,), "target_crash", True),) if obligation == "second-clause"
+                                          else tuple(((value,), "normal", True) for value in range(3, 9)))
+
+    limits = SearchLimits(max_factors=1, beam_width=48, max_evaluations=42)
+    with Journal(tmp_path / obligation, limits.to_dict()) as journal:
+        engine = SearchEngine(WithObligation(journal, limits))
+        if obligation == "second-clause":
+            engine._start_draft("introduce", "system:0")
+            engine.state["draft"].update(queue=[["rax == 2"]], depth=1)
+            engine._step_draft()
+            assert engine._required() == {"system:0"}
+            assert engine.best_score.target_failures == {"system:3"}
+            final = "rax == -2"
+        else:
+            engine._run(((),))
+            assert len(engine.best_score.regressions) == 7
+            assert not engine.best_score.target_failures
+            final = "rax == 2"
+        # The first forty distinct proposals predict a hit on function:2 but
+        # cannot prove it. The last alternative discharges the known obligation.
+        engine._start_draft("introduce", "function:2")
+        queue = [[f"rax >= {value}"] for value in range(10, 50)] + [[final]]
+        engine.state["draft"].update(queue=queue, depth=1)
+        result = engine.run()
+        assert result["termination"] == "evaluation-budget-reached"
+        assert result["search_diagnostics"]["archive_selected_at"] == 42
+        assert result["score"]["target_failures"] == result["score"]["branch_regressions"] == []
+        assert result["score"]["unresolved_targets"] == ["function:2"]
+        owners = [["system:0"], ["system:3"]] if obligation == "second-clause" else [["system:0"]]
+        assert [clause["owners"] for clause in result["clauses"]] == owners
+
+
+@pytest.mark.parametrize("outcome", ["normal", "other_crash"])
+def test_known_uncovered_target_is_not_an_evidence_gap(tmp_path, outcome):
+    class KnownUncovered(PartialExecution):
+        cases = PartialExecution.cases + (((-2,), "target_crash", False),)
 
         def _result(self, source):
             result = super()._result(source)
-            row = result["cases"][2]
-            row.update(case_id="function:2", domain="function")
             if source != "0":
-                report = row["report"]
-                report["candidate"].update(outcome="unknown", reason="unsupported-external-state",
-                                           capture={"status": "unavailable"})
-                report["activation"]["status"] = "unknown"
-                report["branch_comparison"]["status"] = "unavailable"
+                result["cases"][3]["report"]["candidate"]["outcome"] = outcome
             return result
 
-    limits = SearchLimits(max_factors=1, max_clauses=1, beam_width=12, max_evaluations=64)
+    limits = SearchLimits(partial_stall_evaluations=1, max_evaluations=3)
+    with Journal(tmp_path / outcome, limits.to_dict()) as journal:
+        engine = SearchEngine(KnownUncovered(journal, limits))
+        engine._run((("rax == 2",),))
+        engine._start_draft("introduce", "function:2")
+        engine.state["draft"].update(queue=[["rax >= 10"], ["rax >= 11"]], depth=1)
+        result = engine.run()
+        assert result["termination"] == "evaluation-budget-reached"
+        assert result["score"]["unresolved_targets"] == ["function:2", "system:3"]
+        assert result["score"]["ignored"]["system:3"] == (
+            "normal-without-repair" if outcome == "normal" else "other-crash")
+
+
+@pytest.mark.parametrize("forged", [True, -1, 1, 4])
+def test_partial_stall_rejects_invalid_selection_watermark(tmp_path, forged):
+    limits = SearchLimits(partial_stall_evaluations=1)
+    output = tmp_path / "watermark"
+    with Journal(output, limits.to_dict()) as journal:
+        engine = SearchEngine(PartialExecution(journal, limits))
+        engine._run(((),))
+        engine._run((("rax == 2",),))
+        engine._run((("rax >= 10",),))
+        engine.state["best_result"]["selected_at"] = forged
+        engine._save()
+    with Journal(output, limits.to_dict(), resume=True) as journal:
+        with pytest.raises(ValueError, match="archive evaluation count"):
+            SearchEngine(PartialExecution(journal, limits))
+
+
+@pytest.mark.parametrize("after_improvement", [0, 2])
+def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknowns(
+        tmp_path, finite_grammar, monkeypatch, after_improvement):
+    # Keep this finite search small while exercising real compressed recovery.
+    monkeypatch.setattr("taosc_llm.no_llm.journal._MIN_JSON_COMPRESSION", 1)
+    finite_grammar("rax == 2", *(f"rax != {value}" for value in range(10, 20)))
+    limits = SearchLimits(max_factors=1, max_clauses=1, beam_width=12, max_evaluations=64,
+                          partial_stall_evaluations=4)
     identity = {"case": "partial-stall"}
     with Journal(tmp_path / "continuous", identity) as journal:
         expected = SearchEngine(PartialExecution(journal, limits)).run()
         diagnostics = expected["search_diagnostics"]
         assert expected["termination"] == "partial-evidence-stalled"
         assert diagnostics["archive_selected_at"] > 1  # The narrower predicate beats the true seed.
-        assert diagnostics["introduce"] + diagnostics["refine"] == diagnostics["archive_selected_at"] + 4
+        assert diagnostics["evaluated_programs"] == diagnostics["archive_selected_at"] + 4
+        expected_order = [event["data"]["result"] for event in journal.events if event["kind"] == "finite_evaluation"]
         assert expected["score"]["coverage"] == "partial"
         assert expected["score"]["covered"] == ["system:0"]
         assert expected["score"]["branch_regressions"] == []
@@ -1526,13 +1630,14 @@ def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknow
         assert expected["verified"] is False and expected["binradar_verification"] == "not_run"
     output = tmp_path / "interrupted"
     with Journal(output, identity) as journal:
-        backend = PartialExecution(journal, limits, interrupt_at=3)
+        backend = PartialExecution(journal, limits, interrupt_at=diagnostics["archive_selected_at"] + after_improvement)
         assert SearchEngine(backend).run()["termination"] == "interrupted"
         checkpoint = next(e["data"]["state"] for e in reversed(journal.events) if e["kind"] == "checkpoint")
         assert checkpoint["path"].endswith(".json.zlib")
     with Journal(output, identity, resume=True) as journal:
         actual = SearchEngine(PartialExecution(journal, limits)).run()
-        for key in ("termination", "program", "score", "search_diagnostics", "budgets", "evaluation"):
+        assert [event["data"]["result"] for event in journal.events if event["kind"] == "finite_evaluation"] == expected_order
+        for key in ("termination", "program", "clauses", "score", "search_diagnostics", "budgets", "evaluation"):
             assert actual[key] == expected[key]
     with Journal(output, identity, resume=True) as journal:
         backend = PartialExecution(journal, limits)
@@ -1540,11 +1645,11 @@ def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknow
         assert backend.requests == []
 
 
-def test_partial_patience_does_not_cut_off_complete_evidence_search(tmp_path, finite_grammar, monkeypatch):
-    monkeypatch.setattr("taosc_llm.no_llm.engine._PARTIAL_STALL_PROPOSALS", 1)
+def test_partial_patience_does_not_cut_off_complete_evidence_search(tmp_path, finite_grammar):
     finite_grammar("rax < 0", "rax > 0", "rax == 2", "rax == -2")
+    limits = SearchLimits(max_factors=1, partial_stall_evaluations=1)
     with Journal(tmp_path / "search", {"case": "complete-evidence"}) as journal:
-        result = SearchEngine(AdaptiveExecution(journal, SearchLimits(max_factors=1))).run()
+        result = SearchEngine(AdaptiveExecution(journal, limits)).run()
         assert result["termination"] == "observed-goals-met"
         assert result["score"]["coverage"] == "complete"
         assert result["score"]["branch_regressions"] == []

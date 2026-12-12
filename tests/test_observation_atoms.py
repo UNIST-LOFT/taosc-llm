@@ -135,8 +135,8 @@ def test_cwe_overlapping_tail_keeps_high_coverage_cuts_under_pressure(decoys):
 
 
 def test_cwe_unsampled_cases_keep_optimal_separator_in_space_under_queue_pressure():
-    # The 64 relation witnesses out of 127 nonempty cases use the even
-    # ordinals. Neither the last target size nor the normal bound is in them.
+    # Sampling 64 out of 127 nonempty cases by even ordinal would miss
+    # both the last target size and the normal bound.
     rows = [_cwe_state((level,) * 63 + (value,))
             for level, value in ((1, 34), (2, 476), (2, 601), (2, 724), (2, 1088))]
     targets = {f"t{i:03}": (1,) for i in range(127)}
@@ -185,6 +185,69 @@ def test_cwe_all_sample_cut_does_not_displace_usable_strict_bound(normal, target
     predictions = _cwe_predictions(slots(1), rows, {"first": (1,), "second": (2,)}, {"normal": (0,)})
     expected = parse_candidate("ERM CWE-805", f"valid(o0) && o0 {op} 2", observation_count=1)
     assert predictions[expected.parsed] == (1, 1, 0)
+
+
+@pytest.mark.parametrize("op, normal_pairs", [(">", ((10, 9), (11, 10))), ("<", ((10, 11), (9, 10)))])
+@pytest.mark.parametrize("paired", [False, True])
+def test_cwe_equality_only_target_requires_strict_order(op, normal_pairs, paired):
+    # Both operands independently collide with a normal. Only their ordering
+    # distinguishes these captures, and the inclusive safe test misses equality.
+    rows = [_cwe_state((a, b) if paired else (a,), request=0 if paired else b)
+            for a, b in ((10, 10), *normal_pairs)]
+    bound = slots(2 if paired else 1)
+    prefix = "valid(o0) && valid(o1)" if paired else "valid(o0)"
+    rhs = "o1" if paired else "s->rdx"
+    inclusive = parse_candidate("ERM CWE-805", f"{prefix} && (o0 {op}= {rhs})", observation_count=len(bound))
+    assert tuple(predicates.evaluate_cached_branch(inclusive.parsed, row) for row in rows) == (0, 0, 0)
+    predictions = _cwe_predictions(bound, rows, {"target": (0,)}, {"normal": (1, 2)})
+    strict = parse_candidate("ERM CWE-805", f"{prefix} && (o0 {op} {rhs})", observation_count=len(bound))
+    assert predictions[strict.parsed] == (1, 0, 0)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("interior", [False, True])
+@pytest.mark.parametrize("op, other", [(">", 9), (">=", 10)])
+def test_cwe_relations_use_late_cases_and_interior_hits_with_nullable_operands(paired, interior, op, other):
+    def hit(a, b, status=(0, 0)):
+        if paired:
+            return _cwe_state((a, b), status=status)
+        return _cwe_state((a,), request=b, status=status[:1])
+
+    rows = [hit(10, other), hit(9, other), hit(0, other, (2, 0))]
+    if paired:
+        rows.append(hit(10, 0, (0, 3)))
+    # A 64-case endpoint sample skips ordinal 125 and misses the one
+    # distinguishing interior hit in ordinal 126. Both normals and targets
+    # can mix available and missing visits.
+    targets = {f"t{i:03}": (0,) for i in range(127)}
+    if interior:
+        targets["t126"] = (0,) * 130 + (2, 1) + (0,) * 130
+    else:
+        targets["t125"] = (1,)
+    normals = {"fit": (0,), "missing": (0, len(rows) - 1, 0)}
+    bound = slots(2 if paired else 1)
+    predictions = _cwe_predictions(bound, rows, targets, normals)
+    rhs = "o1" if paired else "s->rdx"
+    positive = "valid(o0) && valid(o1)" if paired else "valid(o0)"
+    negative = "!valid(o0) || !valid(o1)" if paired else "!valid(o0)"
+    yes = parse_candidate("ERM CWE-805", f"{positive} && o0 {op} {rhs}", observation_count=len(bound))
+    no = parse_candidate("ERM CWE-805", f"{negative} || o0 {op} {rhs}", observation_count=len(bound))
+    assert predictions[yes.parsed] == (0, 1) + (1,) * len(bound)
+    assert predictions[no.parsed] == (0, 1) + (0,) * len(bound)
+    assert tuple(predictions).index(no.parsed) < tuple(predictions).index(yes.parsed)
+
+
+def test_cwe_relation_ranking_carries_one_vote_per_multihit_case():
+    rows = [_cwe_state(pair, request=10) for pair in ((10, 10), (10, 11), (11, 10))]
+    normals = {"heavy": (1,) * 1000, "light-a": (2,), "light-b": (2,)}
+    predictions = _cwe_predictions(slots(2), rows, {"target": (0,)}, normals)
+    cheaper, costlier = (parse_candidate("ERM CWE-805", f"valid(o{i}) && o{i} > s->rdx",
+                                        observation_count=2).parsed for i in range(2))
+    assert predictions[cheaper] == (1, 1, 0)
+    assert predictions[costlier] == (1, 0, 1)
+    assert tuple(predictions).index(cheaper) < tuple(predictions).index(costlier)
+    normals["heavy"] = (1,)
+    assert tuple(predictions) == tuple(_cwe_predictions(slots(2), rows, {"target": (0,)}, normals))
 
 
 def test_cwe_nullable_relationship_preserves_unavailable_normals_without_losing_targets():
