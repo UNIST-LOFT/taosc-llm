@@ -20,10 +20,13 @@ class SearchLimits:
     operand_depth: int = 2
     search_policy: str = "balanced"
     partial_stall_evaluations: int = 32
+    objective_stall_evaluations: int = 8
 
     def __post_init__(self):
-        if type(self.partial_stall_evaluations) is not int or self.partial_stall_evaluations < 0:
-            raise ValueError("partial_stall_evaluations must be a nonnegative integer")
+        for name in ("partial_stall_evaluations", "objective_stall_evaluations"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
         if self.search_policy not in SEARCH_POLICIES:
             raise ValueError("search_policy must be one of " + ", ".join(SEARCH_POLICIES))
         if isinstance(self.timeout, bool) or not isinstance(self.timeout, (int, float)) or not math.isfinite(self.timeout) or self.timeout <= 0:

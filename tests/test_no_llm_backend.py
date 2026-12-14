@@ -23,7 +23,7 @@ from taosc_llm.no_llm.model import SearchLimits, SearchStopped
 @pytest.mark.parametrize("termination", [
     "observed-goals-met", "no-target-cases", "evidence-unavailable",
     "bounded-search-exhausted", "clause-budget-reached", "wall-time-reached",
-    "evaluation-budget-reached", "partial-evidence-stalled", "interrupted",
+    "evaluation-budget-reached", "partial-evidence-stalled", "objective-stalled", "interrupted",
 ])
 def test_search_cli_completion_preserves_scoped_evidence(tmp_path, monkeypatch, capfd, termination):
     from taosc_llm.no_llm import cli, run
@@ -485,36 +485,39 @@ def test_session_identity_explicitly_rejects_older_final_admission_policy(prepar
     assert all(path.read_bytes() == content for path, content in previous.items())
 
 
+@pytest.mark.parametrize("field", ["partial_stall_evaluations", "objective_stall_evaluations"])
 @pytest.mark.parametrize("invalid", [True, False, -1, 1.5, "32"])
-def test_search_limits_reject_invalid_partial_stall(invalid):
-    with pytest.raises(ValueError, match="partial_stall_evaluations"):
-        SearchLimits(partial_stall_evaluations=invalid)
+def test_search_limits_reject_invalid_stall(field, invalid):
+    with pytest.raises(ValueError, match=field):
+        SearchLimits(**{field: invalid})
 
 
+@pytest.mark.parametrize("flag", ["--partial-stall-evaluations", "--objective-stall-evaluations"])
 @pytest.mark.parametrize("invalid", ["-1", "2.5"])
-def test_search_cli_rejects_invalid_partial_stall_before_admission(tmp_path, invalid):
+def test_search_cli_rejects_invalid_stall_before_admission(tmp_path, flag, invalid):
     from taosc_llm.no_llm import cli
     with pytest.raises(SystemExit) as error:
-        cli.main(["--dataset", str(tmp_path), "--output", str(tmp_path / "result"),
-                  "--partial-stall-evaluations", invalid])
+        cli.main(["--dataset", str(tmp_path), "--output", str(tmp_path / "result"), flag, invalid])
     assert error.value.code == 2
     assert not (tmp_path / "result").exists()
 
 
-def test_search_cli_binds_partial_stall_on_resume(prepared, tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("field", ["partial_stall_evaluations", "objective_stall_evaluations"])
+def test_search_cli_binds_stall_on_resume(prepared, tmp_path, monkeypatch, capfd, field):
     from taosc_llm.no_llm import cli
     monkeypatch.setattr(module, "execution_identity", lambda: {"qemu": "fixture"})
     output = tmp_path / "search"
-    limits = SearchLimits(max_evaluations=1, partial_stall_evaluations=0)
+    flag = "--" + field.replace("_", "-")
+    limits = SearchLimits(max_evaluations=1, **{field: 0})
     identity = module.session_identity(prepared, limits, workers=1, replay_socket=None)
     with Journal(output, identity) as journal:
         # A consumed final reservation must not re-admit baseline execution.
         Backend(prepared, journal, limits).admit_evaluation()
         journal.append("session_closed", {})
     args = ["--dataset", str(prepared.root), "--output", str(output), "--resume", "--max-evaluations", "1"]
-    assert cli.main([*args, "--partial-stall-evaluations", "7"]) == 1
+    assert cli.main([*args, flag, "7"]) == 1
     assert "journal identity mismatch" in capfd.readouterr().err
-    assert cli.main([*args, "--partial-stall-evaluations", "0"]) == 0
+    assert cli.main([*args, flag, "0"]) == 0
     result = json.loads(capfd.readouterr().out)
     assert result["termination"] == "evaluation-budget-reached"
     assert result["limits"] == limits.to_dict()

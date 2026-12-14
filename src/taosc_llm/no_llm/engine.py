@@ -117,6 +117,7 @@ class SearchEngine:
         self.space.update_history(prediction_history(), require_revision=True)
         if restored:
             self.space.restore_capture_order(self.state["prediction_captures"])
+        self._checkpoint_capture_revision = self.space.capture_revision if restored else None
         self._local_atom_cache = {}
         self._local_atom_revision = (self.space.revision, self.space.capture_revision)
         self._working = {canonical(self.state["evaluation"]): (self.current, self.score)}
@@ -345,7 +346,9 @@ class SearchEngine:
         retained.update(canonical(branch["evaluation"]) for branch in self.state["pending"])
         self._working = {key: value for key, value in self._working.items() if key in retained}
         self.state["atoms"] = list(self.space.atoms)
-        self.state["prediction_captures"] = self.space.capture_order()
+        if self._checkpoint_capture_revision != self.space.capture_revision:
+            self.state["prediction_captures"] = self.space.capture_order()
+            self._checkpoint_capture_revision = self.space.capture_revision
         reference = self.journal.store(self.state, compress=True)
         self.journal.append("commit" if commit else "checkpoint",
                             {"state": reference, **({"operation": commit} if commit else {})})
@@ -1075,23 +1078,38 @@ class SearchEngine:
                 and self.population.crashes <= score.covered and not score.regressions
                 and not score.target_failures and score.complete(self.population))
 
-    def _partial_stalled(self):
-        patience = self.limits.partial_stall_evaluations
+    def _stall_reason(self) -> str | None:
         saved = self.state["best_result"]
         draft = self.state["draft"]
         score = self.best_score
-        # Finish an interrupted attempt, including its global ownership proof.
-        # Each distinct candidate descriptor counts once, not once per proposal.
-        if (not patience or saved is None or not score.covered or score.target_failures or score.regressions
-                or draft is not None and draft["attempt"] is not None
-                or len(self.state["processed_evaluations"]) - saved["selected_at"] < patience
-                or score.complete(self.population)):
-            return False
-        # Ignored is not synonymous with unavailable: a known other crash or
-        # normal outcome without a repair hit still leaves work to do.
+        # Only the eligible archive matters. Finish any interrupted local/global
+        # proof before stopping; cached proposals do not advance this watermark.
+        if (saved is None or not score.covered or score.target_failures or score.regressions
+                or draft is not None and draft["attempt"] is not None):
+            return None
+        age = len(self.state["processed_evaluations"]) - saved["selected_at"]
+        partial = 0 < self.limits.partial_stall_evaluations <= age
+        objective = 0 < self.limits.objective_stall_evaluations <= age
+        if not (partial or objective) or score.complete(self.population):
+            return None
+
+        # Zero targets and regressions cannot improve on any shared subset in
+        # compare_selection. A different crash is still known and unresolved,
+        # never a repair or an evidence gap. Do not excuse a missed repair hit.
         known = score.selection["known"]
-        return all(case in score.covered or case in score.ignored and case not in known
-                   for case in self.population.crashes)
+        other_crash = False
+        for case in self.population.crashes:
+            if case in score.covered:
+                continue
+            if case not in score.ignored:
+                return None
+            if case in known:
+                if score.ignored[case] != "other-crash":
+                    return None
+                other_crash = True
+        if other_crash:
+            return "objective-stalled" if objective else None
+        return "partial-evidence-stalled" if partial else None
 
     def _pending_minimum_proof(self):
         """Recognize only the counted operation that produced the archive.
@@ -1166,8 +1184,9 @@ class SearchEngine:
                     self.state["rotation_pending"] = False
                     self._rotate()
                 self.backend.check()
-                if self._partial_stalled():
-                    self.state["termination"] = "partial-evidence-stalled"
+                stall = self._stall_reason()
+                if stall is not None:
+                    self.state["termination"] = stall
                     self._save()
                     break
                 if self.state["exhausted_revision"] is not None:
@@ -1259,6 +1278,7 @@ class SearchEngine:
                 "search_diagnostics": {**self.state["work_counts"],
                                        "evaluated_programs": len(self.state["processed_evaluations"]),
                                        "partial_stall_evaluations": self.limits.partial_stall_evaluations,
+                                       "objective_stall_evaluations": self.limits.objective_stall_evaluations,
                                        "archive_selected_at": (self.state["best_result"]["selected_at"]
                                                                if self.state["best_result"] is not None else None),
                                        "operator_stats": copy.deepcopy(self.state["operator_stats"])},

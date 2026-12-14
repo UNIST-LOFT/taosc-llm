@@ -1,6 +1,7 @@
 """Prediction optimizations preserve observed order, traps and portability policy."""
 from dataclasses import replace
 from itertools import product
+import json
 
 import pytest
 from binradar import binradar_taosc_predicates as predicates
@@ -271,6 +272,28 @@ def test_cwe_compaction_retains_first_empty_visit_and_only_visible_stack_bytes()
     assert space.predict(size)['case'] == (0, 0, 1, 0)
 
 
+def test_shared_checkpoint_traces_preserve_order_and_case_membership():
+    first, second = row(1), row(2)
+    initial = {f'case:{i}': [first, second] for i in range(24)}
+    initial['single'] = [first]
+    live = Space(GENERIC, initial, SearchLimits(max_atoms=8))
+    latest = {case: [first, second, first] * 64 for case in initial if case != 'single'}
+    latest['case:0'] = [second, first, first] * 64
+    live.update(latest)
+    order = json.loads(json.dumps(live.capture_order()))
+    assert len(order['traces']) == 3
+    restored = Space(GENERIC, initial, SearchLimits(max_atoms=8))
+    restored.restore_capture_order(order)
+    actual = restored.predict((('rax == 2',),))
+    assert actual['case:0'] == (1, 0, 0) * 64
+    assert actual['case:1'] == actual['case:23'] == (0, 1, 0) * 64
+    assert actual['single'] == (0,)
+    order['cases']['single'] = order['cases']['case:1']
+    with pytest.raises(ValueError, match='capture membership'):
+        restored.restore_capture_order(order)
+    assert restored.predict((('rax == 2',),)) == actual
+
+
 def test_cwe_stratified_empty_clamps_preserve_exact_fit_after_sparse_history_restore():
     def hit(available, request):
         return replace(row(observed=available, rdx=request), clamps=((0, 0),) * 256)
@@ -286,7 +309,7 @@ def test_cwe_stratified_empty_clamps_preserve_exact_fit_after_sparse_history_res
     live.update(initial)
     restored = Space(CWE, initial, limits, **kwargs)
     restored.update_history(history, require_revision=True)
-    restored.restore_capture_order({k: list(v) for k, v in live.capture_order().items()})
+    restored.restore_capture_order(json.loads(json.dumps(live.capture_order())))
     assert live.atoms == restored.atoms
     expected = {'target': (0, 0, 1), 'normal': (0, 0)}
     assert any(restored.predict(((atom,),)) == expected for atom in restored.atoms)

@@ -22,8 +22,9 @@ from binradar.process_supervisor import RunnerInterrupted, RunnerTimeout, Superv
 from .cli import COMPLETED_SYNTHESIS_STATUSES
 from .runner_options import allocate_run, parse_args
 
-_SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "partial_stall_evaluations", "max_atoms",
-                   "beam_width", "max_clauses", "max_factors", "operand_depth", "search_policy")
+_SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "partial_stall_evaluations",
+                   "objective_stall_evaluations", "max_atoms", "beam_width", "max_clauses",
+                   "max_factors", "operand_depth", "search_policy")
 
 
 class StageFailure(RuntimeError):
@@ -681,8 +682,8 @@ class Experiment:
                          and result.get("engine") == "taosc-llm-no-llm"
                          and result.get("termination") in (
                              "observed-goals-met", "no-target-cases", "evidence-unavailable",
-                             "bounded-search-exhausted", "partial-evidence-stalled", "clause-budget-reached",
-                             "wall-time-reached", "evaluation-budget-reached"))
+                             "bounded-search-exhausted", "partial-evidence-stalled", "objective-stalled",
+                             "clause-budget-reached", "wall-time-reached", "evaluation-budget-reached"))
         else:
             completed = result.get("status") in COMPLETED_SYNTHESIS_STATUSES
         if (not completed or (args.mode == "no-llm" and "predicate" not in result)

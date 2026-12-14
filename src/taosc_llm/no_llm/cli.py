@@ -42,6 +42,9 @@ def main(argv=None) -> int:
     parser.add_argument("--partial-stall-evaluations", type=int, default=defaults.partial_stall_evaluations,
                         help="distinct evaluations without improvement after satisfying known obligations "
                              "on partial evidence (default %(default)s; 0 disables)")
+    parser.add_argument("--objective-stall-evaluations", type=int, default=defaults.objective_stall_evaluations,
+                        help="distinct evaluations without improvement at zero target crashes and branch "
+                             "regressions with unresolved other crashes (default %(default)s; 0 disables)")
     for name in ("max_evaluations", "max_atoms", "beam_width", "max_clauses", "max_factors", "operand_depth"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults, name))
     args = parser.parse_args(argv)

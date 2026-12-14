@@ -1504,12 +1504,28 @@ class PartialExecution(PartitionExecution):
         return result
 
 
+class OtherCrashExecution(PartitionExecution):
+    cases = PartialExecution.cases
+
+    def _result(self, source):
+        result = super()._result(source)
+        row = result["cases"][2]
+        row.update(case_id="function:2", domain="function")
+        if source != "0":
+            row["report"]["candidate"]["outcome"] = "other_crash"
+        return result
+
+
+@pytest.mark.parametrize("execution,limit,reason", [
+    (PartialExecution, "partial_stall_evaluations", "partial-evidence-stalled"),
+    (OtherCrashExecution, "objective_stall_evaluations", "objective-stalled"),
+])
 @pytest.mark.parametrize("disabled", [False, True])
-def test_partial_stall_skips_cached_descriptors_and_zero_disables_it(tmp_path, disabled):
-    options = {"partial_stall_evaluations": 0} if disabled else {}
+def test_stall_skips_cached_descriptors_and_zero_disables_it(tmp_path, disabled, execution, limit, reason):
+    options = {limit: 0 if disabled else 5}
     limits = SearchLimits(max_factors=1, beam_width=80, max_evaluations=78, **options)
     with Journal(tmp_path / "cached", limits.to_dict()) as journal:
-        backend = PartialExecution(journal, limits)
+        backend = execution(journal, limits)
         engine = SearchEngine(backend)
         # Forty already evaluated programs reappear on a different draft.
         # They fire only on the unavailable function target, not system:0.
@@ -1522,19 +1538,20 @@ def test_partial_stall_skips_cached_descriptors_and_zero_disables_it(tmp_path, d
         result = engine.run()
         stats = result["search_diagnostics"]
         assert stats["archive_selected_at"] == 41
-        assert stats["partial_stall_evaluations"] == (0 if disabled else 32)
-        fresh = 37 if disabled else 32
+        assert stats[limit] == options[limit]
+        fresh = 37 if disabled else options[limit]
         assert stats["introduce"] == 40 + fresh
         assert stats["evaluated_programs"] == backend.evaluations == 41 + fresh
-        assert result["termination"] == ("evaluation-budget-reached" if disabled else "partial-evidence-stalled")
+        assert result["termination"] == ("evaluation-budget-reached" if disabled else reason)
         assert result["score"]["covered"] == ["system:0"]
         assert result["score"]["unresolved_targets"] == ["function:2"]
 
 
+@pytest.mark.parametrize("execution", [PartialExecution, OtherCrashExecution])
 @pytest.mark.parametrize("obligation", ["second-clause", "regressions"])
-def test_one_unknown_cannot_cut_off_late_known_improvement(tmp_path, obligation):
-    class WithObligation(PartialExecution):
-        cases = PartialExecution.cases + ((((-2,), "target_crash", True),) if obligation == "second-clause"
+def test_stall_cannot_cut_off_late_known_improvement(tmp_path, obligation, execution):
+    class WithObligation(execution):
+        cases = execution.cases + ((((-2,), "target_crash", True),) if obligation == "second-clause"
                                           else tuple(((value,), "normal", True) for value in range(3, 9)))
 
     limits = SearchLimits(max_factors=1, beam_width=48, max_evaluations=42)
@@ -1566,8 +1583,12 @@ def test_one_unknown_cannot_cut_off_late_known_improvement(tmp_path, obligation)
         assert [clause["owners"] for clause in result["clauses"]] == owners
 
 
-@pytest.mark.parametrize("outcome", ["normal", "other_crash"])
-def test_known_uncovered_target_is_not_an_evidence_gap(tmp_path, outcome):
+@pytest.mark.parametrize("outcome,patience,expected", [
+    ("normal", 1, "evaluation-budget-reached"),
+    ("other_crash", 0, "evaluation-budget-reached"),
+    ("other_crash", 2, "objective-stalled"),
+])
+def test_known_uncovered_target_is_not_an_evidence_gap(tmp_path, outcome, patience, expected):
     class KnownUncovered(PartialExecution):
         cases = PartialExecution.cases + (((-2,), "target_crash", False),)
 
@@ -1577,17 +1598,48 @@ def test_known_uncovered_target_is_not_an_evidence_gap(tmp_path, outcome):
                 result["cases"][3]["report"]["candidate"]["outcome"] = outcome
             return result
 
-    limits = SearchLimits(partial_stall_evaluations=1, max_evaluations=3)
+    limits = SearchLimits(partial_stall_evaluations=1, objective_stall_evaluations=patience, max_evaluations=4)
     with Journal(tmp_path / outcome, limits.to_dict()) as journal:
         engine = SearchEngine(KnownUncovered(journal, limits))
         engine._run((("rax == 2",),))
         engine._start_draft("introduce", "function:2")
-        engine.state["draft"].update(queue=[["rax >= 10"], ["rax >= 11"]], depth=1)
+        engine.state["draft"].update(queue=[["rax >= 10"], ["rax >= 11"], ["rax >= 12"]], depth=1)
         result = engine.run()
-        assert result["termination"] == "evaluation-budget-reached"
+        assert result["termination"] == expected
+        assert result["budgets"]["evaluations"] == (3 if expected == "objective-stalled" else 4)
+        assert "system:3" in result["score"]["selection"]["known"]
+        assert "function:2" not in result["score"]["selection"]["known"]
         assert result["score"]["unresolved_targets"] == ["function:2", "system:3"]
         assert result["score"]["ignored"]["system:3"] == (
             "normal-without-repair" if outcome == "normal" else "other-crash")
+
+
+@pytest.mark.parametrize("obligation", ["no-repair", "missing-hit"])
+def test_other_crash_alone_cannot_authorize_early_stop(tmp_path, obligation):
+    class IneligiblePlateau(OtherCrashExecution):
+        cases = OtherCrashExecution.cases + (((-2,), "target_crash", False),)
+
+        def _result(self, source):
+            result = super()._result(source)
+            if source != "0":
+                if obligation == "no-repair":
+                    result["cases"][0]["report"]["candidate"]["outcome"] = "other_crash"
+                result["cases"][3]["report"]["candidate"]["outcome"] = (
+                    "normal" if obligation == "missing-hit" else "other_crash")
+            return result
+
+    limits = SearchLimits(objective_stall_evaluations=1, max_evaluations=4)
+    with Journal(tmp_path / obligation, limits.to_dict()) as journal:
+        engine = SearchEngine(IneligiblePlateau(journal, limits))
+        engine._run((("rax == 2",),))
+        engine._start_draft("introduce", "function:2")
+        engine.state["draft"].update(queue=[["rax >= 10"], ["rax >= 11"], ["rax >= 12"]], depth=1)
+        result = engine.run()
+        assert result["termination"] == "evaluation-budget-reached"
+        assert result["score"]["covered"] == ([] if obligation == "no-repair" else ["system:0"])
+        assert result["score"]["ignored"]["function:2"] == "other-crash"
+        if obligation == "missing-hit":
+            assert result["score"]["ignored"]["system:3"] == "normal-without-repair"
 
 
 @pytest.mark.parametrize("forged", [True, -1, 1, 4])
@@ -1606,19 +1658,24 @@ def test_partial_stall_rejects_invalid_selection_watermark(tmp_path, forged):
             SearchEngine(PartialExecution(journal, limits))
 
 
+@pytest.mark.parametrize("execution,termination,residual", [
+    (PartialExecution, "partial-evidence-stalled", "unsupported-external-state"),
+    (OtherCrashExecution, "objective-stalled", "other-crash"),
+])
 @pytest.mark.parametrize("after_improvement", [0, 2])
-def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknowns(
-        tmp_path, finite_grammar, monkeypatch, after_improvement):
+def test_stall_restarts_on_improvement_and_resumes_without_losing_evidence(
+        tmp_path, finite_grammar, monkeypatch, after_improvement, execution, termination, residual):
     # Keep this finite search small while exercising real compressed recovery.
     monkeypatch.setattr("taosc_llm.no_llm.journal._MIN_JSON_COMPRESSION", 1)
     finite_grammar("rax == 2", *(f"rax != {value}" for value in range(10, 20)))
     limits = SearchLimits(max_factors=1, max_clauses=1, beam_width=12, max_evaluations=64,
-                          partial_stall_evaluations=4)
-    identity = {"case": "partial-stall"}
+                          partial_stall_evaluations=4 if execution is PartialExecution else 0,
+                          objective_stall_evaluations=4 if execution is OtherCrashExecution else 0)
+    identity = limits.to_dict()
     with Journal(tmp_path / "continuous", identity) as journal:
-        expected = SearchEngine(PartialExecution(journal, limits)).run()
+        expected = SearchEngine(execution(journal, limits)).run()
         diagnostics = expected["search_diagnostics"]
-        assert expected["termination"] == "partial-evidence-stalled"
+        assert expected["termination"] == termination
         assert diagnostics["archive_selected_at"] > 1  # The narrower predicate beats the true seed.
         assert diagnostics["evaluated_programs"] == diagnostics["archive_selected_at"] + 4
         expected_order = [event["data"]["result"] for event in journal.events if event["kind"] == "finite_evaluation"]
@@ -1626,22 +1683,23 @@ def test_partial_stall_restarts_on_improvement_and_resumes_without_losing_unknow
         assert expected["score"]["covered"] == ["system:0"]
         assert expected["score"]["branch_regressions"] == []
         assert expected["score"]["unresolved_targets"] == ["function:2"]
-        assert expected["score"]["ignored"] == {"function:2": "unsupported-external-state"}
+        assert expected["score"]["ignored"] == {"function:2": residual}
+        assert ("function:2" in expected["score"]["selection"]["known"]) == (residual == "other-crash")
         assert expected["verified"] is False and expected["binradar_verification"] == "not_run"
     output = tmp_path / "interrupted"
     with Journal(output, identity) as journal:
-        backend = PartialExecution(journal, limits, interrupt_at=diagnostics["archive_selected_at"] + after_improvement)
+        backend = execution(journal, limits, interrupt_at=diagnostics["archive_selected_at"] + after_improvement)
         assert SearchEngine(backend).run()["termination"] == "interrupted"
         checkpoint = next(e["data"]["state"] for e in reversed(journal.events) if e["kind"] == "checkpoint")
         assert checkpoint["path"].endswith(".json.zlib")
     with Journal(output, identity, resume=True) as journal:
-        actual = SearchEngine(PartialExecution(journal, limits)).run()
+        actual = SearchEngine(execution(journal, limits)).run()
         assert [event["data"]["result"] for event in journal.events if event["kind"] == "finite_evaluation"] == expected_order
         for key in ("termination", "program", "clauses", "score", "search_diagnostics", "budgets", "evaluation"):
             assert actual[key] == expected[key]
     with Journal(output, identity, resume=True) as journal:
-        backend = PartialExecution(journal, limits)
-        assert SearchEngine(backend).run()["termination"] == "partial-evidence-stalled"
+        backend = execution(journal, limits)
+        assert SearchEngine(backend).run()["termination"] == termination
         assert backend.requests == []
 
 
@@ -1963,7 +2021,8 @@ def test_sparse_resume_retains_authenticated_case_membership_and_distinct_states
 
 @pytest.mark.parametrize("corruption", [
     "descriptor", "unprocessed", "duplicate", "reordered", "no_revision", "revision_count",
-    "old_layout", "boolean", "negative", "out_of_range", "foreign_case", "missing_case", "order_type"])
+    "old_layout", "boolean", "negative", "out_of_range", "foreign_case", "missing_case", "order_type",
+    "boolean_ref", "negative_ref", "out_of_range_ref", "unused_trace", "duplicate_trace"])
 def test_sparse_resume_rejects_invalid_history_and_compact_capture_state(tmp_path, corruption):
     limits = SearchLimits(max_atoms=8, operand_depth=1)
     output, identity = tmp_path / corruption, {"case": corruption}
@@ -1989,12 +2048,19 @@ def test_sparse_resume_rejects_invalid_history_and_compact_capture_state(tmp_pat
             state["prediction_history"] = [first.reference, second.reference, last.reference]
             del state["prediction_captures"]
         elif corruption == "missing_case":
-            del order["system:0"]
-        elif corruption == "order_type":
-            order["system:0"] = "0"
+            del order["cases"]["system:0"]
+        elif corruption.endswith("_ref"):
+            order["cases"]["system:0"] = {"boolean_ref": True, "negative_ref": -1,
+                                         "out_of_range_ref": len(order["traces"])}[corruption]
+        elif corruption == "foreign_case":
+            order["cases"]["system:0"] = order["cases"]["system:1"]
+        elif corruption == "unused_trace":
+            order["cases"]["system:0"] = order["cases"]["system:4"]
+        elif corruption == "duplicate_trace":
+            order["traces"][order["cases"]["system:0"]] = order["traces"][order["cases"]["system:4"]]
         else:
-            order["system:0"] = [{"boolean": True, "negative": -1, "out_of_range": 999,
-                                  "foreign_case": order["system:1"][0]}[corruption]]
+            order["traces"][order["cases"]["system:0"]] = {
+                "order_type": "0", "boolean": [True], "negative": [-1], "out_of_range": [999]}[corruption]
         journal.append("checkpoint", {"state": journal.store(state)})
     with Journal(output, identity, resume=True) as journal:
         with pytest.raises(ValueError, match="checkpoint prediction"):

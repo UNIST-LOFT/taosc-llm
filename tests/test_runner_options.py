@@ -145,7 +145,8 @@ def test_invalid_combinations_do_not_create_output(tmp_path, monkeypatch, argv):
 
 
 @pytest.mark.parametrize("option", [
-    "search-timeout", "max-evaluations", "partial-stall-evaluations", "max-atoms", "beam-width",
+    "search-timeout", "max-evaluations", "partial-stall-evaluations", "objective-stall-evaluations",
+    "max-atoms", "beam-width",
     "max-clauses", "max-factors", "operand-depth", "search-policy",
 ])
 @pytest.mark.parametrize("mode", ["manual", "llm"])
@@ -165,6 +166,7 @@ def test_explicit_search_defaults_are_rejected_in_other_modes(option, mode):
     ("generation-timeout", "0.5"), ("generation-timeout", "-1"), ("ready-timeout", "nan"), ("stage-timeout", "inf"),
     ("graceful-timeout", "0"), ("graceful-timeout", "-inf"), ("search-timeout", "0"),
     ("max-evaluations", "0"), ("partial-stall-evaluations", "-1"), ("partial-stall-evaluations", "1.5"),
+    ("objective-stall-evaluations", "-1"), ("objective-stall-evaluations", "1.5"),
     ("max-atoms", "65537"),
     ("beam-width", "257"), ("max-clauses", "129"), ("max-factors", "129"), ("operand-depth", "5"),
 ])
@@ -185,9 +187,9 @@ def test_inclusive_bounds_and_explicit_unlimited_timeouts():
     args = parse_args([
         "--execution-workers", "32", "--generation-timeout", "0", "--ready-timeout", "0", "--stage-timeout", "0",
         "--max-atoms", "65536", "--beam-width", "256", "--max-clauses", "128", "--max-factors", "128", "--operand-depth", "4",
-        "--partial-stall-evaluations", "0",
+        "--partial-stall-evaluations", "0", "--objective-stall-evaluations", "0",
     ])
-    assert args.partial_stall_evaluations == 0
+    assert args.partial_stall_evaluations == args.objective_stall_evaluations == 0
     assert args.generation_timeout == args.ready_timeout == args.stage_timeout == 0
     assert args.max_atoms == 65536
     assert args.beam_width == 256

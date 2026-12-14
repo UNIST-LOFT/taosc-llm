@@ -535,8 +535,11 @@ class Space:
         self.revision += 1
 
     def capture_order(self):
-        """Borrow immutable trace indices for checkpoint-authenticated scheduling."""
-        return self._indices
+        """Store equal ordered traces once, never merge the cases they describe."""
+        traces = {}
+        cases = {case: traces.setdefault(self._indices[case], len(traces))
+                 for case in sorted(self._indices)}
+        return {"cases": cases, "traces": list(traces)}
 
     def restore_capture_order(self, order):
         """Restore latest prediction traces, never actual vectors or witnesses.
@@ -545,22 +548,34 @@ class Space:
         the journal authenticates this compact scheduling state. Generic states
         may share an index despite different non-predicate bytes or branch IDs.
         """
-        if not isinstance(order, dict) or order.keys() != self._union_indices.keys():
+        if (not isinstance(order, dict) or set(order) != {"cases", "traces"}
+                or not isinstance(order["cases"], dict) or not isinstance(order["traces"], list)
+                or order["cases"].keys() != self._union_indices.keys()
+                or len(order["traces"]) > len(order["cases"])):
             raise ValueError("checkpoint prediction capture cases mismatch")
-        indices, snapshots = {}, {}
-        for case, supplied in order.items():
-            if self._check is not None:
-                self._check()
+        traces = []
+        for supplied in order["traces"]:
             if not isinstance(supplied, list):
                 raise ValueError("invalid checkpoint prediction capture order")
-            members = self._union_members[case]
             for turn, position in enumerate(supplied):
                 if self._check is not None and turn % 256 == 0:
                     self._check()
-                if type(position) is not int or position not in members:
+                if type(position) is not int or not 0 <= position < len(self._flat):
                     raise ValueError("invalid checkpoint prediction capture index")
-            indices[case] = tuple(supplied)
-            snapshots[case] = tuple(self._flat[position] for position in supplied)
+            traces.append((tuple(supplied), tuple(self._flat[i] for i in supplied), frozenset(supplied)))
+        indices, snapshots = {}, {}
+        for case, index in order["cases"].items():
+            if self._check is not None:
+                self._check()
+            if type(index) is not int or not 0 <= index < len(traces):
+                raise ValueError("invalid checkpoint prediction trace reference")
+            positions, rows, members = traces[index]
+            if not members <= self._union_members[case]:
+                raise ValueError("invalid checkpoint prediction capture membership")
+            indices[case], snapshots[case] = positions, rows
+        if (len(set(order["cases"].values())) != len(traces)
+                or len({positions for positions, _, _ in traces}) != len(traces)):
+            raise ValueError("unused or duplicate checkpoint prediction trace")
         self.capture_revision += int(indices != self._indices)
         self._indices, self._snapshots = indices, snapshots
 

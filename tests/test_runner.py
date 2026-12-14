@@ -36,7 +36,7 @@ def child_contract(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mode,outcome", [
     ("no-llm", "bounded-search-exhausted"), ("no-llm", "no-target-cases"), ("no-llm", "wall-time-reached"),
-    ("no-llm", "partial-evidence-stalled"),
+    ("no-llm", "partial-evidence-stalled"), ("no-llm", "objective-stalled"),
     ("manual", "rejected"), ("manual", "abstained"), ("manual", "refinement_exhausted"),
     ("llm", "rejected"), ("llm", "abstained"), ("llm", "refinement_exhausted"),
     ("manual", "reject_predicate_trap"), ("llm", "no_candidate"),
@@ -262,6 +262,7 @@ def test_resume_refuses_uninitialized_search_without_rewriting_run(tmp_path, cap
 
 @pytest.mark.parametrize("option,saved,changed", [
     ("--search-policy", "boundaries", "adaptive"), ("--partial-stall-evaluations", "7", "0"),
+    ("--objective-stall-evaluations", "7", "0"),
 ])
 def test_resume_refuses_changed_search_options_before_execution(tmp_path, capsys, option, saved, changed):
     from taosc_llm.runner import _options
@@ -924,8 +925,17 @@ print(sys.argv[6])
         return [sys.executable, "-c", script, args[args.index("--replay-socket") + 1],
                 args[args.index("--output") + 1], mode, str(contract["defect"]), str(os.getpid()), json.dumps(result)]
 
-    monkeypatch.setattr(runner, "_python", command)
-    monkeypatch.setattr(runner, "_cli", cli)
+    # Dataset and synthesis flags are appended after the command prefix is
+    # built. Exercise the actual final argv of each arm, not a partial prefix.
+    launch = runner.Experiment._start
+
+    def start(experiment, name, argv, **kwargs):
+        factory, *arguments = argv
+        return launch(experiment, name, factory(*arguments), **kwargs)
+
+    monkeypatch.setattr(runner, "_python", lambda *args: [command, *args])
+    monkeypatch.setattr(runner, "_cli", lambda *args: [cli, *args])
+    monkeypatch.setattr(runner.Experiment, "_start", start)
     monkeypatch.setattr(dataset, "load_dataset", frozen)
     return contract
 
@@ -934,7 +944,8 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, 
     from taosc_llm.collect_results import collect_run, discover_runs
 
     c = paired_contract
-    assert main(c["arguments"] + ["--run-prefix", "post-patch-paired"]) == 0
+    assert main(c["arguments"] + ["--run-prefix", "post-patch-paired",
+                                  "--objective-stall-evaluations", "2"]) == 0
     pair = json.loads(capsys.readouterr().out)
     names = [name for name, _ in c["calls"]]
     assert names == ["preflight", "binradar.binradar_setup", "binradar.cli", "taosc_llm.replay",
@@ -969,10 +980,12 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, 
             assert record["options"]["provider_env"] is None
             assert synthesis[synthesis.index("--search-policy") + 1] == "stratified-v2"
             assert synthesis[synthesis.index("--max-evaluations") + 1] == "3"
+            assert synthesis[synthesis.index("--objective-stall-evaluations") + 1] == "2"
             assert main(["--resume", "--output", str(root)]) == 1
             assert "cannot be resumed" in capsys.readouterr().err
         else:
             assert setup[setup.index("--rea") + 1] == sys.executable
+            assert "--objective-stall-evaluations" not in synthesis
             assert synthesis[synthesis.index("--max-rounds") + 1] == "2"
             assert "--session-feedback" in synthesis and "--pi-sdk-root" in synthesis
             assert synthesis[synthesis.index("--provider-env") + 1] == str(tmp_path / "private-provider.env")

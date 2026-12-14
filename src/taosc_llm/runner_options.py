@@ -139,7 +139,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--partial-stall-evaluations", type=int,
                         help="no-LLM distinct evaluations without improvement after satisfying known obligations "
                              f"on partial evidence (default {limits.partial_stall_evaluations}; 0 disables)")
-    search_names += ("search_policy", "partial_stall_evaluations")
+    parser.add_argument("--objective-stall-evaluations", type=int,
+                        help="no-LLM distinct evaluations without improvement at zero target crashes and branch "
+                             f"regressions with unresolved other crashes (default {limits.objective_stall_evaluations}; 0 disables)")
+    search_names += ("search_policy", "partial_stall_evaluations", "objective_stall_evaluations")
     args = parser.parse_args(argv)
 
     if args.stop_after == "observations":
