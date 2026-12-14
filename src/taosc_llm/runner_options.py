@@ -76,7 +76,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="taosc-llm-run", allow_abbrev=False,
         description="Run generation, dataset preparation and bounded synthesis in a private run directory.",
     )
-    parser.add_argument("--mode", choices=("no-llm", "manual", "llm"), default="no-llm")
+    parser.add_argument("--mode", choices=("no-llm", "manual", "llm", "paired"), default="no-llm",
+                        help="paired: run no-llm then llm on one live selected-ERM producer; "
+                             "requires --observation-plan and --provider-env")
     parser.add_argument("--subject", type=Path)
     parser.add_argument("--workdir", type=Path)
     path_options = {
@@ -100,7 +102,7 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="explicit native fault PC for generated plans; default: selected concrete target PC")
     parser.add_argument("--stop-after", choices=("observations", "generation", "dataset", "warm", "synthesis"), default="synthesis")
     parser.add_argument("--run-prefix", type=_prefix,
-                        help="default taosc-llm-no-llm-out (no-llm), otherwise taosc-llm-out")
+                        help="default taosc-llm-no-llm-out (no-llm), taosc-llm-paired (paired), otherwise taosc-llm-out")
     parser.add_argument("--run-id", type=_run_id,
                         help="n=new (default), decimal=exact numbered run, l=latest with --resume")
     parser.add_argument("--resume", action="store_true",
@@ -167,10 +169,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--replay-socket requires externally reused --binradar-run, --dataset or --resume, without --concrete-only")
     if args.predicate is not None and args.mode != "manual":
         parser.error("--predicate requires --mode manual")
-    if args.mode != "llm" and any((args.provider_env is not None, args.pi_sdk_root is not None, args.max_rounds is not None, args.session_feedback)):
-        parser.error("--provider-env, --pi-sdk-root, --max-rounds and --session-feedback require --mode llm")
-    if args.mode != "no-llm" and (args.search_timeout is not None or any(getattr(args, name) is not None for name in search_names)):
-        parser.error("search options require --mode no-llm")
+    if args.mode == "paired":
+        if args.observation_plan is None or args.provider_env is None:
+            parser.error("--mode paired requires --observation-plan and explicit --provider-env")
+        if args.stop_after != "synthesis" or args.concrete_only:
+            parser.error("--mode paired requires synthesis with owned mutation generation")
+    if args.mode not in ("llm", "paired") and any((args.provider_env is not None, args.pi_sdk_root is not None,
+                                                   args.max_rounds is not None, args.session_feedback)):
+        parser.error("--provider-env, --pi-sdk-root, --max-rounds and --session-feedback require --mode llm or paired")
+    if args.mode not in ("no-llm", "paired") and (args.search_timeout is not None or any(getattr(args, name) is not None for name in search_names)):
+        parser.error("search options require --mode no-llm or paired")
     if args.max_rounds is not None and args.max_rounds > 16:
         parser.error("--max-rounds must be between 1 and 16")
     if args.execution_workers > 32:
@@ -200,7 +208,7 @@ def parse_args(argv=None) -> argparse.Namespace:
             parser.error("--resume requires --output or a non-n --run-id")
 
     args._search_policy_explicit = args.search_policy is not None
-    if observation_workflow and args.mode == "no-llm" and args.search_policy is None:
+    if observation_workflow and args.mode in ("no-llm", "paired") and args.search_policy is None:
         args.search_policy = "stratified-v2"
     for name in search_names:
         if getattr(args, name) is None:
@@ -211,10 +219,10 @@ def parse_args(argv=None) -> argparse.Namespace:
         SearchLimits(timeout=args.search_timeout, **{name: getattr(args, name) for name in search_names})
     except ValueError as exc:
         parser.error(str(exc))
-    if args.max_rounds is None and args.mode == "llm":
+    if args.max_rounds is None and args.mode in ("llm", "paired"):
         args.max_rounds = 4
     if args.run_prefix is None:
-        args.run_prefix = "taosc-llm-no-llm-out" if args.mode == "no-llm" else "taosc-llm-out"
+        args.run_prefix = {"no-llm": "taosc-llm-no-llm-out", "paired": "taosc-llm-paired"}.get(args.mode, "taosc-llm-out")
     if args.run_id is None:
         args.run_id = "n"
     args.cwd = Path(os.getcwd())

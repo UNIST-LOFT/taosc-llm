@@ -69,13 +69,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         shutil.copyfile(source, input_file)
         if sha256(input_file) != case['input_sha256']:
             raise ExecutionUnavailable('copied-input-mismatch')
-        settings = dict(dataset.execution_environment())
-        
-        configured = verifier.BinRadarQemuRunner.from_env(str(work), settings)
-        runner = PrivateQemuRunner(
-            configured.dir, configured.binary, configured.test_cmd, configured.patch_loc,
-            configured.e9_metadata, configured.patch_kind, configured.brcache_stack_size,
-            configured.exec_timeout)
+        runner = PrivateQemuRunner.from_env(str(work), dataset.execution_environment())
         if not original:
             runner.load_instruction_map(str(binary))
         patch_id = '0'
@@ -89,10 +83,6 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         ranges, _ = runner.e9_metadata_for_binary(str(binary))
         if ranges:
             environment['AFL_QEMU_INST_RANGES'] = ranges
-        # Only host-approved execution settings, not provider/Python environment.
-        for key in ('BRCACHE_MAX_HITS', 'BRCACHE_MAX_BYTES'):
-            if key in settings:
-                environment[key] = settings[key]
         probe, text, raw = runner._test_with_capture(
             str(binary), patch_id, str(input_file),
             capture_cached=not original, base_env=environment)

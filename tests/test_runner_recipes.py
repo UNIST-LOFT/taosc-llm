@@ -320,7 +320,7 @@ def test_subject_post_patch_planning_reaches_runner_timeout(
     assert args[args.index("--stop-after") + 1] == "observations"
 
 
-@pytest.mark.parametrize("mode", ["no-llm", "llm"])
+@pytest.mark.parametrize("mode", ["no-llm", "llm", "paired"])
 def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
     subject, capture = recipe_environment
     result = subprocess.run(
@@ -332,8 +332,31 @@ def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
     assert args[args.index("--mode") + 1] == mode
     assert args[args.index("--observation-plan") + 1] == (
         "saved plan/observation-analysis/observation-plan.json")
-    assert ("--rea" in args) == (mode == "llm")
-    assert ("--provider-env" in args) == (mode == "llm")
+    assert args[args.index("--run-prefix") + 1] == "post-patch-" + mode
+    for option in ("--rea", "--provider-env", "--session-feedback", "--pi-sdk-root"):
+        assert (option in args) == (mode in ("llm", "paired"))
+
+
+def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_environment):
+    if shutil.which("parallel") is None:
+        pytest.skip("GNU Parallel is not installed")
+    subject, capture = recipe_environment
+    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
+    single = tmp_path / "fixed" / "selected work"
+    single.mkdir(parents=True)
+    (single / "patch-selection.json").write_text(json.dumps({"status": "selected", "selection": "single"}))
+    (tmp_path / "subjects.list").write_text(f"fixed\nmissing\n{subject.name}\n{subject.name}\n")
+    result = subprocess.run(
+        ["just", "post-patch", "paired", "selected work", "subjects.list", "1", "saved plan"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    args = json.loads(capture.read_text())
+    assert args[args.index("--mode") + 1] == "paired"
+    assert args[args.index("--observation-plan") + 1] == "saved plan/observation-analysis/observation-plan.json"
+    assert args[args.index("--provider-env") + 1] == str(Path(args[2]) / ".env")
+    rows = (tmp_path / "logs/post-patch-paired/latest.tsv").read_text().splitlines()
+    assert len(rows) == 2 and subject.name + "/Justfile" in rows[1]
 
 
 def test_batch_post_patch_preserves_planning_timeout_environment(

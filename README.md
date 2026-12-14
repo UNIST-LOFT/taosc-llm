@@ -52,7 +52,8 @@ Add `--rea /path/to/rea` to include static analysis, or `--provider-env /abs/pro
 
 `taosc-llm-run` (`python -m taosc_llm.runner`) is the main entry point for running
 end-to-end synthesis experiments. Supported modes are `--mode no-llm` (default),
-`--mode llm`, and `--mode manual`.
+`--mode llm`, and `--mode manual`. For a matched comparison on one live producer,
+`--mode paired` runs the no-LLM and LLM modes in order.
 
 ### Single-first selector
 
@@ -101,6 +102,39 @@ uv run --project utils/taosc-llm taosc-llm-run \
   --pi-sdk-root utils/taosc-llm/thirdparty/pi --session-feedback
 ```
 
+#### Matched no-LLM and LLM evaluation
+
+Separate runs above share the plan, **not** a live snapshot. For a comparison on
+one function corpus, replace steps 2 and 3 with:
+
+```sh
+uv run --project utils/taosc-llm taosc-llm-run \
+  --workdir X-patch --observation-plan "$plan" --mode paired \
+  --provider-env /abs/path/to/provider.env \
+  --pi-sdk-root utils/taosc-llm/thirdparty/pi --session-feedback
+```
+
+Paired mode requires an authenticated selected ERM, a supplied runtime-ready
+plan and explicit provider configuration. Provider/SDK and REA preflight apply
+before generation. One private cached build and resident producer serve both
+arms. Each arm freezes its own dataset, warms its own concrete cache and runs
+synthesis. Only the LLM arm prepares static views or receives provider options.
+The runner checks the live endpoint owner and retained inventory, and compares
+all frozen evidence except static views and dataset ID. Missing replay or a
+corpus mismatch fails the pair, never switches to offline evaluation. Empty
+retained inventory is still zero replay coverage, not a verification result.
+Resident replay may reuse prior evaluations, so arm timings are not independent.
+
+The coordinator's `run.json` records shared stages and `arms`. Numbered runs use
+`PREFIX-NNNNN`, `PREFIX-no-llm-NNNNN` and `PREFIX-llm-NNNNN` under `out/`;
+`PREFIX` defaults to `taosc-llm-paired`. With `--output DIR`, the arm directories
+are `DIR/no-llm` and `DIR/llm`. Collect the arm runs, not the coordinator. Check
+that the coordinator finished, the pair directories match and both records have
+the same `paired_evidence` before comparing. Operational failures stop the pair;
+a completed first arm is preserved. Do not resume a pair or either arm: start a
+fresh pair. `--dataset`, `--binradar-run`, `--replay-socket`, `--concrete-only`,
+`--plan-observations` and early stage stops are not paired inputs.
+
 #### Loftix `just` recipes (single subject & cohort)
 From a subject directory (`benchmarks/loftix/<project>/<cve>`):
 ```sh
@@ -108,6 +142,8 @@ w=workdir-0.3.0-alpha.1-init-patch
 just post-patch plan "$w"        # calls binradar-plan-observations (via taosc-llm-run --stop-after observations)
 just post-patch no-llm "$w"
 just post-patch llm "$w"
+# Or instead of those two synthesis jobs:
+just post-patch paired "$w"
 ```
 
 From `benchmarks/loftix/` across `exp.list`:
@@ -117,9 +153,12 @@ just post-patch-list "$w" exp.list
 TAOSC_LLM_OBSERVATION_TIMEOUT=1800 just post-patch plan "$w" exp.list 4
 just post-patch no-llm "$w" exp.list 4
 just post-patch llm "$w" exp.list 2
+# Or instead of those two synthesis jobs:
+just post-patch paired "$w" exp.list 2
 ```
 
-- Pass `--plan-observations` to run planning and synthesis in one invocation.
+- The `llm` and `paired` recipes explicitly pass the private `utils/taosc-llm/.env` provider file and authorize provider requests. `plan` and `no-llm` do not.
+- For individual synthesis modes, pass `--plan-observations` to run planning and synthesis in one invocation.
 - Use `--observation-timeout SECONDS` (default `1800`, max `3600`) for the total planner wall budget; pass `--observation-fault-reference HEX_PC` only when the native tracer fault PC is independently known to differ from QASAN's `selection.target.fault_addr`.
 - Only plans with `analysis_status` of `ok` or `no_additional_separating_slot` (K=0) activate; diagnostic-only failures never silently downgrade.
 
@@ -156,9 +195,9 @@ uv run --project utils/taosc-llm taosc-llm-run \
 
 | Option | Default / Behavior |
 |---|---|
-| `--mode` | `no-llm` (default), `llm`, or `manual`. |
+| `--mode` | `no-llm` (default), `llm`, `manual`, or `paired` (selected ERM comparison). |
 | `--subject` / `--workdir` | `--subject` defaults to cwd; `--workdir` defaults to `workdir-0.1.24` relative to subject. |
-| `--output` / `--run-prefix` | Without `--output`, allocates `<workdir>/out/<prefix>-00000` (`taosc-llm-no-llm-out` for `no-llm`, `taosc-llm-out` otherwise). |
+| `--output` / `--run-prefix` | Without `--output`, allocates `<workdir>/out/<prefix>-00000` (`taosc-llm-no-llm-out` for `no-llm`, `taosc-llm-paired` for `paired`, `taosc-llm-out` otherwise). |
 | `--stop-after` | `observations`, `generation`, `dataset`, `warm`, or `synthesis` (default). |
 | `--generation-timeout` | Per-phase generation cap in seconds (`7200`; `0` disables). |
 | `--stage-timeout` | Optional wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). |
@@ -289,6 +328,7 @@ uv run --project utils/taosc-llm taosc-llm-collect-results \
   --run-dir PATH_A --run-dir PATH_B --format json --output -
 ```
 
+- For `just post-patch paired`, use `--run-prefix post-patch-paired-no-llm --mode no-llm` and `--run-prefix post-patch-paired-llm --mode llm`. Match the same pair, not unrelated latest successes.
 - `--mode` accepts `all`, `no-llm`, `llm`, `manual`, or `single` (reports selected Single workdirs and their verification runners separately from ERM synthesis).
 - `--runs latest` (default) picks the highest numeric run (including failed runs); `--runs all` emits every run. Use `-n` to omit the subject column for side-by-side spreadsheet diffs.
 

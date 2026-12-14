@@ -13,7 +13,7 @@ import re
 import stat
 import zlib
 
-from binradar import binradar_setup, observation_plan
+from binradar import binradar_config, binradar_setup, observation_plan
 from binradar import binradar_taosc_predicates as predicates
 
 
@@ -360,7 +360,12 @@ class PreparedDataset:
             if name not in self.manifest["artifacts"]:
                 continue
             self._verify(self.manifest["artifacts"][name])
-            for key, value in binradar_setup.load_env(self.artifact(name)).items():
+            settings = binradar_setup.load_env(self.artifact(name))
+            if name in ("config.env", "generate-binradar.env"):
+                limit = binradar_config.resolve_brcache_max_capture_bytes(settings)
+                if limit is not None:
+                    result["BRCACHE_MAX_CAPTURE_BYTES"] = limit
+            for key, value in settings.items():
                 if key in allowed or key.startswith(("E9_", "BRCACHED_E9_", "BRPATCHED_E9_")):
                     if key in ("PATCH_LOC", "PATCH_DEST"):
                         field = "location" if key == "PATCH_LOC" else "destination"

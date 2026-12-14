@@ -42,14 +42,13 @@ class FixtureDataset:
 
 def test_each_execution_owns_runner_cwd_env_input_and_capture_channels(tmp_path, monkeypatch):
     dataset = FixtureDataset(tmp_path)
+    settings = dict(dataset.execution_environment(), BRCACHE_MAX_CAPTURE_BYTES='067108864')
+    monkeypatch.setattr(dataset, 'execution_environment', lambda: settings)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     observed = []
-    class Runner:
-        def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
-            self.dir = directory
-            self.brcache_stack_size = stack
-            self.run_results = None
+    class Runner(PrivateQemuRunner):
         def load_instruction_map(self, binary):
+            assert self.brcache_max_bytes == '67108864'
             assert Path(binary).parent == Path(self.dir)
         def e9_metadata_for_binary(self, binary):
             return '', []
@@ -66,10 +65,6 @@ def test_each_execution_owns_runner_cwd_env_input_and_capture_channels(tmp_path,
             probe = SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
                                     concrete_oracle='qasan-main-v2')
             return probe, b'', b''
-    def configure(directory, environment):
-        return SimpleNamespace(dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
-                               e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5)
-    monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env', configure)
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.setenv('TEST_PROVIDER_SECRET', 'must-not-reach-target')
     monkeypatch.setenv('PYTHONPATH', '/private/python')
@@ -88,11 +83,7 @@ def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, 
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     observed = []
-    class Runner:
-        def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
-            self.dir = directory
-            self.brcache_stack_size = stack
-            self.run_results = None
+    class Runner(PrivateQemuRunner):
         def load_instruction_map(self, binary):
             pytest.fail('original observation must not load a cached instruction map')
         def e9_metadata_for_binary(self, binary):
@@ -107,10 +98,6 @@ def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, 
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             return SimpleNamespace(exit_info='crash', concrete_fault_addr=33, patch_hit_cnt=3,
                                    concrete_oracle='qasan-main-v2'), None, None
-    monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env',
-                        lambda directory, environment: SimpleNamespace(
-                            dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
-                            e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5))
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.setenv('TEST_PROVIDER_SECRET', 'must-not-reach-target')
     result = execution.execute_original(dataset, case, tmp_path / 'owned')
@@ -126,11 +113,7 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     seen = []
-    class Runner:
-        def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
-            self.dir = directory
-            self.brcache_stack_size = stack
-            self.run_results = None
+    class Runner(PrivateQemuRunner):
         def load_instruction_map(self, binary):
             pass
         def e9_metadata_for_binary(self, binary):
@@ -140,11 +123,6 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
                                    concrete_oracle='qasan-main-v2'), b'', b''
-    monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env',
-                        lambda directory, environment: SimpleNamespace(
-                            dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
-                            e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0,
-                            exec_timeout=5))
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.chdir(tmp_path)
     result = execution.execute_capture(dataset, case, 'p0', Path('relative-cache'))
@@ -238,10 +216,7 @@ def test_execution_identity_binds_allowed_native_environment(tmp_path, monkeypat
 def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, original):
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
-    class Runner:
-        def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
-            self.dir = directory
-            self.brcache_stack_size = stack
+    class Runner(PrivateQemuRunner):
         def load_instruction_map(self, binary):
             pass
         def e9_metadata_for_binary(self, binary):
@@ -253,10 +228,6 @@ def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, ori
                 stderr="ERROR: ld.so: object '/host/libqasan.so' from LD_PRELOAD cannot be preloaded (cannot open shared object file): ignored.\n")
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
                                    concrete_oracle='qasan-main-v2'), b'', b''
-    monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env',
-                        lambda directory, environment: SimpleNamespace(
-                            dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
-                            e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5))
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     monkeypatch.setenv('AFL_PATH', '/untrusted-parent-runtime')
     with pytest.raises(ExecutionUnavailable, match='qasan-preload-unavailable'):
@@ -272,10 +243,7 @@ def test_target_timeouts_preserve_reason_without_admitting_partial_capture(
         tmp_path, monkeypatch, original, failure):
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
-    class Runner:
-        def __init__(self, directory, binary, test_cmd, patch_loc, metadata, kind, stack, timeout):
-            self.dir = directory
-            self.brcache_stack_size = stack
+    class Runner(PrivateQemuRunner):
         def load_instruction_map(self, binary):
             pass
         def e9_metadata_for_binary(self, binary):
@@ -286,10 +254,6 @@ def test_target_timeouts_preserve_reason_without_admitting_partial_capture(
             probe = (None if failure in ('deadline', 'missing-probe') else
                      SimpleNamespace(exit_info='timeout' if failure == 'probe-timeout' else 'ok'))
             return probe, b'partial patch', b'partial BRCH'
-    monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env',
-                        lambda directory, environment: SimpleNamespace(
-                            dir=directory, binary='fixture', test_cmd='@@', patch_loc='0x10',
-                            e9_metadata={}, patch_kind='generic-erm', brcache_stack_size=0, exec_timeout=5))
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     expected = 'timeout' if failure in ('deadline', 'probe-timeout') else 'execution-unavailable'
     with pytest.raises(ExecutionUnavailable, match=f'^{expected}$'):

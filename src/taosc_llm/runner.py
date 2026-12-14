@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import fcntl
+import hashlib
 import json
 import os
 import shutil
+import socket
+import struct
 import sys
 import time
 from contextlib import ExitStack, contextmanager
@@ -175,6 +179,8 @@ def _preflight(args) -> None:
     if args.dataset is None and os.path.lexists(args.workdir / "patch-selection.json"):
         selection = _bind_selection(args)
         if selection["selection"] == "single":
+            if args.mode == "paired":
+                raise ValueError("paired evaluation requires an authenticated ERM selection")
             if args.observation_plan is not None:
                 raise ValueError("an explicit observation plan cannot be applied to a selected Single artifact")
             if args.binradar_run is not None or args.replay_socket is not None:
@@ -231,7 +237,7 @@ def _preflight(args) -> None:
             state = replay.status(args.replay_socket)
             if state["state"] not in ("ready", "evaluating"):
                 raise ValueError("external replay endpoint must be ready before reuse")
-    if args.mode == "llm" and args.stop_after == "synthesis":
+    if args.mode in ("llm", "paired") and args.stop_after == "synthesis":
         _provider_preflight(args)
     if (args.mode != "no-llm" and args.dataset is None
             and args.stop_after not in ("observations", "generation")):
@@ -253,6 +259,8 @@ def _resume_record(root: Path, args) -> dict:
     record = _read_json(path)
     if record.get("schema_version") != 1 or record.get("engine") != "taosc-llm-run":
         raise ValueError("--resume requires a taosc-llm-run session")
+    if record.get("mode") == "paired" or "pair_directory" in record:
+        raise ValueError("paired snapshots cannot be resumed; start a fresh pair")
     selected = record.get("patch_selection")
     if selected is not None:
         source = record.get("selection_workdir")
@@ -308,9 +316,46 @@ def _cli(entry: str, *arguments) -> list[str]:
             f"from taosc_llm.cli import {entry}; raise SystemExit({entry}())", *map(str, arguments)]
 
 
+def _new_record(args, root: Path) -> dict:
+    record = {"schema_version": 1, "engine": "taosc-llm-run", "mode": args.mode,
+              "run_directory": str(root), "options": _options(args), "created_at": time.time(),
+              "verified": False, "binradar_verification": "not_run"}
+    selection = getattr(args, "_patch_selection", None)
+    if selection is not None:
+        record.update(patch_selection=selection, selection_workdir=str(args.workdir))
+        if selection["selection"] == "single":
+            record.update(publication=selection["publication"], publication_status="published",
+                          verification={"status": "not_run", "final_observed": False})
+    return record
+
+
+def _reserve_arms(args, root: Path, record: dict):
+    """Reserve both ordinary runs before launching anything. Never adopt an existing arm."""
+    record["arms"] = {}
+    for mode in ("no-llm", "llm"):
+        arm = copy.copy(args)
+        arm.mode = mode
+        if mode == "no-llm":
+            arm.provider_env = arm.pi_sdk_root = arm.rea = arm.max_rounds = None
+            arm.session_feedback = False
+        if args.output is not None:
+            arm.output = root / mode
+        else:
+            arm.run_prefix = f"{args.run_prefix}-{mode}"
+            arm.run_id = root.name.rsplit("-", 1)[1]
+        directory = allocate_run(arm)
+        summary = _new_record(arm, directory)
+        summary.update(pair_directory=str(root), status="not_run", exit_code=None)
+        _save(directory, summary)
+        record["arms"][mode] = {"run_directory": str(directory), "status": "not_run"}
+        yield arm, directory, summary
+
+
 class Experiment:
-    def __init__(self, args, root: Path, record: dict, supervisor: Supervisor):
+    def __init__(self, args, root: Path, record: dict, supervisor: Supervisor, *, owner=None):
         self.args, self.root, self.record, self.supervisor = args, root, record, supervisor
+        self.owner = owner
+        self.pinned_socket = None
         self.concrete_job = self.resident_job = None
         self.concrete_started = None
         self.shutting_down = False
@@ -350,6 +395,8 @@ class Experiment:
         return code
 
     def health(self):
+        if self.owner is not None:
+            return self.owner.health()
         self.supervisor.check()
         if self.concrete_job is not None:
             code = self.concrete_job.poll()
@@ -459,7 +506,8 @@ class Experiment:
         record.update(**details, file_sha256=frozen["sha256"], slots=details["binding"]["count"])
         self.persist()
 
-    def prepare(self) -> Path | None:
+    def prepare(self) -> tuple[Path, Path, Path, Path | None, str | None] | None:
+        """Prepare shared sources once, leaving an owned producer live for dataset import."""
         args = self.args
         workdir, subject = args.workdir, args.subject
         selection = getattr(args, "_patch_selection", None)
@@ -524,6 +572,19 @@ class Experiment:
         self.health()
         if args.stop_after == "generation":
             return None
+        if args.mode == "paired":
+            from .replay import validate_status
+
+            self.pinned_socket = self._owned_endpoint()
+            self.record["replay_socket"] = str(self.pinned_socket)
+            self.record["ready"] = validate_status(_read_json(self.log / "ready.json"))
+            if self.record["ready"]["state"] != "ready":
+                raise StageFailure("paired producer did not reach readiness")
+            self.persist()
+        return subject, workdir, concrete, mutation, rea
+
+    def _freeze_dataset(self, subject, workdir, concrete, mutation, rea) -> Path:
+        args = self.args
         dataset = self.root / "dataset"
         command = _cli("setup_main", "--config", subject / "config.env", "--workdir", workdir,
                        "--concrete-run", concrete, "--output", dataset,
@@ -537,6 +598,59 @@ class Experiment:
             command.extend(("--binradar-run", str(mutation)))
         self.stage("dataset", command, cwd=subject)
         return dataset
+
+    def _owned_endpoint(self) -> Path:
+        """Pin the private socket, not the replaceable public symlink or just a case count."""
+        self.health()
+        endpoint = self.args.replay_socket.resolve(strict=True)
+        if self.pinned_socket is not None and endpoint != self.pinned_socket:
+            raise StageFailure("paired replay endpoint changed")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(5)
+            peer.connect(str(endpoint))
+            credentials = struct.Struct("3i")
+            pid, _, _ = credentials.unpack(peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+            if pid != self.resident_job.pid:
+                raise StageFailure("paired replay endpoint is not owned by the supervised producer")
+        return endpoint
+
+    def _begin_arm(self, args, root, record) -> Experiment:
+        self.health()
+        args.binradar_run = Path(self.record["sources"]["binradar_run"])
+        args.replay_socket = self.pinned_socket
+        record.update(options=_options(args), preparation_workdir=self.record["preparation_workdir"],
+                      sources={**self.record["sources"], "owns_binradar": False},
+                      observation_plan=self.record["observation_plan"], replay_socket=str(args.replay_socket))
+        self.record["arms"][args.mode]["status"] = "running"
+        self.persist()
+        return Experiment(args, root, record, self.supervisor, owner=self)
+
+    def _bind_pair(self, dataset: Path) -> None:
+        from . import replay
+        from .dataset import canonical, load_dataset
+
+        owner = self.owner
+        frozen = load_dataset(dataset)
+        manifest = frozen.manifest
+        if manifest["sources"] != {"concrete_run": str(self.args.concrete_run.resolve()),
+                                  "binradar_run": str(self.args.binradar_run.resolve())}:
+            raise StageFailure("paired dataset does not bind the shared producers")
+        plan = self.record["observation_plan"]
+        if (manifest.get("observation") != plan["binding"] or
+                manifest["artifacts"].get("observation-plan.json", {}).get("sha256") != plan["file_sha256"]):
+            raise StageFailure("paired dataset does not bind the admitted observation plan")
+        _, cases, _ = replay.validate_dataset(frozen, owner._owned_endpoint(), operation_check=self.health)
+        if len(cases) != owner.record["ready"]["retained_mutations"]:
+            raise StageFailure("paired replay inventory changed since readiness")
+        # The entire ordered case file (including capture identities), oracles,
+        # cached build and observation binding must agree. Only static views differ.
+        common = {k: v for k, v in manifest.items() if k not in ("analysis", "dataset_id")}
+        evidence = {"sha256": hashlib.sha256(canonical(common)).hexdigest(),
+                    "cases_sha256": manifest["cases"]["sha256"], "retained_mutations": len(cases)}
+        self.record.update(dataset_id=frozen.dataset_id, paired_evidence=evidence)
+        if owner.record.setdefault("paired_evidence", evidence) != evidence:
+            raise StageFailure("paired datasets disagree on frozen evidence")
+        owner.persist()
 
     def synthesize(self, dataset: Path) -> int:
         args = self.args
@@ -692,10 +806,16 @@ class Experiment:
             if args.plan_observations:
                 self.record["observation_plan"] = {"source": "not_applicable", "reason": "selected-single"}
             return self.verify_single(selection)
-        dataset = args.dataset if args.dataset is not None else self.prepare()
-        if dataset is None:
-            return 0
+        if args.dataset is not None:
+            return self._evaluate(args.dataset)
+        sources = self.prepare()
+        return 0 if sources is None else self._evaluate(self._freeze_dataset(*sources))
+
+    def _evaluate(self, dataset: Path) -> int:
+        args = self.args
         self.record["dataset"] = str(dataset)
+        if self.owner is not None:
+            self._bind_pair(dataset)
         self.record["replay_socket"] = str(args.replay_socket) if args.replay_socket else None
         self.persist()
         if args.stop_after == "dataset":
@@ -714,14 +834,21 @@ class Experiment:
             self.persist()
             if args.stop_after == "warm":
                 return 0
+        if self.owner is not None:
+            self.owner._owned_endpoint()
         return self.synthesize(dataset)
 
     def shutdown(self):
         """Only the producer launched by this invocation is ours to shut down."""
         if self.resident_job is None or self.supervisor.interrupted:
             return
+        endpoint = self.args.replay_socket
+        if self.args.mode == "paired":
+            if self.pinned_socket is None:
+                return  # No authenticated endpoint; let the guardian drain only its own processes.
+            endpoint = self._owned_endpoint()
         self.shutting_down = True
-        self.stage("shutdown", _python("taosc_llm.replay", "shutdown", "--socket", self.args.replay_socket),
+        self.stage("shutdown", _python("taosc_llm.replay", "shutdown", "--socket", endpoint),
                    timeout=min(self.args.graceful_timeout, 5))
         code = self.supervisor.wait(self.resident_job, timeout=self.args.graceful_timeout)
         self._finish(self.resident_job, code)
@@ -729,9 +856,27 @@ class Experiment:
             raise StageFailure(f"resident shutdown exited {code}; see {self.log}")
         self.resident_job = None
 
+    def _end_attempt(self, status: str, code: int, error: str | None = None) -> None:
+        self.record.update(status=status, exit_code=code)
+        if error is not None:
+            self.record["error"] = error
+        if self.supervisor.cleanup_error:
+            self.record["cleanup_error"] = self.supervisor.cleanup_error
+        self.attempt.update(ended_at=time.time(), exit_code=code, status=status)
+        for key in ("error", "cleanup_error"):
+            if key in self.record:
+                self.attempt[key] = self.record[key]
+        for stage in self.attempt["stages"]:
+            if stage["status"] == "running":
+                stage.update(status=status, ended_at=time.time())
+        self.persist()
+        if self.owner is not None:
+            self.owner.record["arms"][self.args.mode].update(status=status, exit_code=code)
+            self.owner.persist()
+
 
 def _execute(args, root, record, *, held_fds=()) -> int:
-    experiment = None
+    experiment = arm = None
     code = 1
     try:
         with ExitStack() as lifetime:
@@ -742,17 +887,31 @@ def _execute(args, root, record, *, held_fds=()) -> int:
                 held_fds = (*held_fds, descriptor)
                 if selection is not None:
                     _bind_selection(args, selection)
+            arms = []
+            if args.mode == "paired":
+                for reservation in _reserve_arms(args, root, record):
+                    held_fds = (*held_fds, lifetime.enter_context(_directory_lock(reservation[1])))
+                    arms.append(reservation)
             supervisor = lifetime.enter_context(Supervisor(args.graceful_timeout, held_fds=held_fds))
             experiment = Experiment(args, root, record, supervisor)
             try:
-                code = experiment.execute()
+                if arms:
+                    sources = experiment.prepare()
+                    for reservation in arms:
+                        arm = experiment._begin_arm(*reservation)
+                        code = arm._evaluate(arm._freeze_dataset(*sources))
+                        arm._end_attempt("finished", code)
+                        arm = None
+                else:
+                    code = experiment.execute()
             finally:
                 prior_error = sys.exc_info()[0] is not None
                 try:
                     experiment.shutdown()
-                except (OSError, ValueError, RuntimeError) as error:
+                except (OSError, ValueError, RuntimeError, RunnerTimeout, RunnerInterrupted) as error:
                     if not prior_error:
                         raise
+                    record["cleanup_error"] = str(error)
                     print(f"[cleanup] {error}", file=sys.stderr)
         record["status"] = "finished"
     except RunnerInterrupted as error:
@@ -767,8 +926,8 @@ def _execute(args, root, record, *, held_fds=()) -> int:
     except KeyboardInterrupt:
         code = 130
         record.update(status="interrupted", error="interrupted")
-    record["exit_code"] = code
-    record["updated_at"] = time.time()
+    if arm is not None:
+        arm._end_attempt(record["status"], code, record.get("error"))
     if experiment is not None:
         verification = record.get("verification")
         if isinstance(verification, dict) and verification.get("status") == "failed":
@@ -778,16 +937,10 @@ def _execute(args, root, record, *, held_fds=()) -> int:
                 experiment._observe_single_final()
             except (OSError, ValueError, RuntimeError) as error:
                 verification["final_error"] = str(error)
-        if experiment.supervisor.cleanup_error:
-            record["cleanup_error"] = experiment.supervisor.cleanup_error
-        experiment.attempt.update(ended_at=time.time(), exit_code=code, status=record["status"])
-        for key in ("error", "cleanup_error"):
-            if key in record:
-                experiment.attempt[key] = record[key]
-        for stage in experiment.attempt["stages"]:
-            if stage["status"] == "running":
-                stage.update(status=record["status"], ended_at=time.time())
-    _save(root, record)
+        experiment._end_attempt(record["status"], code)
+    else:
+        record.update(exit_code=code, updated_at=time.time())
+        _save(root, record)
     return code
 
 
@@ -797,17 +950,7 @@ def main(argv: list[str] | None = None) -> int:
         _preflight(args)
         root = allocate_run(args)
         with _directory_lock(root) as run_lock:
-            record = _resume_record(root, args) if args.resume else {
-                "schema_version": 1, "engine": "taosc-llm-run", "mode": args.mode,
-                "run_directory": str(root), "options": _options(args), "created_at": time.time(),
-                "verified": False, "binradar_verification": "not_run"}
-            selection = getattr(args, "_patch_selection", None)
-            if selection is not None:
-                record.update(patch_selection=selection, selection_workdir=str(args.workdir))
-                if selection["selection"] == "single":
-                    record.update(publication=selection["publication"], publication_status="published",
-                                  verified=False, binradar_verification="not_run",
-                                  verification={"status": "not_run", "final_observed": False})
+            record = _resume_record(root, args) if args.resume else _new_record(args, root)
             code = _execute(args, root, record, held_fds=(run_lock,))
             print(json.dumps(record, sort_keys=True))
             return code

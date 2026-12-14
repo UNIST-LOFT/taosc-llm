@@ -132,6 +132,21 @@ def test_unterminated_row_is_unavailable_not_zero_hit(tmp_path):
     assert dataset.cases() == []
 
 
+@pytest.mark.parametrize("limit", ["0067108864", "0", "67108865"])
+def test_cached_execution_budget_uses_validated_capture_settings(tmp_path, limit):
+    config, work, run = preparation_inputs(tmp_path, "ERM CWE-805")
+    with (work / "generate-binradar.env").open("a") as stream:
+        stream.write(f"BRCACHE_MAX_CAPTURE_BYTES={limit}\nBRCACHE_MAX_BYTES=123\n")
+    if limit != "0067108864":
+        with pytest.raises(ValueError, match="BRCACHE_MAX_CAPTURE_BYTES"):
+            prepare_dataset(config, work, run, None, output=tmp_path / "dataset")
+        return
+    dataset = prepare_dataset(config, work, run, None, output=tmp_path / "dataset")
+    settings = dataset.execution_environment()
+    assert settings["BRCACHE_MAX_CAPTURE_BYTES"] == "67108864"
+    assert "BRCACHE_MAX_BYTES" not in settings
+
+
 @pytest.mark.parametrize("version", [3, 99])
 def test_unknown_original_result_schema_is_not_admitted(tmp_path, version):
     config, work, run = preparation_inputs(tmp_path)

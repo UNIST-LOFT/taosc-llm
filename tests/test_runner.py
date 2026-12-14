@@ -423,7 +423,8 @@ def selected_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "load_patch_selection", authenticate)
     def forbidden(*args, **kwargs):
         pytest.fail("selected Single must bypass ERM/provider/REA preparation")
-    contract["prepare"] = runner.Experiment.prepare
+    contract.update(prepare=runner.Experiment.prepare, synthesize=runner.Experiment.synthesize,
+                    python=runner._python, preflight=runner._provider_preflight)
     monkeypatch.setattr(runner, "_provider_preflight", forbidden)
     monkeypatch.setattr(runner.Experiment, "prepare", forbidden)
     monkeypatch.setattr(runner.Experiment, "synthesize", forbidden)
@@ -810,6 +811,248 @@ def test_generated_observation_forwarding_preserves_selected_oracle(
     assert record["patch_selection"]["target"]["fault_addr"] == 0x401020
     assert (work / "patch-selection.json").read_bytes() == before
     assert not (work / "observation-plan.json").exists() and "dataset" not in record
+
+
+@pytest.fixture
+def paired_contract(tmp_path, monkeypatch, observation_contract):
+    """Real guardians, status-only replay service and bridge. No native or model execution."""
+    import os
+    from taosc_llm import dataset, runner
+
+    contract = observation_contract
+    selected = contract["selection"]
+    work = contract["workdir"]
+    concrete = selected["concrete"]
+    plan = tmp_path / "admitted.json"
+    plan.write_text(json.dumps({
+        "schema_version": 1, "analysis_status": "no_additional_separating_slot", "slots": [],
+        "patch_location": selected["patch_location"], "artifact_orig_sha256": concrete["original_sha256"],
+        "concrete_source": {"identity_sha256": concrete["identity"]["sha256"],
+                            "minimizer_sha256": concrete["minimizer_sha256"]},
+    }))
+    provider = tmp_path / "private-provider.env"
+    provider.write_text("OPENAI_API_KEY=fixture-only\nOPENAI_BASE_URL=http://unsafe.example/v1\nOPENAI_MODEL=x\n")
+    contract.update(plan=plan, defect=None, arguments=[
+        "--mode", "paired", "--workdir", str(work), "--observation-plan", str(plan),
+        "--provider-env", str(provider), "--rea", sys.executable, "--pi-sdk-root", str(tmp_path / "sdk"),
+        "--session-feedback", "--max-evaluations", "3", "--max-rounds", "2", "--ready-timeout", "5",
+        "--stage-timeout", "5", "--graceful-timeout", "2"])
+    monkeypatch.setattr(runner.Experiment, "synthesize", contract["synthesize"])
+    monkeypatch.setattr(runner, "_provider_preflight", lambda args: contract["calls"].append(("preflight", args.provider_env)))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p))
+
+    def cli(entry, *values):
+        args = list(map(str, values))
+        contract["calls"].append((entry, args))
+        if entry == "evaluate_main":
+            cache = args[args.index("--cache-dir") + 1]
+            return [sys.executable, "-c", f"from pathlib import Path; Path({cache!r}).mkdir(); "
+                    "print('{\"status\":\"not_rejected\",\"verified\":false,\"predicate\":null}')"]
+        assert entry == "setup_main"
+        return [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir()",
+                args[args.index("--output") + 1]]
+
+    def frozen(root):
+        # Replace only native dataset import. Use real checksummed case rows and
+        # the real replay client, including the useful-case inventory check.
+        args = next(args for name, args in reversed(contract["calls"]) if name == "setup_main")
+        second = "--rea" in args
+        identity = 9 if second and contract["defect"] == "changed-corpus" else 1
+        case = {"domain": "function", "id": f"function:{identity}",
+                "capture": {"timeout_excluded": True, "outcome": {"outcome": "normal"}}}
+        path = root / "cases.jsonl"
+        path.write_text(json.dumps(case) + "\n")
+        copied = Path(args[args.index("--workdir") + 1]) / "observation-plan.json"
+        manifest = {"dataset_id": "static" if second else "neutral", "analysis": ["view"] if second else [],
+                    "sources": {k: args[args.index("--" + k.replace("_", "-")) + 1]
+                                for k in ("binradar_run", "concrete_run")},
+                    "observation": runner._selected_observation_plan(copied, selected)["binding"],
+                    "artifacts": {"observation-plan.json": {"sha256": dataset.sha256(copied)}},
+                    "cases": {"path": path.name, "sha256": dataset.sha256(path)}}
+        if second and "replacement" in contract:
+            link = Path(manifest["sources"]["binradar_run"]) / "replay.sock"
+            link.unlink()
+            link.symlink_to(contract["replacement"])
+        return dataset.PreparedDataset(root, manifest)
+
+    def command(module, *values):
+        args = list(map(str, values))
+        contract["calls"].append((module, args))
+        if module == "binradar.binradar_setup":
+            return [sys.executable, "-c", "from pathlib import Path; assert Path('observation-plan.json').is_file()"]
+        if module == "binradar.cli":
+            assert "--generate-binradar" in args and "--replay-server" in args
+            return [sys.executable, "-c", '''
+import sys
+from binradar.binradar_replay import ReplayServer
+server = ReplayServer(sys.argv[1], sys.argv[2])
+try:
+    server.start()
+    server.update_generation(state="ready", retained_mutations=int(sys.argv[3]))
+    if not server.shutdown_requested.wait(20):
+        raise SystemExit(1)
+finally:
+    server.close()
+''', args[args.index("--output") + 1], predicates.PredicateFamily.GENERIC_ERM.value,
+                    "0" if contract["defect"] == "count" else "1"]
+        if module == "taosc_llm.replay":
+            return contract["python"](module, *args)
+        assert module in ("taosc_llm.no_llm", "taosc_llm")
+        mode = "no-llm" if module == "taosc_llm.no_llm" else "llm"
+        result = {"verified": False, "binradar_verification": "not_run", "predicate": None}
+        if mode == "no-llm":
+            result.update(schema_version=1, engine="taosc-llm-no-llm", termination="evidence-unavailable")
+        else:
+            result.update(status="abstained")
+        script = '''
+import os, sys, signal, time
+from pathlib import Path
+from taosc_llm import replay
+endpoint = Path(sys.argv[1])
+assert replay.status(endpoint)["retained_mutations"] == 1
+Path(sys.argv[2]).mkdir()
+if sys.argv[3] == sys.argv[4]:
+    raise SystemExit(1)
+if sys.argv[4] == "interrupt":
+    os.kill(int(sys.argv[5]), signal.SIGTERM)
+    time.sleep(15)
+if sys.argv[4] == "lost":
+    replay.shutdown(endpoint)
+    time.sleep(15)
+print(sys.argv[6])
+'''
+        return [sys.executable, "-c", script, args[args.index("--replay-socket") + 1],
+                args[args.index("--output") + 1], mode, str(contract["defect"]), str(os.getpid()), json.dumps(result)]
+
+    monkeypatch.setattr(runner, "_python", command)
+    monkeypatch.setattr(runner, "_cli", cli)
+    monkeypatch.setattr(dataset, "load_dataset", frozen)
+    return contract
+
+
+def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, capsys, paired_contract):
+    from taosc_llm.collect_results import collect_run, discover_runs
+
+    c = paired_contract
+    assert main(c["arguments"] + ["--run-prefix", "post-patch-paired"]) == 0
+    pair = json.loads(capsys.readouterr().out)
+    names = [name for name, _ in c["calls"]]
+    assert names == ["preflight", "binradar.binradar_setup", "binradar.cli", "taosc_llm.replay",
+                     "setup_main", "evaluate_main", "taosc_llm.no_llm", "setup_main", "evaluate_main",
+                     "taosc_llm", "taosc_llm.replay"]
+    assert c["authentications"] == 2 and pair["sources"]["owns_binradar"]
+    assert not Path(pair["replay_socket"]).exists() and pair["verified"] is False
+    assert pair["paired_evidence"]["retained_mutations"] == 1
+    inventory = tmp_path / "subjects.list"
+    inventory.write_text(c["subject"].name + "\n")
+    for mode, start in (("no-llm", 4), ("llm", 7)):
+        prefix = "post-patch-paired-" + mode
+        spec, = discover_runs(inventory, workdir=c["workdir"].name, run_prefix=prefix)
+        row = collect_run(spec)
+        assert (row["mode"], row["lifecycle"], row["collection_status"]) == (mode, "finished", "collected")
+        root = spec.directory
+        assert root.name == prefix + "-00000" and str(root) == pair["arms"][mode]["run_directory"]
+        record = json.loads((root / "run.json").read_text())
+        assert record["pair_directory"] == pair["run_directory"] and not record["sources"]["owns_binradar"]
+        assert record["paired_evidence"] == pair["paired_evidence"] and record["verified"] is False
+        assert [stage["name"] for stage in record["attempts"][0]["stages"]] == ["dataset", "warm", "synthesis"]
+        setup, warm, synthesis = [args for _, args in c["calls"][start:start+3]]
+        assert setup[setup.index("--binradar-run") + 1] == pair["sources"]["binradar_run"]
+        assert setup[setup.index("--workdir") + 1] == pair["preparation_workdir"]
+        for args in (warm, synthesis):
+            assert args[args.index("--cache-dir") + 1] == str(root / "cache")
+            assert args[args.index("--dataset") + 1] == str(root / "dataset")
+        assert synthesis[synthesis.index("--replay-socket") + 1] == pair["replay_socket"]
+        if mode == "no-llm":
+            assert setup[setup.index("--analysis-provider") + 1] == "none" and "--rea" not in setup
+            assert not set(synthesis) & {"--provider-env", "--pi-sdk-root", "--session-feedback", "--max-rounds"}
+            assert record["options"]["provider_env"] is None
+            assert synthesis[synthesis.index("--search-policy") + 1] == "stratified-v2"
+            assert synthesis[synthesis.index("--max-evaluations") + 1] == "3"
+            assert main(["--resume", "--output", str(root)]) == 1
+            assert "cannot be resumed" in capsys.readouterr().err
+        else:
+            assert setup[setup.index("--rea") + 1] == sys.executable
+            assert synthesis[synthesis.index("--max-rounds") + 1] == "2"
+            assert "--session-feedback" in synthesis and "--pi-sdk-root" in synthesis
+            assert synthesis[synthesis.index("--provider-env") + 1] == str(tmp_path / "private-provider.env")
+
+
+@pytest.mark.parametrize("defect,code,first,second", [
+    ("no-llm", 1, "failed", "not_run"), ("llm", 1, "finished", "failed"),
+    ("changed-corpus", 1, "finished", "failed"), ("count", 1, "failed", "not_run"),
+    ("lost", 1, "failed", "not_run"), ("interrupt", 143, "interrupted", "not_run"),
+])
+def test_paired_failure_stops_without_restart_or_offline_fallback(
+        tmp_path, capsys, paired_contract, defect, code, first, second):
+    c = paired_contract
+    c["defect"] = defect
+    root = tmp_path / "pair"
+    assert main(c["arguments"] + ["--output", str(root)]) == code
+    pair = json.loads(capsys.readouterr().out)
+    assert pair["exit_code"] == code and pair["verified"] is False
+    assert not Path(pair["replay_socket"]).exists()
+    assert not (root / "binradar/replay.sock").is_symlink()
+    for mode, status in (("no-llm", first), ("llm", second)):
+        record = json.loads((root / mode / "run.json").read_text())
+        assert pair["arms"][mode]["status"] == record["status"] == status
+        if status != "not_run":
+            assert record["attempts"][0]["status"] == status
+    names = [name for name, _ in c["calls"]]
+    assert names.count("binradar.cli") == 1
+    assert ("taosc_llm" in names) == (defect == "llm")
+    if defect == "changed-corpus":
+        assert "disagree on frozen evidence" in pair["error"]
+    if defect == "lost":
+        assert "resident producer exited" in pair["error"]
+
+
+def test_paired_socket_replacement_cannot_receive_second_arm_or_shutdown(tmp_path, capsys, paired_contract):
+    from binradar.binradar_replay import ReplayServer
+    from taosc_llm import replay
+
+    external = ReplayServer(str(tmp_path / "external"), predicates.PredicateFamily.GENERIC_ERM.value)
+    c = paired_contract
+    root = tmp_path / "pair"
+    try:
+        external.start()
+        external.update_generation(state="ready", retained_mutations=1)
+        c["replacement"] = Path(external.path).resolve()
+        assert main(c["arguments"] + ["--output", str(root)]) == 1
+        pair = json.loads(capsys.readouterr().out)
+        assert "endpoint changed" in pair["error"] and not Path(pair["replay_socket"]).exists()
+        assert (root / "binradar/replay.sock").resolve() == c["replacement"]
+        assert replay.status(external.path)["state"] == "ready" and not external.shutdown_requested.is_set()
+        assert "taosc_llm" not in [name for name, _ in c["calls"]]
+    finally:
+        external.close()
+
+
+def test_paired_rejects_selected_single_before_provider_or_verification(tmp_path, capsys, selected_contract):
+    root = tmp_path / "pair"
+    assert main(["--workdir", str(selected_contract["workdir"]), "--output", str(root), "--mode", "paired",
+                 "--observation-plan", "missing-plan", "--provider-env", "missing-provider"]) == 1
+    assert "authenticated ERM" in capsys.readouterr().err
+    assert not root.exists() and not selected_contract["calls"]
+
+
+@pytest.mark.parametrize("defect", ["provider", "plan", "source"])
+def test_paired_preflight_rejects_invalid_inputs_before_reservation(
+        tmp_path, monkeypatch, capsys, paired_contract, defect):
+    from taosc_llm import runner
+    c = paired_contract
+    if defect == "provider":
+        monkeypatch.setattr(runner, "_provider_preflight", c["preflight"])
+    elif defect == "plan":
+        plan = json.loads(c["plan"].read_text())
+        plan["concrete_source"]["identity_sha256"] = "b" * 64
+        c["plan"].write_text(json.dumps(plan))
+    else:
+        (c["workdir"] / "fixture.orig").write_bytes(b"changed fixture")
+    root = tmp_path / "pair"
+    assert main(c["arguments"] + ["--output", str(root)]) == 1
+    assert not root.exists() and not c["calls"]
+    assert "fixture-only" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("status", ["no_contrastive_pairs", "unsupported-tcg-semantics", "timeout"])

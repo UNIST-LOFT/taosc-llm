@@ -8,6 +8,25 @@ import pytest
 from taosc_llm.runner_options import allocate_run, output_base, parse_args
 
 
+@pytest.mark.parametrize("extra", [
+    ["--concrete-only"], ["--dataset", "dataset"], ["--binradar-run", "old"],
+    ["--replay-socket", "old/replay.sock"], ["--resume", "--output", "old"],
+    ["--stop-after", "warm"], ["--plan-observations"], ["--predicate", "1"],
+])
+def test_paired_requires_fresh_owned_live_evaluation(extra):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--mode", "paired", "--provider-env", "provider.env", "--observation-plan", "plan", *extra])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("missing", ["--provider-env", "--observation-plan"])
+def test_paired_requires_explicit_plan_and_provider(missing):
+    other = "--provider-env" if missing == "--observation-plan" else "--observation-plan"
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--mode", "paired", other, "input"])
+    assert exc.value.code == 2
+
+
 def test_defaults_capture_invocation_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args = parse_args([])
