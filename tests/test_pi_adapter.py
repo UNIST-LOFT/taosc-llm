@@ -86,11 +86,12 @@ globalThis.fetch = async (input, init) => {
   if (url !== 'https://example.invalid/v1/chat/completions') throw Error('unexpected endpoint');
   const body = JSON.parse(init.body);
   if (body.model !== 'offline-exact-model' || body.tool_choice !== undefined) throw Error('wrong model/protocol');
-  if (body.reasoning_effort !== (reasoningEffort ?? undefined)) throw Error('reasoning effort changed or omitted');
   count++;
   const reviewing = JSON.stringify(body.messages.at(-1)).includes('Host review phase:');
+  const expectedEffort = reviewing && reasoningEffort && reasoningEffort !== 'minimal' ? 'low' : reasoningEffort;
+  if (body.reasoning_effort !== (expectedEffort ?? undefined)) throw Error('wrong phase reasoning effort');
   if (!reviewing) synthesisMaxTokens ??= body.max_tokens;
-  if (body.max_tokens !== (reviewing ? Math.min(synthesisMaxTokens, 16384) : synthesisMaxTokens)) {
+  if (body.max_tokens !== (reviewing ? Math.min(synthesisMaxTokens, 32768) : synthesisMaxTokens)) {
     throw Error('wrong synthesis/review HTTP output budget');
   }
   if (reviewing) {
@@ -107,15 +108,17 @@ globalThis.fetch = async (input, init) => {
     const delta = mode === 'feedback-tool' ? {role:'assistant',tool_calls:[{index:0,id:'forbidden',type:'function',
       function:{name:'get_patch_context',arguments:'{}'}}]} : {role:'assistant',content:'# Session review\n\nEvidence was bounded; activation is distinct from outcome.'};
     const longReasoning = mode === 'feedback-long-reasoning';
+    const exhausted = longReasoning && body.max_tokens <= 16384;
+    const used = longReasoning ? Math.min(18000, body.max_tokens) : 7;
     if (longReasoning) {
-      delta.reasoning_content = 'Private review reasoning. '.repeat(2048);
-      if (body.max_tokens < 8192) delete delta.content;
+      delta.reasoning_content = 'Private review reasoning. '.repeat(4096);
+      if (exhausted) delete delta.content;
     }
     const event = {id:'review',object:'chat.completion.chunk',created:1,model:body.model,
       choices:[{index:0,delta,finish_reason:null}]};
     const end = {...event,choices:[{index:0,delta:{},finish_reason:mode === 'feedback-tool' ? 'tool_calls'
-      : longReasoning && body.max_tokens < 8192 ? 'length' : 'stop'}],
-      usage:{prompt_tokens:11,completion_tokens:longReasoning ? 8192 : 7,total_tokens:longReasoning ? 8203 : 18}};
+      : exhausted ? 'length' : 'stop'}],
+      usage:{prompt_tokens:11,completion_tokens:used,total_tokens:11+used}};
     return new Response('data: '+JSON.stringify(event)+'\n\ndata: '+JSON.stringify(end)+'\n\ndata: [DONE]\n\n',
       {headers:{'content-type':'text/event-stream'}});
   }
@@ -172,7 +175,16 @@ globalThis.fetch = async (input, init) => {
     ...(finish ? {usage:{prompt_tokens:11,completion_tokens:7,total_tokens:18}} : {})}) + '\n\n';
   const spacedPredicate = ' \t rax  <=\n 0  ';
   let data;
-  if (mode.startsWith('release-') && !mode.endsWith('-final')) {
+  if (mode === 'misplaced-filter' && count <= 4) {
+    const register = {hit:'any',op:'ne',register:'rdx',value:'2'};
+    const args = {context_id:context,domain:'all',filters:{baseline_outcome:'normal'},register,cursor:null};
+    if (count === 2) args.filters.register = {...register,op:'eq'};
+    if (count === 3) args.register.value = 9223372036854775807;
+    if (count === 4) args.execute = null;
+    data = chunk({role:'assistant',tool_calls:[{index:0,id:'filter-'+count,type:'function',
+      function:{name:'list_cases',arguments:JSON.stringify(args)}}]});
+    data += chunk({},'tool_calls') + 'data: [DONE]\n\n';
+  } else if (mode.startsWith('release-') && !mode.endsWith('-final')) {
     data = chunk({role:'assistant',content:'{malformed'},'stop') + 'data: [DONE]\n\n';
   } else if (mode === 'missing-finish') data = chunk({role:'assistant',content:'incomplete'}) + 'data: [DONE]\n\n';
   else if (mode === 'truncated') data = chunk({role:'assistant',content:'incomplete'},'stop');
@@ -378,14 +390,12 @@ def test_synthesis_exact_whitespace_and_callback_accounting(adapter_context, tmp
 
     def evaluate(dataset, predicate, *, execute, **kwargs):
         if execute:
-            assert exact and predicate == requested
+            assert predicate == (requested if exact else 'rax <= 0')
             raise RuntimeError("offline post-proposal evaluation failure")
         return original_evaluate(dataset, predicate, execute=execute, **kwargs)
 
     monkeypatch.setattr(evaluation, "evaluate_dataset", evaluate)
-    error, message = ((RuntimeError, "post-proposal evaluation failure") if exact
-                      else (ValueError, "exact predicate evaluation"))
-    with pytest.raises(error, match=message):
+    with pytest.raises(RuntimeError, match="post-proposal evaluation failure"):
         asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=1,
                                                 session_feedback=session_feedback))
     record = json.loads((context.run_dir / "run.json").read_text())
@@ -428,6 +438,29 @@ def test_pi_extended_reasoning_effort_is_not_clamped(adapter_context, tmp_path, 
     assert result["request_count"] == 3
     assert context.validate_proposal(result["final_text"])["predicate"] == "rax <= 0"
     assert not (tmp_path / "turn.errors").exists()
+
+
+def test_pi_relocates_only_unambiguous_filters_before_schema_validation(tmp_path):
+    from test_case_discovery import context_for
+    root = os.environ.get('TAOSC_LLM_PI_SDK_ROOT')
+    if not root:
+        pytest.skip('set TAOSC_LLM_PI_SDK_ROOT for offline pinned-SDK tests')
+    context = context_for(tmp_path, count=2)
+    terminal, _ = operation((context, Path(root)), tmp_path, 'misplaced-filter')
+    assert terminal['type'] == 'turn_complete' and terminal['request_count'] == 5
+    frames = [row['frame'] for row in native_records(tmp_path / 'turn.jsonl')]
+    call, = [frame for frame in frames if frame['type'] == 'tool_request']
+    response, = [frame['result'] for frame in frames if frame['type'] == 'tool_result']
+    assert call['arguments'] == {'context_id': context.context_id, 'domain': 'all', 'filters': {
+        'baseline_outcome': 'normal', 'register': {'hit': 'any', 'op': 'ne', 'register': 'rdx', 'value': '2'}}}
+    assert response['ok'] and response['search']['matched'] == 2
+    assert all(row['registers']['match']['register'] == 'rdx' for row in response['non_crash'])
+    messages = [record['message'] for record in native_records(tmp_path / 'turn.pi.jsonl')
+                if record.get('type') == 'message']
+    original = next(block['arguments'] for message in messages if message['role'] == 'assistant'
+                    for block in message['content'] if block['type'] == 'toolCall')
+    assert 'register' in original and 'register' not in original['filters']
+    assert sum(message.get('isError', False) for message in messages) == 3
 
 
 def test_pi_retrieves_high_slot_and_submits_evaluated_expression(tmp_path, monkeypatch):
@@ -850,7 +883,7 @@ def test_feedback_uses_original_session_and_separate_accounting(adapter_context,
     result, _ = operation(adapter_context, tmp_path, "tools", on_complete=host_outcome, max_tokens=max_tokens)
     frames = [record["frame"] for record in native_records(tmp_path / "turn.jsonl")]
     assert next(frame for frame in frames if frame["type"] == "start_turn")["provider"]["max_tokens"] == max_tokens
-    assert next(frame for frame in frames if frame["type"] == "host_outcome")["review_max_tokens"] == min(max_tokens, 16384)
+    assert next(frame for frame in frames if frame["type"] == "host_outcome")["review_max_tokens"] == min(max_tokens, 32768)
     assert result["provider_metadata"]["max_tokens"] == max_tokens
     assert len(callbacks) == 1
     assert result["type"] == "turn_complete" and result["request_count"] == 3
@@ -867,19 +900,25 @@ def test_feedback_uses_original_session_and_separate_accounting(adapter_context,
     assert len([record for record in records if record["type"] == "session"]) == 1
 
 
-def test_review_allows_long_reasoning_before_short_visible_output(adapter_context, tmp_path):
+@pytest.mark.parametrize('max_tokens,effort', [(65536, 'max'), (16384, 'max'), (32768, 'minimal')])
+def test_review_reasoning_budget_and_exhaustion_preserve_synthesis(adapter_context, tmp_path, max_tokens, effort):
     async def finish(proposal):
-        return FinalReview('Host review phase: final result is frozen. At most 600 words and eight bullets; no tools.')
+        return FinalReview('Host review phase: final result is frozen. At most 250 words and four bullets; no tools.')
 
     result, _ = operation(adapter_context, tmp_path, 'feedback-long-reasoning', on_complete=finish,
-                          max_tokens=65536, reasoning_effort='high')
+                          max_tokens=max_tokens, reasoning_effort=effort)
     assert result['type'] == 'turn_complete' and result['request_count'] == 3
     assert result['usage']['totalTokens'] == 54
+    assert result['provider_metadata']['reasoning_effort'] == effort
     review = result['session_feedback']
-    assert review['type'] == 'feedback_complete' and review['tool_calls'] == 0
-    assert review['usage']['output'] == 8192
-    assert review['final_text'].startswith('# Session review')
-    assert len(review['final_text'].split()) <= 600
+    assert review['tool_calls'] == 0 and review['request_count'] == 1 and review['remote_settled']
+    if max_tokens == 16384:
+        assert review['type'] == 'feedback_failed' and review['error_code'] == 'feedback_output_limit'
+        assert review['usage']['output'] == 16384 and 'final_text' not in review
+    else:
+        assert review['type'] == 'feedback_complete' and review['usage']['output'] == 18000
+        assert review['final_text'].startswith('# Session review')
+        assert 'Private review reasoning.' not in review['final_text']
     assert 'Private review reasoning.' in json.dumps(native_records(tmp_path / 'turn.pi.jsonl'))
 
 

@@ -103,7 +103,7 @@ let finished = false;
 let failure;
 let settledEvent = false;
 let finalAssistant;
-let reviewPhase = false;
+let reviewPhase;
 let outcomeWaiter;
 let feedbackRequestId;
 let synthesisRequestCount = 0;
@@ -431,9 +431,37 @@ async function guardedFetch(input, init) {
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
+// Pi validates before execute(). Preserve the native call and the advertised
+// schema; only relocate unambiguous filters, never discard a query constraint.
+function prepareArguments(tool, args) {
+  if (!object(args)) return args;
+  const { properties, required } = tool.parameters;
+  let result = args;
+  for (const key of Object.keys(args)) {
+    if (args[key] === null && Object.hasOwn(properties, key) && !required.includes(key)) {
+      if (result === args) result = { ...args };
+      delete result[key];
+    }
+  }
+  if (tool.name !== 'list_cases') return result;
+  if (Object.hasOwn(result, 'filters') && !object(result.filters)) return result;
+  for (const key of Object.keys(properties.filters.properties)) {
+    if (!Object.hasOwn(result, key)) continue;
+    if (Object.hasOwn(result.filters ?? {}, key)) throw Error('Duplicate list_cases filter; use filters only');
+    result = { ...result, filters: { ...result.filters, [key]: result[key] } };
+    delete result[key];
+  }
+  const value = result.filters?.register?.value;
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    throw Error('Use an exact signed decimal string for filters.register.value');
+  }
+  return result;
+}
+
 function toolBridge(tool) {
   return {
     ...tool, label: tool.name, executionMode: 'sequential',
+    prepareArguments: args => prepareArguments(tool, args),
     async execute(_id, args, signal) {
       if (reviewPhase) { stop('feedback_tool_forbidden'); throw new SafeError('feedback_tool_forbidden'); }
       if (failure || signal?.aborted) throw new SafeError('cancelled');
@@ -511,14 +539,15 @@ async function run(frame, options, keyPromise) {
         }
         modelTurns++;
         insist(model.provider === PROVIDER_ID && model.id === p.model && model.baseUrl === p.base_url, 'model_mismatch');
+        const effort = reviewPhase ? reviewPhase.review_reasoning_effort ?? undefined : reasoningEffort;
         return chat.streamSimple(model, context, { ...opts, env: {}, fetch: guardedFetch,
-          maxTokens: reviewPhase ? Math.min(p.max_tokens, 16384) : p.max_tokens, maxRetries: 0,
-          timeoutMs: p.timeout_seconds * 1000, cacheRetention: 'none', reasoning: reasoningEffort,
+          maxTokens: reviewPhase ? reviewPhase.review_max_tokens : p.max_tokens, maxRetries: 0,
+          timeoutMs: p.timeout_seconds * 1000, cacheRetention: 'none', reasoning: effort,
           onPayload(payload) {
             // Only an explicit provider effort enables the OpenAI reasoning field.
             delete payload.tool_choice;
             if (reviewPhase) delete payload.tools;
-            if (reasoningEffort === undefined) delete payload.reasoning_effort;
+            if (effort === undefined) delete payload.reasoning_effort;
             return payload;
           } });
       },
@@ -574,7 +603,7 @@ async function run(frame, options, keyPromise) {
       const review = await outcome;
       outcomeWaiter = undefined;
       feedbackRequestId = review.request_id;
-      reviewPhase = true;
+      reviewPhase = review;
       if (review.review_prompt !== null) {
         settledEvent = false;
         finalAssistant = undefined;
@@ -585,6 +614,7 @@ async function run(frame, options, keyPromise) {
         insist(!failure, failure);
         insist(settledEvent && remoteSettled() && requests.length === synthesisRequestCount + 1,
           'provider_unsettled');
+        insist(finalAssistant?.stopReason !== 'length', 'feedback_output_limit');
         insist(finalAssistant?.stopReason === 'stop', 'feedback_response_error');
         const markdown = finalAssistant.content.filter(c => c.type === 'text').map(c => c.text).join('');
         insist(text(markdown), 'empty_response');
@@ -638,10 +668,12 @@ function receive(frame, options, keyPromise) {
   }
   insist(frame.run_id === start.run_id);
   if (frame.type === 'host_outcome') {
-    exactKeys(frame, ['protocol_version', 'run_id', 'request_id', 'type', 'review_prompt', 'review_max_tokens']);
+    exactKeys(frame, ['protocol_version', 'run_id', 'request_id', 'type', 'review_prompt', 'review_max_tokens', 'review_reasoning_effort']);
     insist(start.session_feedback && outcomeWaiter && !failure && !usedIds.has(frame.request_id));
     insist(frame.review_prompt === null || (text(frame.review_prompt) && Buffer.byteLength(frame.review_prompt) <= 65536));
-    insist(frame.review_max_tokens === (frame.review_prompt === null ? null : Math.min(start.provider.max_tokens, 16384)));
+    const effort = frame.review_prompt === null ? null : start.provider.reasoning_effort;
+    insist(frame.review_reasoning_effort === (effort === null || effort === 'minimal' ? effort : 'low'));
+    insist(frame.review_max_tokens === (frame.review_prompt === null ? null : Math.min(start.provider.max_tokens, 32768)));
     usedIds.add(frame.request_id);
     outcomeWaiter.resolve(frame);
     // Reject duplicate host outcomes before the awaiting continuation runs.

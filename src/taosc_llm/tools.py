@@ -149,6 +149,17 @@ def _candidate(dataset, expression, *, observation_count):
         raise ToolError("invalid_predicate", "canonical family parser rejected predicate") from error
 
 
+def _model_candidate(context, expression):
+    from .model_policy import check_model_constants
+    projection = context.projection
+    candidate = _candidate(context.dataset, expression,
+                           observation_count=projection['grammar_contract']['observations']['count'])
+    try:
+        check_model_constants(candidate, projection)
+    except ValueError as error:
+        raise ToolError('invalid_predicate', str(error)) from error
+
+
 def _known_result(context, result_id):
     if result_id not in context._results:
         raise ToolError("out_of_scope", "use a returned result_id")
@@ -464,8 +475,7 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             # A rejected expression cannot read evidence, publish a result or
             # execute a target. Successful parsing grants no trust: below we
             # still authenticate the whole dataset and parse its bound family.
-            _candidate(context.dataset, args["predicate"],
-                       observation_count=context.projection['grammar_contract']['observations']['count'])
+            _model_candidate(context, args["predicate"])
         scope = (context.dataset.validation() if operation_check is None
                  else context.dataset.validation(check=operation_check))
         with scope as dataset:
@@ -512,29 +522,52 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
         return {**base, "ok": False, "error": {"code": "backend_error", "message": "prepared dataset query failed"}}
 
 
-def validate_proposal(context: SynthesisContext, value):
+def _proposal_object(value):
     if not isinstance(value, str) or len(value.encode()) > 16384:
         raise ValueError("proposal exceeds size bound")
-    proposal = keys(strict_json(value), {"schema_version", "context_id", "decision", "predicate", "evidence_ids", "assumptions", "reason"})
-    if type(proposal["schema_version"]) is not int or proposal["schema_version"] != 1 or proposal["context_id"] != context.context_id:
-        raise ValueError("invalid proposal identity")
-    if proposal["decision"] == "candidate":
-        _candidate(context.dataset, proposal["predicate"],
-                   observation_count=context.projection['grammar_contract']['observations']['count'])
-        with context.dataset.validation() as dataset:
-            _candidate(dataset, proposal['predicate'],
-                       observation_count=dataset.observation_binding()['count'])
-    elif proposal["decision"] != "abstain" or proposal["predicate"] is not None:
-        raise ValueError("invalid proposal decision")
+    # Only a settled final can reach this boundary. Never search prose for JSON,
+    # guess missing fields, or apply model-specific cleanup to protocol frames.
+    value = value.strip().replace('\r\n', '\n').removesuffix(
+        '\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>').rstrip()
+    if value.startswith('```') and value.endswith('\n```'):
+        header, _, body = value.partition('\n')
+        if header.rstrip().lower() in ('```', '```json'):
+            value = body[:-4]
+    annotations = {'assumptions_note', 'evidence_summary', 'note', 'notes'}
+    proposal = keys(strict_json(value), {"schema_version", "context_id", "decision", "predicate",
+                                        "evidence_ids", "assumptions", "reason"}, annotations)
+    for key in annotations & proposal.keys():
+        annotation = proposal.pop(key)
+        if annotation is not None and not isinstance(annotation, str):
+            raise ValueError('invalid proposal annotation')
     evidence = proposal["evidence_ids"]
     if not isinstance(evidence, list) or len(evidence) > 128 or any(not isinstance(e, str) for e in evidence) or len(set(evidence)) != len(evidence):
         raise ValueError("invalid evidence IDs")
-    for eid in evidence:
-        if eid not in context._results and eid not in context._evidence_ids:
-            context.dataset.case(eid)
     assumptions = proposal["assumptions"]
     if not isinstance(assumptions, list) or len(assumptions) > 16 or any(not isinstance(a, str) or not a.strip() or len(a.encode()) > 512 for a in assumptions):
         raise ValueError("invalid assumptions")
     if not isinstance(proposal["reason"], str) or not proposal["reason"].strip() or len(proposal["reason"].encode()) > 2048:
         raise ValueError("invalid reason")
+    return proposal
+
+
+def validate_proposal(context: SynthesisContext, value):
+    proposal = _proposal_object(value)
+    if type(proposal["schema_version"]) is not int or proposal["schema_version"] != 1 or proposal["context_id"] != context.context_id:
+        raise ValueError("invalid proposal identity")
+
+    def check_citations(dataset):
+        for eid in proposal['evidence_ids']:
+            if eid not in context._results and eid not in context._evidence_ids:
+                dataset.case(eid)
+
+    if proposal["decision"] == "candidate":
+        _model_candidate(context, proposal["predicate"])
+        with context.dataset.validation() as dataset:
+            _candidate(dataset, proposal['predicate'], observation_count=dataset.observation_binding()['count'])
+            check_citations(dataset)
+    elif proposal["decision"] == "abstain" and proposal["predicate"] is None:
+        check_citations(context.dataset)
+    else:
+        raise ValueError("invalid proposal decision")
     return proposal

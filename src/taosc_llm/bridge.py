@@ -23,7 +23,7 @@ from .native import kill_process
 from .provider import ProviderConfig
 
 MAX_FRAME = 4 * 1024 * 1024
-SESSION_REVIEW_MAX_TOKENS = 16384
+SESSION_REVIEW_MAX_TOKENS = 32768
 
 
 def review_max_tokens(provider: ProviderConfig) -> int:
@@ -73,7 +73,8 @@ def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, se
             + ". Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."
             + review + "\nHost proposal contract for THIS round: use this context_id in every tool call. "
             "Copy both fixed fields into your final JSON: " + json.dumps(identity) + ". "
-            "Add exactly five keys: decision, predicate, evidence_ids, assumptions, reason. "
+            "Seven keys TOTAL: schema_version, context_id, decision, predicate, evidence_ids, assumptions, reason. "
+            "Put commentary in assumptions or reason only; stop at the closing brace. "
             "Cite only case_id, result_id or evidence_id values shown by the host; never guess handles "
             "or copy them from a rejected proposal. Use evidence_ids=[] if unsure. "
             "To keep the incumbent, abstain with predicate=null. Resubmitting any previously adjudicated "
@@ -273,8 +274,12 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 prompt = review.prompt if review is not None else None
                 feedback_id = uuid.uuid4().hex
                 try:
+                    # Never introduce a provider effort field if synthesis omitted it.
+                    effort = provider.reasoning_effort if prompt is not None else None
+                    if effort not in (None, 'minimal'):
+                        effort = 'low'
                     await send({**envelope, "type": "host_outcome", "request_id": feedback_id,
-                                "review_prompt": prompt,
+                                "review_prompt": prompt, "review_reasoning_effort": effort,
                                 "review_max_tokens": review_max_tokens(provider) if prompt is not None else None})
                     assert process.stdout is not None
                     frame = receive(await asyncio.wait_for(process.stdout.readline(), provider.timeout_seconds + 20))

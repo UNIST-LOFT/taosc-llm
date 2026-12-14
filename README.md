@@ -269,6 +269,19 @@ uv run --project utils/taosc-llm taosc-llm \
   - `ERM generic`: signed 64-bit register/observation expressions (`oN`, `valid(oN)`, `&&`/`||` short-circuit); **nonzero triggers the repair jump**.
   - `ERM CWE-805`: closed safe-clamp grammar over registers, stack cells and bound observations. Size checks use `<` or `<=` against the whole clamp length, not the space remaining from a pointer. `<=` accepts an exact fit only on a nonempty clamp. Guard unsigned observation comparisons with `valid(oN) && ...` or `!valid(oN) || ...` and short-circuit logic; evaluating an unavailable slot traps.
 
+**LLM proposals.** Use the seven requested fields and copy the checked guard. The host
+accepts an unambiguous JSON wrapper or non-operative notes, not a different guard,
+stale identity or invented citation. `address_like_operands` flags possible pointers
+from the plan and inline examples. Model tools and final proposals reject suspected
+absolute address cutoffs; use supported relations or object bounds instead. This
+heuristic is not a type guarantee and does not change the manual grammar.
+
+`--session-feedback` asks for one short, tool-free critique (250 words/four bullets)
+after the verdict is frozen. The response budget includes reasoning and is capped at
+`min(max_tokens, 32768)`; explicit reasoning effort above `low` is reduced for this
+review only. Unset stays unset. `feedback_output_limit` means the response was
+truncated; no partial review is saved as Markdown or used to change the candidate.
+
 ### Results and artifacts
 
 A completed run directory typically contains:

@@ -198,12 +198,15 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                         for domain, target in targets.items() if target is not None},
             "function_replay_configured": replay_socket is not None,
         }
+        from .model_policy import address_like_operands
+        projection['address_like_operands'] = address_like_operands(projection)
         resources = files("taosc_llm")
         audit = {"dataset_id": validated.dataset_id,
                  "artifact_hashes": {name: record["sha256"] for name, record in validated.manifest["artifacts"].items()},
                  "implementation_hashes": {name: digest(resources.joinpath(name).read_bytes()) for name in
                      ("context.py", "tools.py", "analysis.py", "evidence.py", "presentation.py", "poc.py",
-                      "cases.py", "prompts/system.txt", "family.py")}}
+                      "cases.py", "prompts/system.txt", "family.py", "model_policy.py",
+                      "no_llm/observation_atoms.py", "bridge.py", "pi/adapter.mjs", "synthesis.py")}}
     context = SynthesisContext(dataset, identity, run_dir, workers, canonical(projection),
                                canonical(feedback or []), replay_socket, cache_dir,
                                _references=dict(references or {}), _poc=poc, _audit=audit)

@@ -197,6 +197,32 @@ def test_invalid_predicate_fails_before_dataset_io_but_valid_predicate_authentic
     assert set(context._evidence_ids) == before_evidence
 
 
+def test_sampled_pointer_discourages_low_address_split_without_changing_captures(tmp_path):
+    dataset = make_dataset(tmp_path / 'dataset', concrete_run=None)
+    capture = dataset.root / 'state.brch'
+    raw = bytearray(capture.read_bytes())
+    registers = [0] * 16
+    registers[predicates.REGISTER_TO_VAR['rdi']] = 8835212096
+    predicates.CACHED_SNAPSHOT_REGS.pack_into(raw, predicates.CACHED_SNAPSHOT_HEADER.size, *registers)
+    capture.write_bytes(raw)
+    cases = dataset.cases()
+    for case in cases:
+        case['capture'].update(sha256=digest(raw), outcome={'outcome': 'normal'})
+    inventory = b''.join(canonical(case) + b'\n' for case in cases)
+    (dataset.root / 'cases.jsonl').write_bytes(inventory)
+    manifest = dataset.manifest
+    manifest['cases']['sha256'] = digest(inventory)
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    context = prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'run')
+    example = context.projection['examples']['non_crash'][0]
+    assert example['registers']['hits'][0]['registers']['rdi'] == '8835212096'
+    assert 'rdi' in context.projection['address_like_operands']
+    assert query(context, 'evaluate_predicate', predicate='rdi < 4194304')['error']['code'] == 'invalid_predicate'
+    assert query(context, 'evaluate_predicate', predicate='rdi == 0')['ok']
+
+
 def test_parallel_tool_evaluation_does_not_share_validation_scope(context, monkeypatch):
     original = context.dataset
     validation = type(original).validation
@@ -357,6 +383,49 @@ def test_exact_json_and_result_evidence(context):
             context.validate_proposal(value)
 
 
+def test_model_only_annotations_and_wrappers_cannot_change_proposal(context):
+    expected = json.loads(proposal(context))
+    suffix = '\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+    decorated = proposal(context, assumptions_note=None, evidence_summary='Only commentary.')
+    for text in (decorated, decorated + suffix, '```json\r\n' + decorated + '\r\n```',
+                 '```\n' + decorated + '\n```'):
+        assert context.validate_proposal(text) == expected
+    for text in (decorated + suffix + ' trailing', decorated + '\n' + decorated,
+                 '```json\n' + decorated + '\n```\n' + decorated, decorated + '\n</｜DSML｜ calls>',
+                 proposal(context, notes={'predicate': '0'}), proposal(context, evidence_summary='x' * 16384),
+                 proposal(context, note=None, decision='abstain'), proposal(context, notes='ok', context_id='stale'),
+                 proposal(context, notes='ok', evidence_ids=['r999']), proposal(context, execute=None),
+                 proposal(context, assumptions_note=None)[:-1] + ',"assumptions_note":null}'):
+        with pytest.raises(ValueError):
+            context.validate_proposal(text)
+
+
+@pytest.mark.parametrize('expression', [
+    'rdi > 140737488355328 || rdi < 8600000000', '8835212096 == rdi',
+    'rdi < (8600 * 1000000)', 'rdi - 8600000000 < 0', 'rsp == 4194304',
+    '0 && (rax > 274890588832)', 'rax == 140737488355327',
+])
+def test_layout_cuts_rejected_before_model_execution_and_final(context, expression):
+    from taosc_llm.family import parse_candidate
+    # Model guidance is not a grammar change for manual/offline consumers.
+    assert parse_candidate('ERM generic', expression).expression == expression
+    for name in ('evaluate_predicate', 'test_candidate'):
+        response = query(context, name, predicate=expression)
+        assert response['error']['code'] == 'invalid_predicate'
+        assert 'address-like' in response['error']['message']
+    assert not context._results
+    with pytest.raises(ValueError, match='address-like'):
+        context.validate_proposal(proposal(context, predicate=expression))
+
+
+@pytest.mark.parametrize('expression', ['rsp == 0', 'rbp < 4096', 'rax < 4294967296',
+                                        'rax == max64', '(rax & 8589934592) != 0',
+                                        'rsp == rax', '0 && (rax > (1 / 0))'])
+def test_portable_relations_masks_and_scalar_limits_are_not_address_cuts(context, expression):
+    assert query(context, 'evaluate_predicate', predicate=expression)['ok']
+    assert context.validate_proposal(proposal(context, predicate=expression))['predicate'] == expression
+
+
 def _observation_cache_bytes():
     """Inert E9 layout: one relative, read/execute RESERVE page with one probe."""
     from binradar import binradar_setup as e9
@@ -373,7 +442,7 @@ def _observation_cache_bytes():
 
 
 def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False, alloc_sites=False,
-                        clamps=None, stack=b''):
+                        clamps=None, stack=b'', typed_slots=False):
     """Authenticated schema-3/BRCH-v3 evidence; no native/provider execution."""
     import struct
     family = 'ERM generic' if clamps is None else 'ERM CWE-805'
@@ -386,6 +455,10 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
     slots[0].update(label='/private/labels.c', root={'kind': 'global', 'rva': '0xabcdef00'},
                     evidence={'path': '/private/evidence', 'address': '0xdeadbeef', 'sha256': 'c' * 64})
     slots[1].update(label='a' * 64, slice_role='/private/untrusted-role', semantic_kind='/private/type')
+    if typed_slots:
+        slots[58]['semantic_kind'] = 'pointer'
+        slots[59]['semantic_kind'] = 'size_or_index'
+        slots[60]['semantic_kind'] = 'enum_or_flags'
     slots[61].update(label='captured_length', nullable_observed=False)
     slots[62]['nullable_observed'] = True
     if alloc_sites:
@@ -446,6 +519,22 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
     manifest['dataset_id'] = digest(canonical(manifest))
     (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
     return prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'run')
+
+
+@pytest.mark.parametrize('cwe', [False, True])
+def test_slot_portability_uses_semantics_without_banning_scalar_cuts(tmp_path, monkeypatch, cwe):
+    clamps = [[(0, 0)] * 256] * 4 if cwe else None
+    context = observation_context(tmp_path, monkeypatch, clamps=clamps, typed_slots=True)
+    for expression in ('valid(o58) && o58 == 4194304', 'valid(o61) && o61 < 8600000000'):
+        assert query(context, 'evaluate_predicate', predicate=expression)['error']['code'] == 'invalid_predicate'
+        with pytest.raises(ValueError, match='address-like'):
+            context.validate_proposal(proposal(context, predicate=expression))
+    for expression in ('valid(o58) && o58 != 0', 'valid(o59) && o59 >= 8600000000',
+                       'valid(o60) && o60 == 8589934592', 'valid(o61) && o61 > 724',
+                       'valid(o58) && (o58 >= i->begin && o58 < i->end)' if cwe else 'o58 == rdi'):
+        result = query(context, 'evaluate_predicate', predicate=expression)
+        assert result['ok'], result
+        assert context.validate_proposal(proposal(context, predicate=expression))['predicate'] == expression
 
 
 def test_static_alloc_anchors_are_distinct_frozen_analysis_query_addresses(tmp_path, monkeypatch):

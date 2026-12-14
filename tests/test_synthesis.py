@@ -95,6 +95,30 @@ def test_exact_candidate_must_have_been_evaluated(tmp_path, monkeypatch):
     assert result["verified"] is False
 
 
+def test_settled_decorated_final_still_requires_a_checked_guard_and_host_evaluation(tmp_path, monkeypatch):
+    context = prepare_context(make_dataset(tmp_path / 'dataset'), run_dir=tmp_path / 'result')
+    provider = ProviderConfig(api_key='offline-only', base_url='https://example.invalid/v1', model='offline')
+    monkeypatch.setattr(synthesis, 'adapter_command', lambda _: ['not-executed'])
+
+    async def model(current, *args):
+        first = not json.loads(current._feedback)
+        expression = 'rdi < 8600000000' if first else '(rax < 0)'
+        final = proposal(current, predicate=expression, assumptions_note=None, evidence_summary='diagnostic only')
+        final += '\n</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+        return terminal(current, final, [expression] if first else ['rax<0'])
+
+    monkeypatch.setattr(synthesis, '_model_round', model)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
+    first, last = result['rounds']
+    assert first['status'] == 'parse_rejected' and 'address-like' in first['reason']
+    assert 'evaluation' not in first and 'evaluation' in last
+    assert result['selected_round'] == 2 and result['candidate']['predicate'] == '(rax < 0)'
+    assert result['verified'] is False and result['binradar_verification'] == 'not_run'
+    assert 'assumptions_note' not in last['proposal'] and 'evidence_summary' not in last['proposal']
+    assert last['final_text'] == (context.run_dir / 'trials/2/final.txt').read_text()
+    assert 'assumptions_note' in last['final_text'] and last['final_text'].endswith('</｜DSML｜ calls>')
+
+
 def test_parser_feedback_does_not_mask_real_build_failure(tmp_path, monkeypatch):
     context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "runs")
     provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
@@ -311,8 +335,8 @@ def test_feedback_follows_final_host_outcome_only(tmp_path, monkeypatch, outcome
                 assert reviewed['objective'] == reviewed['feedback']['objective']
                 assert reviewed['objective']['candidate_known'] == (outcome == 'not_rejected')
                 assert reviewed['objective']['candidate_target_crashes'] == 0
-            assert '16384 combined reasoning/output tokens' in prompt
-            assert '600 words and eight bullets' in prompt
+            assert '32768 combined reasoning/output tokens' in prompt
+            assert '250 words and four bullets' in prompt
             assert "private-host-path" not in prompt
             assert "raw-provider-secret" not in prompt
             response["session_feedback"] = {"type": "feedback_complete", "final_text": "# Review\nBounded evidence.",
@@ -648,7 +672,7 @@ def test_duplicate_requires_fresh_exact_check_and_does_not_replay_unknowns(tmp_p
             assert "context_id" not in previous["proposal"]
             assert previous["incumbent"]["result_id"] in current._results
         response = terminal(current, proposal(current, predicate=predicate),
-                            [predicate] if checked or not reviews else ["rax < 0"])
+                            ["rax < 0"] if checked or not reviews else ["rax <= 0"])
         review = await on_complete(response)
         reviews.append(None if review is None else json.loads(review.prompt[review.prompt.index('{'):]))
         return response
