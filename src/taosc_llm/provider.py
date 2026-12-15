@@ -15,7 +15,7 @@ class ProviderConfigError(ValueError):
 class ProviderConfig:
     api_key: str = field(repr=False)
     base_url: str = "https://ollama.com/v1"
-    model: str = "deepseek-v4.1-flash:1017"
+    model: str = field(kw_only=True)
     context_window: int = 400000
     max_tokens: int = 100000
     timeout_seconds: int = 3600
@@ -39,11 +39,8 @@ class ProviderConfig:
         hostname = urlsplit(self.base_url).hostname
         assert hostname is not None
         hostname = hostname.rstrip(".").lower()
-        if hostname == "ollama.com" or hostname.endswith(".ollama.com"):
-            if self.base_url != "https://ollama.com/v1":
-                raise ProviderConfigError("unsupported base_url")
-            if self.model != "deepseek-v4.1-flash:1017":
-                raise ProviderConfigError("unsupported model")
+        if (hostname == "ollama.com" or hostname.endswith(".ollama.com")) and self.base_url != "https://ollama.com/v1":
+            raise ProviderConfigError("unsupported base_url")
 
     def public_dict(self) -> dict:
         """Client bounds are not assertions about provider capabilities."""
@@ -91,8 +88,8 @@ def load_provider(path: Path, *, base_url=None, model=None) -> ProviderConfig:
     """Load only the selected file; CLI nonsecret overrides take precedence.
 
     TAOSC_LLM_PROFILE defaults to ollama-dev. Explicit openai-compatible admits
-    another HTTPS endpoint/model; it never relaxes Ollama routing policy.
-    Profile is loader policy only and is not forwarded to the adapter.
+    another HTTPS endpoint; it never relaxes Ollama routing policy.
+    Both profiles pass the selected model ID through unchanged.
 
     Syntax: blank lines, full-line comments, and KEY=value assignments. A pair
     of matching quotes is removed literally; interpolation/escapes/export and
@@ -142,8 +139,7 @@ def load_provider(path: Path, *, base_url=None, model=None) -> ProviderConfig:
     if profile not in ("ollama-dev", "openai-compatible"):
         raise ProviderConfigError("unsupported profile")
     config = ProviderConfig(**values)
-    # Default profile never silently routes to a different provider. Known
-    # Ollama endpoint/model invariants also hold for direct API construction.
+    # The default profile never silently routes to a different provider.
     if profile == "ollama-dev" and config.base_url != "https://ollama.com/v1":
         raise ProviderConfigError("unsupported base_url")
     return config

@@ -83,9 +83,9 @@ if (mode === 'write-failure') {
 }
 globalThis.fetch = async (input, init) => {
   const url = input instanceof Request ? input.url : String(input);
-  if (url !== 'https://example.invalid/v1/chat/completions') throw Error('unexpected endpoint');
+  if (url !== __ENDPOINT__) throw Error('unexpected endpoint');
   const body = JSON.parse(init.body);
-  if (body.model !== 'offline-exact-model' || body.tool_choice !== undefined) throw Error('wrong model/protocol');
+  if (body.model !== __MODEL__ || body.tool_choice !== undefined) throw Error('wrong model/protocol');
   count++;
   const reviewing = JSON.stringify(body.messages.at(-1)).includes('Host review phase:');
   const expectedEffort = reviewing && reasoningEffort && reasoningEffort !== 'minimal' ? 'low' : reasoningEffort;
@@ -280,14 +280,22 @@ def adapter_context(tmp_path):
     return prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "run"), Path(root)
 
 
+def provider_script(mode, *, base_url="https://example.invalid/v1", model="offline-exact-model",
+                    stream_end="eof", reasoning_effort=None, session_path=None):
+    return (PRELOAD.replace("__MODE__", json.dumps(mode))
+            .replace("__ENDPOINT__", json.dumps(base_url + "/chat/completions"))
+            .replace("__MODEL__", json.dumps(model))
+            .replace("__STREAM_END__", json.dumps(stream_end))
+            .replace("__REASONING_EFFORT__", json.dumps(reasoning_effort))
+            .replace("__SESSION_PATH__", json.dumps(str(session_path) if session_path else None)))
+
+
 def offline_adapter(root, tmp_path, mode, *, session_path=None,
                     api_key="offline-secret-for-transport", stream_end="eof", reasoning_effort=None,
                     timeout_seconds=30, max_tokens=65536):
     preload = tmp_path / "provider.mjs"
-    preload.write_text(PRELOAD.replace("__MODE__", json.dumps(mode))
-                       .replace("__STREAM_END__", json.dumps(stream_end))
-                       .replace("__REASONING_EFFORT__", json.dumps(reasoning_effort))
-                       .replace("__SESSION_PATH__", json.dumps(str(session_path) if session_path else None)))
+    preload.write_text(provider_script(mode, stream_end=stream_end, reasoning_effort=reasoning_effort,
+                                       session_path=session_path))
     command = adapter_command(root)
     command[1:1] = ["--import", str(preload)]
     provider = ProviderConfig(api_key=api_key, base_url="https://example.invalid/v1",
@@ -413,6 +421,24 @@ def test_synthesis_exact_whitespace_and_callback_accounting(adapter_context, tmp
     assert not any(frame["type"] == "host_outcome" for frame in frames)
     if session_feedback:
         assert frames[-1]["type"] == "turn_failed" and frames[-1]["error_code"] == "cancelled"
+
+
+@pytest.mark.parametrize("model", ["Lab/Model-X:1214", "Other:cloud"])
+def test_ollama_sends_exact_model_from_provider_file(adapter_context, tmp_path, model):
+    from taosc_llm.provider import load_provider
+
+    context, root = adapter_context
+    base_url = "https://ollama.com/v1"
+    path = tmp_path / ".env"
+    path.write_text(f'OPENAI_API_KEY=offline-only\nOPENAI_BASE_URL={base_url}\nOPENAI_MODEL="{model}"\n')
+    preload = tmp_path / "provider.mjs"
+    preload.write_text(provider_script("abstain", base_url=base_url, model=model))
+    command = adapter_command(root)
+    command[1:1] = ["--import", str(preload)]
+    result = asyncio.run(run_adapter(context, load_provider(path), command, "offline", tmp_path / "turn.jsonl"))
+    assert result["type"] == "turn_complete", result
+    assert result["request_count"] == 1
+    assert result["provider_metadata"]["model"] == model
 
 
 @pytest.mark.parametrize("stream_end", ["eof", "pending"])
@@ -790,9 +816,7 @@ def test_synthesis_processes_ignore_legacy_global_state(adapter_context, tmp_pat
     await new Promise(resolve => setTimeout(resolve, 10));
   }
 '''.replace("__RENDEZVOUS__", json.dumps(str(rendezvous)))
-    preload.write_text(PRELOAD.replace("__MODE__", '"abstain"')
-                       .replace("__STREAM_END__", '"pending"')
-                       .replace("__REASONING_EFFORT__", "null")
+    preload.write_text(provider_script("abstain", stream_end="pending")
                        .replace("  count++;", "  count++;" + barrier))
     provider_file = tmp_path / "offline-provider.conf"
     provider_file.write_text('TAOSC_LLM_PROFILE=openai-compatible\n'
@@ -1086,15 +1110,8 @@ def test_host_cancellation_stops_tool_work_before_adapter_disposal(adapter_conte
 
     monkeypatch.setattr(type(context), "call_tool", host_work)
     journal = tmp_path / "turn.jsonl"
-    preload = tmp_path / "provider.mjs"
-    preload.write_text(PRELOAD.replace("__MODE__", json.dumps("tools"))
-                       .replace("__STREAM_END__", json.dumps("eof"))
-                       .replace("__REASONING_EFFORT__", "null")
-                       .replace("__SESSION_PATH__", json.dumps(str(journal.with_suffix(".pi.jsonl")))))
-    command = adapter_command(root)
-    command[1:1] = ["--import", str(preload)]
-    provider = ProviderConfig(api_key="offline-secret", base_url="https://example.invalid/v1",
-                              model="offline-exact-model", timeout_seconds=30)
+    command, provider = offline_adapter(root, tmp_path, "tools", api_key="offline-secret",
+                                        session_path=journal.with_suffix(".pi.jsonl"))
 
     async def cancel_active_tool():
         task = asyncio.create_task(run_adapter(context, provider, command, "offline", journal))

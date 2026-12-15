@@ -12,13 +12,14 @@ from taosc_llm.provider import (
 from binradar.native_exec import native_environment
 
 SECRET = "offline-test-secret-never-real"
+MODEL = "Lab/Model-X:1214"
 
 
-def provider_file(tmp_path, extra=""):
+def provider_file(tmp_path, extra="", *, model=MODEL):
     path = tmp_path / "explicit-provider.conf"
     path.write_text(f'OPENAI_API_KEY="{SECRET}"\n'
                     "OPENAI_BASE_URL=https://ollama.com/v1\n"
-                    "OPENAI_MODEL=deepseek-v4.1-flash:1017\n" + extra)
+                    f"OPENAI_MODEL={model}\n" + extra)
     return path
 
 
@@ -29,7 +30,7 @@ def test_explicit_loading_ignores_ambient_and_redacts(tmp_path, monkeypatch):
     config = load_provider(provider_file(tmp_path))
     assert config.api_key == SECRET
     assert config.reasoning_effort is None
-    assert config.model == "deepseek-v4.1-flash:1017"
+    assert config.model == MODEL
     assert SECRET not in repr(config)
     assert SECRET not in json.dumps(config.public_dict())
     with pytest.raises(FrozenInstanceError):
@@ -53,7 +54,7 @@ def test_nonsecret_override_precedence(tmp_path):
     assert config.model == "explicit-opaque-model:revision"
     original = load_provider(path)
     assert original.base_url == "https://ollama.com/v1"
-    assert original.model == "deepseek-v4.1-flash:1017"
+    assert original.model == MODEL
 
 
 @pytest.mark.parametrize("extra", [
@@ -84,7 +85,7 @@ def test_placeholders_and_shell_substitutions_rejected(tmp_path, value):
 @pytest.mark.parametrize("overrides", [
     {"base_url": "https://openai.com/v1"},
     {"base_url": "https://ollama.com/v1/"},
-    {"model": "deepseek-v4.1-flash:cloud"},
+    {"model": "${OPENAI_MODEL}"},
     {"base_url": True}, {"model": ""},
 ])
 def test_unsupported_routing_and_invalid_overrides(tmp_path, overrides):
@@ -101,7 +102,7 @@ def test_unsupported_routing_and_invalid_overrides(tmp_path, overrides):
 ])
 def test_direct_api_rejects_invalid_operation_bounds(name, value):
     with pytest.raises(ProviderConfigError):
-        ProviderConfig(api_key=SECRET, **{name: value})
+        ProviderConfig(api_key=SECRET, model=MODEL, **{name: value})
 
 
 @pytest.mark.parametrize("output_tokens", [64000, 64001])
@@ -116,11 +117,14 @@ def test_output_budget_respects_explicit_context(tmp_path, output_tokens):
         assert config.max_tokens == config.context_window == 64000
 
 
-def test_no_ambient_fallback_for_missing_credentials(tmp_path, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", SECRET)
+@pytest.mark.parametrize("field", ["api_key", "model"])
+def test_no_ambient_fallback_for_missing_fields(tmp_path, monkeypatch, field):
+    key = f"OPENAI_{field.upper()}"
+    monkeypatch.setenv(key, "ambient-value")
     path = provider_file(tmp_path)
-    path.write_text("OPENAI_BASE_URL=https://ollama.com/v1\nOPENAI_MODEL=deepseek-v4.1-flash:1017\n")
-    with pytest.raises(ProviderConfigError, match="missing api_key"):
+    path.write_text("".join(line for line in path.read_text().splitlines(keepends=True)
+                            if not line.startswith(key + "=")))
+    with pytest.raises(ProviderConfigError, match=f"^missing {field}$"):
         load_provider(path)
 
 
@@ -139,9 +143,8 @@ def test_native_environment_is_nonsecret_allowlist(monkeypatch):
 
 
 def test_explicit_generic_profile_admits_custom_model(tmp_path):
-    path = provider_file(tmp_path, "TAOSC_LLM_PROFILE=openai-compatible\n")
-    path.write_text(path.read_text().replace("https://ollama.com/v1", "https://provider.example/api/v1")
-                    .replace("deepseek-v4.1-flash:1017", "explicit-opaque-model:revision"))
+    path = provider_file(tmp_path, "TAOSC_LLM_PROFILE=openai-compatible\n", model="explicit-opaque-model:revision")
+    path.write_text(path.read_text().replace("https://ollama.com/v1", "https://provider.example/api/v1"))
     loaded = load_provider(path)
     assert loaded.base_url == "https://provider.example/api/v1"
     assert loaded.model == "explicit-opaque-model:revision"
@@ -156,7 +159,7 @@ def test_unknown_and_duplicate_profiles_fail_closed(tmp_path, extra):
 
 def test_explicit_dev_profile_preserves_exact_route(tmp_path):
     path = provider_file(tmp_path, "TAOSC_LLM_PROFILE=ollama-dev\n")
-    assert load_provider(path).model == "deepseek-v4.1-flash:1017"
+    assert load_provider(path).model == MODEL
     with pytest.raises(ProviderConfigError):
         load_provider(path, base_url="https://provider.example/v1")
 
@@ -177,23 +180,20 @@ def test_generic_profile_rejects_unsafe_urls(tmp_path, endpoint):
     assert str(error.value) == "invalid base_url"
 
 
-@pytest.mark.parametrize("overrides", [
-    {"model": "substitute-model"},
-    {"base_url": "https://OLLAMA.COM/v1"},
-    {"base_url": "https://ollama.com./v1"},
-    {"base_url": "https://ollama.com:443/v1"},
-    {"base_url": "https://ollama.com/different-path"},
+@pytest.mark.parametrize("profile", ["ollama-dev", "openai-compatible"])
+def test_ollama_model_tags_are_literal(tmp_path, profile):
+    path = provider_file(tmp_path, f"TAOSC_LLM_PROFILE={profile}\n", model="Other:cloud")
+    assert load_provider(path).model == "Other:cloud"
+    assert load_provider(path, model=MODEL).model == MODEL
+
+
+@pytest.mark.parametrize("endpoint", [
+    "https://OLLAMA.COM/v1", "https://ollama.com./v1", "https://ollama.com:443/v1",
+    "https://ollama.com/different-path", "https://subdomain.ollama.com/v1",
 ])
-def test_generic_profile_cannot_bypass_known_ollama_account_policy(tmp_path, overrides):
+def test_ollama_endpoint_stays_exact_for_generic_profile_and_direct_api(tmp_path, endpoint):
     path = provider_file(tmp_path, "TAOSC_LLM_PROFILE=openai-compatible\n")
-    with pytest.raises(ProviderConfigError):
-        load_provider(path, **overrides)
-
-
-@pytest.mark.parametrize("overrides", [
-    {"model": "substitute-model"},
-    {"base_url": "https://subdomain.ollama.com/v1"},
-])
-def test_direct_api_cannot_bypass_known_account_policy(overrides):
-    with pytest.raises(ProviderConfigError):
-        ProviderConfig(api_key=SECRET, **overrides)
+    with pytest.raises(ProviderConfigError, match="^unsupported base_url$"):
+        load_provider(path, base_url=endpoint)
+    with pytest.raises(ProviderConfigError, match="^unsupported base_url$"):
+        ProviderConfig(api_key=SECRET, model=MODEL, base_url=endpoint)

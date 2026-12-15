@@ -29,7 +29,7 @@ uv run --project utils/taosc-llm taosc-llm-run --help
   ```sh
   npm --prefix utils/taosc-llm/thirdparty/pi ci --ignore-scripts --no-audit --no-fund
   ```
-- **Provider credentials**: create a private `provider.env` file (see [`.env.example`](.env.example)) and pass it explicitly via `--provider-env /abs/path/to/provider.env` (never discovered from `$HOME`). Optionally add `TAOSC_LLM_REASONING_EFFORT=high`.
+- **Provider credentials**: create a private `provider.env` file (see [`.env.example`](.env.example)) and pass it explicitly via `--provider-env /abs/path/to/provider.env` (never discovered from `$HOME`). Set `OPENAI_MODEL` to the exact provider model ID, including any tag. `llm` and `paired` send it unchanged, with no default or fallback. Only the direct `taosc-llm --model` option overrides it. Optionally add `TAOSC_LLM_REASONING_EFFORT=high`.
 - **REA / Ghidra static views** (optional; `no-llm` skips REA automatically):
   ```sh
   guix build -f utils/taosc-llm/static-runtime.scm

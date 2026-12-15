@@ -326,7 +326,7 @@ def test_missing_sdk_fails_before_producers(tmp_path, monkeypatch, capsys):
     directory, workdir = subject(tmp_path)
     provider = tmp_path / "provider.env"
     provider.write_text("OPENAI_API_KEY=fixture-secret\nOPENAI_BASE_URL=https://ollama.com/v1\n"
-                        "OPENAI_MODEL=deepseek-v4.1-flash:1017\n")
+                        "OPENAI_MODEL=fixture-model:1214\n")
     monkeypatch.delenv("TAOSC_LLM_PI_SDK_ROOT", raising=False)
     output = tmp_path / "result"
     assert main(arguments(directory, workdir, output) + [

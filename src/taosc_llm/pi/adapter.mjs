@@ -296,7 +296,7 @@ function validateStart(frame) {
   insist(base.protocol === 'https:' && base.hostname && !base.username && !base.password && !base.search && !base.hash, 'configuration_error');
   const hostname = base.hostname.replace(/\.$/, '');
   if (hostname === 'ollama.com' || hostname.endsWith('.ollama.com')) {
-    insist(p.base_url === 'https://ollama.com/v1' && p.model === 'deepseek-v4.1-flash:1017', 'configuration_error');
+    insist(p.base_url === 'https://ollama.com/v1', 'configuration_error');
   }
   chatEndpoint = new URL(base.href.replace(/\/$/, '') + '/chat/completions').href;
   insist([p.context_window, p.max_tokens, p.max_turns, p.max_tool_calls].every(positive) && Number.isFinite(p.timeout_seconds) && p.timeout_seconds > 0 && p.timeout_seconds * 1000 <= 2147483647, 'configuration_error');
