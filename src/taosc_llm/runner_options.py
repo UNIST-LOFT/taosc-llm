@@ -78,7 +78,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     parser.add_argument("--mode", choices=("no-llm", "manual", "llm", "paired"), default="no-llm",
                         help="paired: run no-llm then llm on one live selected-ERM producer; "
-                             "requires --observation-plan and --provider-env")
+                             "requires --observation-plan or --prepared-run, and --provider-env")
     parser.add_argument("--subject", type=Path)
     parser.add_argument("--workdir", type=Path)
     path_options = {
@@ -96,11 +96,14 @@ def parse_args(argv=None) -> argparse.Namespace:
                               help="run the offline planner on the selected ERM's concrete corpus before building its cache")
     observations.add_argument("--observation-plan", type=Path,
                               help="use an explicit planner output bound to the selected ERM and its concrete producer")
+    observations.add_argument("--prepared-run", type=Path,
+                              help="reuse the plan and cached build from a completed --stop-after preparation run")
     parser.add_argument("--observation-timeout", type=_observation_seconds,
                         help="total generated planner invocation seconds, positive finite <=3600 (default 1800)")
     parser.add_argument("--observation-fault-reference", type=_fault_reference,
                         help="explicit native fault PC for generated plans; default: selected concrete target PC")
-    parser.add_argument("--stop-after", choices=("observations", "generation", "dataset", "warm", "synthesis"), default="synthesis")
+    parser.add_argument("--stop-after", choices=("observations", "preparation", "generation", "dataset", "warm", "synthesis"),
+                        default="synthesis", help="observations: plan only; preparation: plan and freeze the neutral build")
     parser.add_argument("--run-prefix", type=_prefix,
                         help="default taosc-llm-no-llm-out (no-llm), taosc-llm-paired (paired), otherwise taosc-llm-out")
     parser.add_argument("--run-id", type=_run_id,
@@ -145,13 +148,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     search_names += ("search_policy", "partial_stall_evaluations", "objective_stall_evaluations")
     args = parser.parse_args(argv)
 
-    if args.stop_after == "observations":
-        if args.observation_plan is not None:
-            parser.error("--stop-after observations generates a new plan; omit --observation-plan")
+    if args.stop_after in ("observations", "preparation"):
+        if args.observation_plan is not None or args.prepared_run is not None:
+            parser.error(f"--stop-after {args.stop_after} generates a new plan; omit --observation-plan and --prepared-run")
         args.plan_observations = True
+    if args.prepared_run is not None:
+        args.prepared_run = _absolute(args.prepared_run, Path.cwd())
+        args.observation_plan = args.prepared_run / "observation-analysis" / "observation-plan.json"
     if not args.plan_observations and (args.observation_timeout is not None or args.observation_fault_reference is not None):
         parser.error("--observation-timeout and --observation-fault-reference require generated planning "
-                     "(--plan-observations or --stop-after observations)")
+                     "(--plan-observations or --stop-after observations/preparation)")
     if args.observation_timeout is None:
         args.observation_timeout = 1800.0
     observation_workflow = args.plan_observations or args.observation_plan is not None
@@ -174,7 +180,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--predicate requires --mode manual")
     if args.mode == "paired":
         if args.observation_plan is None or args.provider_env is None:
-            parser.error("--mode paired requires --observation-plan and explicit --provider-env")
+            parser.error("--mode paired requires --observation-plan or --prepared-run and explicit --provider-env")
         if args.stop_after != "synthesis" or args.concrete_only:
             parser.error("--mode paired requires synthesis with owned mutation generation")
     if args.mode not in ("llm", "paired") and any((args.provider_env is not None, args.pi_sdk_root is not None,
@@ -188,8 +194,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--execution-workers must be between 1 and 32")
     if args.generation_timeout < 0:
         parser.error("--generation-timeout must be nonnegative whole seconds")
-    if args.stop_after == "observations" and (args.forkserver_child_timeout is not None or args.binradar_representative_budget is not None):
-        parser.error("--stop-after observations does not launch a forkserver")
+    if args.stop_after in ("observations", "preparation") and (
+            args.forkserver_child_timeout is not None or args.binradar_representative_budget is not None):
+        parser.error(f"--stop-after {args.stop_after} does not launch a forkserver")
     if args.binradar_representative_budget is not None:
         if not 0 <= args.binradar_representative_budget <= 2147483647:
             parser.error("--binradar-representative-budget must be in 0..2147483647")

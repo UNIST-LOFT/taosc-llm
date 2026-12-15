@@ -473,20 +473,32 @@ finish:
                  'patch_location': hex(producer.manifest['patch']['location']), 'target': {'fault_addr': fault},
                  'concrete': {'original_sha256': sha256(original), 'minimizer_sha256': sha256(concrete / 'minimizer.sbsv'),
                               'identity': {'sha256': sha256(concrete / 'original-identity.json')}}}
+    shutil.copyfile(prepared['config'], work / 'config.env')
+    inputs = ('fixture.orig', 'config.env', 'generate-concrete.env', 'patch-location', 'patch-destination',
+              'patch-format', 'stack-size', 'poc/input')
+    selection.update(selection='erm', artifacts={name: {'path': name, 'sha256': sha256(work / name)}
+                                                   for name in inputs})
     root = tmp_path / 'plan-run'
-    args = runner.parse_args(['--plan-observations', '--output', str(root)])
+    args = runner.parse_args(['--stop-after', 'preparation', '--output', str(root),
+                              '--workdir', str(work), '--concrete-run', str(concrete)])
+    args._patch_selection = selection
     with runner.Supervisor(args.graceful_timeout) as supervisor:
-        experiment = runner.Experiment(args, root, {}, supervisor)
-        experiment._prepare_observations(selection, work, concrete)
+        experiment = runner.Experiment(args, root, runner._new_record(args, root), supervisor)
+        assert experiment.execute() == 0
+        experiment._end_attempt('finished', 0)
     plan_file = root / 'observation-analysis/observation-plan.json'
     plan = json.loads(plan_file.read_text())
     assert plan['analysis_status'] == 'ok', plan.get('diagnostics')
     assert [slot['kind'] for slot in plan['slots']] == ['global']
     assert plan['concrete_source'] == {'identity_sha256': sha256(concrete / 'original-identity.json'),
                                        'minimizer_sha256': sha256(concrete / 'minimizer.sbsv')}
-    assert (work / 'observation-plan.json').read_bytes() == plan_file.read_bytes()
-    binradar_setup._generate_binradar(prepared['config'].parent, work)
-    dataset = prepare_dataset(prepared['config'], work, concrete, None, output=tmp_path / 'bound', rea=unavailable_rea)
+    assert not (work / 'observation-plan.json').exists()
+    binding = runner._selected_observation_plan(plan_file, selection)['binding']
+    files, _ = runner.prepared_run.load(root, selection, plan_file, binding)
+    private = tmp_path / 'private'
+    runner.prepared_run.restore(root, private, files, selection, binding)
+    assert (private / 'observation-plan.json').read_bytes() == plan_file.read_bytes()
+    dataset = prepare_dataset(private / 'config.env', private, concrete, None, output=tmp_path / 'bound', rea=unavailable_rea)
     binding = dataset.observation_binding()
     assert binding['count'] == 1
     capfd.readouterr()

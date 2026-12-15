@@ -317,11 +317,22 @@ def test_subject_post_patch_planning_reaches_runner_timeout(
     assert args[args.index("--observation-timeout") + 1] == expected
     assert args[args.index("--workdir") + 1] == "selected work"
     assert args[args.index("--output") + 1] == "fresh plan run"
-    assert args[args.index("--stop-after") + 1] == "observations"
+    assert args[args.index("--stop-after") + 1] == ("observations" if explicit else "preparation")
+    assert not {"--rea", "--provider-env", "--session-feedback", "--pi-sdk-root"}.intersection(args)
+
+
+def test_post_patch_rejects_empty_prepared_run_instead_of_unplanned_synthesis(recipe_environment):
+    subject, capture = recipe_environment
+    result = subprocess.run(
+        ["just", "post-patch", "no-llm", "selected work", ""],
+        cwd=subject, capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode != 0
+    assert not capture.exists()
 
 
 @pytest.mark.parametrize("mode", ["no-llm", "llm", "paired"])
-def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
+def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recipe_environment, mode):
     subject, capture = recipe_environment
     result = subprocess.run(
         ["just", "post-patch", mode, "selected work", "saved plan"],
@@ -330,8 +341,8 @@ def test_post_patch_static_analysis_is_provider_only(recipe_environment, mode):
     assert result.returncode == 0, result.stderr
     args = json.loads(capture.read_text())
     assert args[args.index("--mode") + 1] == mode
-    assert args[args.index("--observation-plan") + 1] == (
-        "saved plan/observation-analysis/observation-plan.json")
+    assert args[args.index("--prepared-run") + 1] == "saved plan"
+    assert not {"--observation-plan", "--plan-observations", "--concrete-run"}.intersection(args)
     assert args[args.index("--run-prefix") + 1] == "post-patch-" + mode
     for option in ("--rea", "--provider-env", "--session-feedback", "--pi-sdk-root"):
         assert (option in args) == (mode in ("llm", "paired"))
@@ -353,7 +364,7 @@ def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_envir
     assert result.returncode == 0, result.stderr
     args = json.loads(capture.read_text())
     assert args[args.index("--mode") + 1] == "paired"
-    assert args[args.index("--observation-plan") + 1] == "saved plan/observation-analysis/observation-plan.json"
+    assert args[args.index("--prepared-run") + 1] == "saved plan"
     assert args[args.index("--provider-env") + 1] == str(Path(args[2]) / ".env")
     rows = (tmp_path / "logs/post-patch-paired/latest.tsv").read_text().splitlines()
     assert len(rows) == 2 and subject.name + "/Justfile" in rows[1]
@@ -374,6 +385,7 @@ def test_batch_post_patch_preserves_planning_timeout_environment(
     assert result.returncode == 0, result.stderr
     args = json.loads(capture.read_text())
     assert args[args.index("--observation-timeout") + 1] == "180"
+    assert args[args.index("--stop-after") + 1] == "preparation"
     assert args[args.index("--output") + 1] == "fresh plan run"
     log_dir = tmp_path / "logs/post-patch-plan"
     latest_tsv = log_dir / "latest.tsv"

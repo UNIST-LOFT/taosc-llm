@@ -81,42 +81,55 @@ collector also reports schemas 2/3 without conferring execution admission.
 
 ### Extended observations after selection
 
-For selected ERM subjects, generate an observation plan once and reuse it across
-both `no-llm` and `llm` runs:
+For a selected ERM, plan once and freeze the neutral E9 build for both modes:
 
 ```sh
-# 1. Generate observation-plan.json once (no provider, REA, or cache build needed)
+# 1. Fresh output. Requires setup tools, not REA, a provider or a resident.
+p=X-patch/out/observations
 uv run --project utils/taosc-llm taosc-llm-run \
-  --workdir X-patch --stop-after observations --output X-patch/out/observations
+  --workdir X-patch --stop-after preparation --output "$p"
 
-plan=X-patch/out/observations/observation-analysis/observation-plan.json
-
-# 2. Run no-LLM synthesis (automatically selects --search-policy stratified-v2)
+# 2. Use the completed run directory, not the plan file or prepared/ subdirectory.
 uv run --project utils/taosc-llm taosc-llm-run \
-  --workdir X-patch --observation-plan "$plan" --mode no-llm
+  --workdir X-patch --prepared-run "$p" --mode no-llm
 
-# 3. Run LLM synthesis on the same plan
+# 3. May run concurrently with step 2 after step 1 succeeds.
 uv run --project utils/taosc-llm taosc-llm-run \
-  --workdir X-patch --observation-plan "$plan" --mode llm \
+  --workdir X-patch --prepared-run "$p" --mode llm \
   --provider-env /abs/path/to/provider.env \
   --pi-sdk-root utils/taosc-llm/thirdparty/pi --session-feedback
 ```
 
+Preparation validates `observation-analysis/observation-plan.json`, then runs
+`binradar-setup --generate-binradar`. Only a completed `run.json` and matching
+`prepared/manifest.json` authorize reuse. Consumers authenticate the selection,
+exact plan (including K=0), setup/runtime sources and private copies of the
+listed artifacts before generation. They never rebuild on a missing or stale
+handoff. A diagnostic-only plan or setup failure fails preparation but retains
+analysis and logs. Retry with fresh output. Do not edit a published run.
+
+`--stop-after observations` remains analysis-only; it can report diagnostic
+completion. Use `--observation-plan FILE` for a standalone plan, including
+older plan-only runs, to build privately on each invocation. `--prepared-run`,
+`--observation-plan` and `--plan-observations` are mutually exclusive and not
+resume inputs. All three default no-LLM search to `stratified-v2`.
+
 #### Matched no-LLM and LLM evaluation
 
-Separate runs above share the plan, **not** a live snapshot. For a comparison on
+Separate runs above share a plan and build, **not** a live snapshot. For a comparison on
 one function corpus, replace steps 2 and 3 with:
 
 ```sh
 uv run --project utils/taosc-llm taosc-llm-run \
-  --workdir X-patch --observation-plan "$plan" --mode paired \
+  --workdir X-patch --prepared-run "$p" --mode paired \
   --provider-env /abs/path/to/provider.env \
   --pi-sdk-root utils/taosc-llm/thirdparty/pi --session-feedback
 ```
 
-Paired mode requires an authenticated selected ERM, a supplied runtime-ready
-plan and explicit provider configuration. Provider/SDK and REA preflight apply
-before generation. One private cached build and resident producer serve both
+Paired mode requires an authenticated selected ERM, `--prepared-run DIR` or a
+runtime-ready `--observation-plan FILE`, and explicit provider configuration.
+Provider/SDK and REA preflight apply before generation. One private cached
+runtime and resident producer serve both
 arms. Each arm freezes its own dataset, warms its own concrete cache and runs
 synthesis. Only the LLM arm prepares static views or receives provider options.
 The runner checks the live endpoint owner and retained inventory, and compares
@@ -139,7 +152,7 @@ fresh pair. `--dataset`, `--binradar-run`, `--replay-socket`, `--concrete-only`,
 From a subject directory (`benchmarks/loftix/<project>/<cve>`):
 ```sh
 w=workdir-0.3.0-alpha.1-init-patch
-just post-patch plan "$w"        # calls binradar-plan-observations (via taosc-llm-run --stop-after observations)
+just post-patch plan "$w"        # plan and freeze setup; use a fresh run directory
 just post-patch no-llm "$w"
 just post-patch llm "$w"
 # Or instead of those two synthesis jobs:
@@ -198,7 +211,8 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--mode` | `no-llm` (default), `llm`, `manual`, or `paired` (selected ERM comparison). |
 | `--subject` / `--workdir` | `--subject` defaults to cwd; `--workdir` defaults to `workdir-0.1.24` relative to subject. |
 | `--output` / `--run-prefix` | Without `--output`, allocates `<workdir>/out/<prefix>-00000` (`taosc-llm-no-llm-out` for `no-llm`, `taosc-llm-paired` for `paired`, `taosc-llm-out` otherwise). |
-| `--stop-after` | `observations`, `generation`, `dataset`, `warm`, or `synthesis` (default). |
+| `--stop-after` | `observations` (analysis only), `preparation` (analysis + neutral build), `generation`, `dataset`, `warm`, or `synthesis` (default). |
+| `--prepared-run DIR` | Reuse a completed preparation; no new E9 build. Independent runs own separate resident producers and outputs. |
 | `--generation-timeout` | Per-phase generation cap in seconds (`7200`; `0` disables). |
 | `--stage-timeout` | Optional wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). |
 | `--execution-workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |

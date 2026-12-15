@@ -27,6 +27,18 @@ def test_paired_requires_explicit_plan_and_provider(missing):
     assert exc.value.code == 2
 
 
+@pytest.mark.parametrize("mode", ["no-llm", "llm", "paired"])
+def test_prepared_run_uses_invocation_directory_without_replanning(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    extra = [] if mode == "no-llm" else ["--provider-env", "provider.env"]
+    args = parse_args(["--mode", mode, "--subject", "subject", "--prepared-run", "plan-run", *extra])
+    assert args.prepared_run == tmp_path / "plan-run"
+    assert not args.plan_observations
+    assert args.observation_plan == args.prepared_run / "observation-analysis/observation-plan.json"
+    if mode != "llm":
+        assert args.search_policy == "stratified-v2"
+
+
 def test_defaults_capture_invocation_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args = parse_args([])
@@ -135,6 +147,16 @@ def test_normalization_preserves_lexical_symlink_parents(tmp_path, monkeypatch):
     ["--observation-plan", "plan", "--stop-after", "observations"],
     ["--plan-observations", "--concrete-only", "--stop-after", "generation"],
     ["--stop-after", "observations", "--binradar-representative-budget", "1"],
+    ["--stop-after", "preparation", "--forkserver-child-timeout", "1"],
+    ["--stop-after", "preparation", "--observation-plan", "plan"],
+    ["--prepared-run", "prior", "--observation-plan", "plan"],
+    ["--prepared-run", "prior", "--plan-observations"],
+    ["--prepared-run", "prior", "--stop-after", "observations"],
+    ["--prepared-run", "prior", "--stop-after", "preparation"],
+    ["--prepared-run", "prior", "--dataset", "dataset"],
+    ["--prepared-run", "prior", "--binradar-run", "mutation"],
+    ["--prepared-run", "prior", "--resume", "--output", "search"],
+    ["--prepared-run", "prior", "--mode", "paired"],
 ])
 def test_invalid_combinations_do_not_create_output(tmp_path, monkeypatch, argv):
     monkeypatch.chdir(tmp_path)
@@ -219,7 +241,8 @@ def test_valid_source_and_stage_selections(argv):
         assert path is None or path.is_absolute()
 
 
-@pytest.mark.parametrize("planning", [["--plan-observations"], ["--stop-after", "observations"]])
+@pytest.mark.parametrize("planning", [["--plan-observations"], ["--stop-after", "observations"],
+                                      ["--stop-after", "preparation"]])
 def test_generated_observation_options_defaults_and_inclusive_bounds(planning):
     defaults = parse_args(planning)
     assert defaults.observation_timeout == 1800
@@ -234,7 +257,7 @@ def test_generated_observation_options_defaults_and_inclusive_bounds(planning):
     assert fractional.observation_fault_reference == 1
 
 
-@pytest.mark.parametrize("planning", [[], ["--observation-plan", "plan"],
+@pytest.mark.parametrize("planning", [[], ["--observation-plan", "plan"], ["--prepared-run", "prior"],
                                       ["--dataset", "dataset"], ["--resume", "--output", "run"]])
 @pytest.mark.parametrize("override", [["--observation-timeout", "60"],
                                      ["--observation-fault-reference", "0x401010"]])

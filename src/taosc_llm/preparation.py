@@ -45,9 +45,11 @@ def _address(path: Path, *, allow_zero: bool = False) -> int:
     return number
 
 
-def _check_map(root: Path, binary: str) -> None:
-    data = read_json(root / "workdir" / f"{binary}.brcached.e9map.json")
-    if data.get("version") != 1 or data.get("artifact-sha256") != sha256(root / "workdir" / f"{binary}.brcached") or data.get("original-sha256") != sha256(root / "workdir" / f"{binary}.orig"):
+def _check_map(workdir: Path, binary: str) -> None:
+    data = read_json(workdir / f"{binary}.brcached.e9map.json")
+    if (not isinstance(data, dict) or data.get("version") != 1
+            or data.get("artifact-sha256") != sha256(workdir / f"{binary}.brcached")
+            or data.get("original-sha256") != sha256(workdir / f"{binary}.orig")):
         raise ValueError("exact E9 map artifact/original identity mismatch")
     entries = data.get("instructions")
     if not isinstance(entries, list):
@@ -245,7 +247,7 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         if poc_relative in artifacts:
             raise ValueError("POC path collides with a required artifact")
         artifacts["poc"] = _copy(poc, root, f"workdir/{poc_relative}")
-        _check_map(root, binary)
+        _check_map(root / "workdir", binary)
         with (root / "workdir" / f"{binary}.orig").open("rb") as stream:
             elf = ELFFile(stream)
             if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] != "EM_X86_64":

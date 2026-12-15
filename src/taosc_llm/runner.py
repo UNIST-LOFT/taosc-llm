@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 from binradar.patch_selection import SelectionError, load_patch_selection
 from binradar.process_supervisor import RunnerInterrupted, RunnerTimeout, Supervisor
 
+from . import prepared_run
 from .cli import COMPLETED_SYNTHESIS_STATUSES
 from .runner_options import allocate_run, parse_args
 
@@ -32,14 +33,15 @@ class StageFailure(RuntimeError):
 
 
 @contextmanager
-def _directory_lock(path: Path, *, nofollow: bool = True):
+def _directory_lock(path: Path, *, nofollow: bool = True, shared: bool = False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
     if nofollow:
         flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
     try:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+            fcntl.flock(descriptor, mode | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError(f"another runner owns {path}") from error
         yield descriptor
@@ -182,6 +184,8 @@ def _preflight(args) -> None:
         if selection["selection"] == "single":
             if args.mode == "paired":
                 raise ValueError("paired evaluation requires an authenticated ERM selection")
+            if args.stop_after == "preparation":
+                raise ValueError("cached preparation requires an authenticated ERM selection")
             if args.observation_plan is not None:
                 raise ValueError("an explicit observation plan cannot be applied to a selected Single artifact")
             if args.binradar_run is not None or args.replay_socket is not None:
@@ -191,6 +195,12 @@ def _preflight(args) -> None:
             return None
         if args.observation_plan is not None:
             args._admitted_plan = _selected_observation_plan(args.observation_plan, selection)
+            if args.prepared_run is not None:
+                output = args.output or args.workdir / "out"
+                if output.resolve().is_relative_to(args.prepared_run.resolve()):
+                    raise ValueError("runner output cannot be inside the prepared run")
+                args._prepared_files, args._prepared_digest = prepared_run.load(
+                    args.prepared_run, selection, args.observation_plan, args._admitted_plan["binding"])
     elif args.plan_observations or args.observation_plan is not None:
         raise ValueError("observation planning/import requires an authenticated binradar-select-patch workdir")
     _synthesis_options(args)
@@ -241,7 +251,7 @@ def _preflight(args) -> None:
     if args.mode in ("llm", "paired") and args.stop_after == "synthesis":
         _provider_preflight(args)
     if (args.mode != "no-llm" and args.dataset is None
-            and args.stop_after not in ("observations", "generation")):
+            and args.stop_after not in ("observations", "preparation", "generation")):
         rea = args.rea or os.environ.get("TAOSC_LLM_REA")
         if rea:
             executable = shutil.which(rea)
@@ -445,10 +455,7 @@ class Experiment:
         """Give native setup owned bytes, never the immutable selected workdir."""
         private = self.log / name
         private.mkdir(mode=0o700)
-        for artifact in selection["artifacts"].values():
-            relative = Path(artifact["path"])
-            if relative.parts[0] in ("out", "trials", "concrete"):
-                continue
+        for relative in prepared_run.selection_inputs(selection):
             target = private / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(self.args.workdir / relative, target)
@@ -497,14 +504,18 @@ class Experiment:
             self.persist()
             if args.stop_after == "observations":
                 return  # A diagnostic-only analysis is reportable, never an active runtime plan.
-        frozen = _copy(source, workdir, "observation-plan.json")
-        details = _selected_observation_plan(workdir / frozen["path"], selection)
+        if args.prepared_run is not None:
+            record["source"] = "prepared"
+            plan_digest = args._prepared_files["observation-plan.json"]
+        else:
+            plan_digest = _copy(source, workdir, "observation-plan.json")["sha256"]
+        details = _selected_observation_plan(workdir / "observation-plan.json", selection)
         if args.observation_plan is not None and details != args._admitted_plan:
             raise ValueError("observation plan changed since preflight")
         if args.mode == "manual" and args.stop_after == "synthesis":
             from .family import parse_candidate
             parse_candidate(selection["patch_format"], args.predicate, observation_count=details["binding"]["count"])
-        record.update(**details, file_sha256=frozen["sha256"], slots=details["binding"]["count"])
+        record.update(**details, file_sha256=plan_digest, slots=details["binding"]["count"])
         self.persist()
 
     def prepare(self) -> tuple[Path, Path, Path, Path | None, str | None] | None:
@@ -513,10 +524,19 @@ class Experiment:
         workdir, subject = args.workdir, args.subject
         selection = getattr(args, "_patch_selection", None)
         if selection is not None:
-            workdir = subject = self._copy_selection(selection, "preparation-workdir")
+            if args.prepared_run is None:
+                workdir = self._copy_selection(selection, "preparation-workdir")
+            else:
+                workdir = self.log / "preparation-workdir"
+                prepared_run.restore(args.prepared_run, workdir, args._prepared_files, selection,
+                                     args._admitted_plan["binding"])
+                self.record["prepared_manifest_sha256"] = args._prepared_digest
+            subject = workdir
             self.record["preparation_workdir"] = str(workdir)
         concrete = args.concrete_run or self.root / "concrete"
-        mutation = None if args.concrete_only or args.stop_after == "observations" else args.binradar_run or self.root / "binradar"
+        mutation = None
+        if not args.concrete_only and args.stop_after not in ("observations", "preparation"):
+            mutation = args.binradar_run or self.root / "binradar"
         self.record["sources"] = {"concrete_run": str(concrete),
                                   "binradar_run": str(mutation) if mutation else None,
                                   "owns_concrete": args.concrete_run is None,
@@ -526,15 +546,24 @@ class Experiment:
             if args.stop_after == "observations":
                 return None
         rea = (self.resolve_rea()
-               if args.mode != "no-llm" and args.stop_after != "generation" else None)
+               if args.mode != "no-llm" and args.stop_after not in ("preparation", "generation") else None)
         if args.concrete_run is None:
             self.stage("prepare-concrete", _python("binradar.binradar_setup", "--generate-concrete",
                                                    "-c", subject, "-w", workdir), cwd=subject, structured=False)
         # A concrete-only search still needs .brcached. Never rewrite a supplied
         # mutation run's artifact/environment identity, nor concrete reuse metadata.
-        if args.binradar_run is None and (mutation is not None or args.stop_after != "generation"):
+        if (args.prepared_run is None and args.binradar_run is None
+                and (mutation is not None or args.stop_after != "generation")):
+            freeze = args.stop_after == "preparation"
+            if freeze:
+                build = prepared_run.build_identity()
             self.stage("prepare-cached", _python("binradar.binradar_setup", "--generate-binradar",
                                                  "-c", subject, "-w", workdir), cwd=subject, structured=False)
+            if freeze:
+                digest = prepared_run.publish(self.root, workdir, selection, self.record["observation_plan"], build)
+                self.record.update(prepared_manifest_sha256=digest, preparation_workdir=str(self.root / "prepared"))
+                self.persist()
+                return None
         native_limits = ["--timeout", str(args.generation_timeout)]
         if args.forkserver_child_timeout is not None:
             native_limits.extend(("--forkserver-child-timeout", str(args.forkserver_child_timeout)))
@@ -622,6 +651,8 @@ class Experiment:
         record.update(options=_options(args), preparation_workdir=self.record["preparation_workdir"],
                       sources={**self.record["sources"], "owns_binradar": False},
                       observation_plan=self.record["observation_plan"], replay_socket=str(args.replay_socket))
+        if args.prepared_run is not None:
+            record["prepared_manifest_sha256"] = self.record["prepared_manifest_sha256"]
         self.record["arms"][args.mode]["status"] = "running"
         self.persist()
         return Experiment(args, root, record, self.supervisor, owner=self)
@@ -883,8 +914,10 @@ def _execute(args, root, record, *, held_fds=()) -> int:
         with ExitStack() as lifetime:
             selection = getattr(args, "_patch_selection", None)
             if (args.dataset is None and not args.resume) or selection is not None:
-                # Hold source identity through every producer and verification child.
-                descriptor = lifetime.enter_context(_directory_lock(args.workdir, nofollow=False))
+                # Selected ERM readers build or restore only into private workdirs.
+                # Keep writers excluded through cleanup, including guardian-owned children.
+                shared = selection is not None and selection["selection"] == "erm"
+                descriptor = lifetime.enter_context(_directory_lock(args.workdir, nofollow=False, shared=shared))
                 held_fds = (*held_fds, descriptor)
                 if selection is not None:
                     _bind_selection(args, selection)

@@ -876,11 +876,16 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
             link.symlink_to(contract["replacement"])
         return dataset.PreparedDataset(root, manifest)
 
+    planner = runner._python
+
     def command(module, *values):
+        if module == "binradar.plan_observations":
+            return planner(module, *values)
         args = list(map(str, values))
         contract["calls"].append((module, args))
         if module == "binradar.binradar_setup":
-            return [sys.executable, "-c", "from pathlib import Path; assert Path('observation-plan.json').is_file()"]
+            script = contract.get("cache_setup", "from pathlib import Path; assert Path('observation-plan.json').is_file()")
+            return [sys.executable, "-c", script, *args]
         if module == "binradar.cli":
             assert "--generate-binradar" in args and "--replay-server" in args
             return [sys.executable, "-c", '''
@@ -938,6 +943,166 @@ print(sys.argv[6])
     monkeypatch.setattr(runner.Experiment, "_start", start)
     monkeypatch.setattr(dataset, "load_dataset", frozen)
     return contract
+
+
+@pytest.fixture
+def cache_preparation(tmp_path, paired_contract):
+    """Run actual generation setup, substituting only the native E9 build."""
+    from taosc_llm.dataset import sha256
+
+    c = paired_contract
+    work = c["workdir"]
+    stack = work / "stack-size"
+    stack.write_text("0\n")
+    c["selection"]["artifacts"][stack.name] = {"path": stack.name, "sha256": sha256(stack)}
+    (work / "patch-selection.json").write_text(json.dumps(c["selection"]))
+    c["planner_status"] = "no_additional_separating_slot"
+    c["cache_setup"] = '''
+import json, sys
+from pathlib import Path
+from binradar import binradar_setup as setup, observation_plan
+from taosc_llm.dataset import sha256
+
+def build(work, config, env, family, allocator, *, persist_metadata):
+    orig, cached = work / 'fixture.orig', work / 'fixture.brcached'
+    observation_plan.prepare_observation_plan(work, orig, int(env['PATCH_LOC'], 16))
+    cached.write_bytes(b'newly prepared runtime')
+    cached.chmod(0o700)
+    (work / 'fixture.brcached.json').write_text('{}')
+    (work / 'fixture.brcached.e9map.json').write_text(json.dumps({
+        'version': 1, 'artifact-sha256': sha256(cached), 'original-sha256': sha256(orig), 'instructions': []}))
+    observation_plan.publish_artifact_observations(cached, orig)
+    return setup.E9RuntimeMetadata((), ())
+
+setup.build_cached_binary = build
+assert sys.argv[1:] == ['--generate-binradar', '-c', str(Path.cwd()), '-w', str(Path.cwd())]
+setup._generate_binradar(Path.cwd(), Path.cwd())
+'''
+    plan = tmp_path / "plan-run"
+    return plan, ["--workdir", str(work), "--output", str(plan), "--stop-after", "preparation"]
+
+
+@pytest.fixture
+def prepared_run(capsys, paired_contract, cache_preparation):
+    plan, argv = cache_preparation
+    c = paired_contract
+    assert main(argv) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert [name for name, _ in c["calls"]] == ["binradar.plan_observations", "binradar.binradar_setup"]
+    assert not record["sources"]["owns_binradar"] and not (plan / "binradar").exists()
+    assert (plan / "prepared/manifest.json").is_file()
+    assert (plan / "prepared/fixture.brcached").read_bytes() == b"newly prepared runtime"
+    assert (plan / "prepared/observation-plan.json").read_bytes() == Path(record["observation_plan"]["path"]).read_bytes()
+    assert (c["workdir"] / "fixture.brcached").read_bytes() == b"selected cached fixture"
+    c["calls"].clear()
+    return plan
+
+
+@pytest.mark.parametrize("failure", ["raise SystemExit(1)", "Path('fixture.brcached.brobs.json').unlink()",
+                                     "Path('generate-binradar.env').write_text('BINARY=wrong')"])
+def test_failed_or_incomplete_setup_keeps_plan_but_never_publishes(
+        capsys, paired_contract, cache_preparation, failure):
+    plan, argv = cache_preparation
+    paired_contract["cache_setup"] += failure
+    assert main(argv) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record["status"] == "failed" and not (plan / "prepared").exists()
+    assert (plan / "observation-analysis/observation-plan.json").is_file()
+    assert [name for name, _ in paired_contract["calls"]] == ["binradar.plan_observations", "binradar.binradar_setup"]
+
+
+def test_prepared_run_supplies_private_copies_to_independent_and_paired_producers(
+        tmp_path, capsys, paired_contract, prepared_run):
+    c = paired_contract
+    frozen = prepared_run / "prepared"
+    before = {path.relative_to(frozen): path.read_bytes() for path in frozen.rglob("*") if path.is_file()}
+    manifest_digest = json.loads((prepared_run / "run.json").read_text())["prepared_manifest_sha256"]
+    for mode in ("no-llm", "llm", "paired"):
+        root = tmp_path / mode
+        extra = [] if mode == "no-llm" else ["--provider-env", str(tmp_path / "private-provider.env"),
+                                             "--rea", sys.executable]
+        with _directory_lock(c["workdir"], shared=True):
+            assert main(["--workdir", str(c["workdir"]), "--mode", mode, "--output", str(root),
+                         "--prepared-run", str(prepared_run), "--ready-timeout", "5", *extra]) == 0
+        record = json.loads(capsys.readouterr().out)
+        assert record["observation_plan"]["source"] == "prepared"
+        assert record["prepared_manifest_sha256"] == manifest_digest
+        names = [name for name, _ in c["calls"]]
+        assert "binradar.plan_observations" not in names and "binradar.binradar_setup" not in names
+        assert names.count("binradar.cli") == 1 and names.count("preflight") == int(mode != "no-llm")
+        assert names.count("setup_main") == (2 if mode == "paired" else 1)
+        private = Path(record["preparation_workdir"])
+        assert private.is_relative_to(root) and record["sources"]["binradar_run"] == str(root / "binradar")
+        for name, args in c["calls"]:
+            if name in ("binradar.cli", "setup_main"):
+                flag = "-w" if name == "binradar.cli" else "--workdir"
+                assert args[args.index(flag) + 1] == str(private)
+        for name in ("fixture.brcached", "generate-binradar.env", "brpatches.sbsv", "observation-plan.json"):
+            assert (private / name).read_bytes() == before[Path(name)]
+            assert not (private / name).samefile(frozen / name)
+        c["calls"].clear()
+    assert before == {path.relative_to(frozen): path.read_bytes() for path in frozen.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("defect", ["manifest.json", "fixture.brcached", "generate-binradar.env", "symlink",
+                                    "plan", "selection", "build"])
+def test_invalid_prepared_run_never_replans_rebuilds_or_starts_a_producer(
+        tmp_path, monkeypatch, paired_contract, prepared_run, defect):
+    c = paired_contract
+    frozen = prepared_run / "prepared"
+    if defect == "build":
+        from binradar import paths
+        replacement = tmp_path / paths.BRPATCH_CACHED_SOURCE.name
+        replacement.write_bytes(b"new runtime implementation")
+        monkeypatch.setattr(paths, "BRPATCH_CACHED_SOURCE", replacement)
+    elif defect == "selection":
+        # Still authenticated, with identical plan inputs but a different selected target.
+        c["selection"]["target"]["fault_addr"] += 1
+        (c["workdir"] / "patch-selection.json").write_text(json.dumps(c["selection"]))
+    elif defect == "plan":
+        # A valid K=0 plan with the same runtime binding is not the frozen plan.
+        with (prepared_run / "observation-analysis/observation-plan.json").open("a") as stream:
+            stream.write("\n")
+    elif defect == "symlink":
+        path = frozen / "brpatches.sbsv"
+        path.symlink_to(path.rename(tmp_path / path.name))
+    elif defect == "manifest.json":
+        (frozen / defect).unlink()
+    else:
+        with (frozen / defect).open("ab") as stream:
+            stream.write(b"changed")
+    assert main(["--workdir", str(c["workdir"]), "--prepared-run", str(prepared_run),
+                 "--output", str(tmp_path / "consumer"), "--stop-after", "generation"]) == 1
+    assert not c["calls"]
+
+
+def test_selected_erm_readers_coexist_but_exclude_writers_and_lock_their_own_output(
+        tmp_path, monkeypatch, observation_contract):
+    import fcntl
+    import os
+    from taosc_llm import runner
+
+    work, output = observation_contract["workdir"], tmp_path / "plan-run"
+    planner = runner._python
+
+    def concurrent_reader(*args):
+        # Independent open descriptions contend even in one process. Probe during
+        # execution, not after the wrapped runner has already released its locks.
+        with pytest.raises(ValueError, match="another runner owns"), _directory_lock(work):
+            pytest.fail("writer acquired selected ERM while the runner was reading it")
+        reader = os.open(work, os.O_RDONLY | os.O_DIRECTORY)
+        other = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            os.close(reader)
+            os.close(other)
+        return planner(*args)
+
+    monkeypatch.setattr(runner, "_python", concurrent_reader)
+    assert main(["--workdir", str(work), "--output", str(output), "--stop-after", "observations"]) == 0
 
 
 def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, capsys, paired_contract):
@@ -1041,6 +1206,14 @@ def test_paired_socket_replacement_cannot_receive_second_arm_or_shutdown(tmp_pat
         external.close()
 
 
+def test_preparation_rejects_selected_single_without_planning_or_verification(tmp_path, capsys, selected_contract):
+    root = tmp_path / "plan-run"
+    assert main(["--workdir", str(selected_contract["workdir"]), "--output", str(root),
+                 "--stop-after", "preparation"]) == 1
+    assert "authenticated ERM" in capsys.readouterr().err
+    assert not root.exists() and not selected_contract["calls"]
+
+
 def test_paired_rejects_selected_single_before_provider_or_verification(tmp_path, capsys, selected_contract):
     root = tmp_path / "pair"
     assert main(["--workdir", str(selected_contract["workdir"]), "--output", str(root), "--mode", "paired",
@@ -1069,7 +1242,7 @@ def test_paired_preflight_rejects_invalid_inputs_before_reservation(
 
 
 @pytest.mark.parametrize("status", ["no_contrastive_pairs", "unsupported-tcg-semantics", "timeout"])
-@pytest.mark.parametrize("stop", ["observations", "generation"])
+@pytest.mark.parametrize("stop", ["observations", "preparation", "generation"])
 def test_generated_diagnostics_never_activate_runtime(
         tmp_path, capsys, observation_contract, status, stop):
     contract = observation_contract
@@ -1079,6 +1252,8 @@ def test_generated_diagnostics_never_activate_runtime(
                  "--stop-after", stop, "--output", str(tmp_path / "run")]) == expected
     record = json.loads(capsys.readouterr().out)
     assert record["observation_plan"]["analysis_status"] == status
+    assert Path(record["observation_plan"]["path"]).is_file()
+    assert not (tmp_path / "run/prepared").exists()
     assert len(record["attempts"][-1]["stages"]) == 1
     assert not (contract["workdir"] / "observation-plan.json").exists()
     assert "binding" not in record["observation_plan"]
