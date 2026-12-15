@@ -278,6 +278,23 @@ function conforms(value, schema) {
     default: return false;
   }
 }
+function openRouterRouting({ base_url, openrouter_provider: slug, openrouter_quantizations: levels }) {
+  if (slug === null && levels === null) return undefined;
+  insist(base_url === 'https://openrouter.ai/api/v1', 'configuration_error');
+  const routing = { allow_fallbacks: false };
+  if (slug !== null) {
+    insist(text(slug) && /^[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*){0,3}$/.test(slug), 'configuration_error');
+    routing.only = [slug];
+  }
+  if (levels !== null) {
+    insist(Array.isArray(levels) && levels.length > 0 && new Set(levels).size === levels.length &&
+      levels.every(level => text(level) && /^(?:int4|int8|fp4|mxfp4|nvfp4|fp6|fp8|mxfp8|fp16|bf16|fp32|unknown)$/.test(level)),
+      'configuration_error');
+    routing.quantizations = levels;
+  }
+  return routing;
+}
+
 function validateStart(frame) {
   const required = ['protocol_version', 'run_id', 'request_id', 'type', 'provider', 'system_prompt', 'user_prompt', 'context_id', 'tools', 'private_dir', 'session_path', 'error_dir'];
   exactKeys(frame, [...required, 'session_feedback'], required);
@@ -288,7 +305,8 @@ function validateStart(frame) {
   }
   insist(typeof frame.system_prompt === 'string' && typeof frame.user_prompt === 'string' && isAbsolute(frame.private_dir));
   const p = frame.provider;
-  exactKeys(p, ['base_url', 'model', 'context_window', 'max_tokens', 'timeout_seconds', 'max_turns', 'max_tool_calls', 'reasoning_effort']);
+  exactKeys(p, ['base_url', 'model', 'context_window', 'max_tokens', 'timeout_seconds', 'max_turns', 'max_tool_calls',
+    'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations']);
   insist(p.reasoning_effort === null || REASONING_EFFORTS.includes(p.reasoning_effort), 'configuration_error');
   insist(text(p.base_url) && !/[\x00-\x20\x7f]/.test(p.base_url) && text(p.model), 'configuration_error');
   let base;
@@ -513,6 +531,7 @@ async function run(frame, options, keyPromise) {
   let validStart = false;
   try {
     validateStart(frame);
+    const routing = openRouterRouting(frame.provider);
     validStart = true;
     usedIds.add(frame.request_id);
     timer = setTimeout(() => stop('timeout'), frame.provider.timeout_seconds * 1000);
@@ -544,6 +563,7 @@ async function run(frame, options, keyPromise) {
           maxTokens: reviewPhase ? reviewPhase.review_max_tokens : p.max_tokens, maxRetries: 0,
           timeoutMs: p.timeout_seconds * 1000, cacheRetention: 'none', reasoning: effort,
           onPayload(payload) {
+            if (routing) payload.provider = routing;
             // Only an explicit provider effort enables the OpenAI reasoning field.
             delete payload.tool_choice;
             if (reviewPhase) delete payload.tools;
@@ -591,7 +611,8 @@ async function run(frame, options, keyPromise) {
     const finalText = finalAssistant.content.filter(c => c.type === 'text').map(c => c.text).join('');
     insist(text(finalText), 'empty_response');
     completion = { type: 'turn_complete', final_text: finalText, remote_settled: true, tool_calls: toolCalls, model_turns: modelTurns, usage: reportedUsage(), request_count: requests.length, active_tools: active,
-      provider_metadata: { provider: PROVIDER_ID, base_url: p.base_url, model: p.model, api: 'openai-completions', sdk_version: '1.4.0', node_version: process.versions.node, pricing: 'unknown', context_window: p.context_window, max_tokens: p.max_tokens, reasoning_effort: p.reasoning_effort, bounds_source: 'client_configuration', capability_admission: 'unverified' } };
+      provider_metadata: { provider: PROVIDER_ID, base_url: p.base_url, model: p.model,
+        ...(routing && { openrouter_routing: routing }), api: 'openai-completions', sdk_version: '1.4.0', node_version: process.versions.node, pricing: 'unknown', context_window: p.context_window, max_tokens: p.max_tokens, reasoning_effort: p.reasoning_effort, bounds_source: 'client_configuration', capability_admission: 'unverified' } };
     if (frame.session_feedback) {
       // The proposal is settled, but its original in-memory session remains owned
       // until the host decides whether this is the final refinement round.

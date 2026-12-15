@@ -22,11 +22,25 @@ class ProviderConfig:
     max_turns: int = 128
     max_tool_calls: int = 256
     reasoning_effort: str | None = None
+    openrouter_provider: str | None = None
+    openrouter_quantizations: tuple[str, ...] | None = None
 
     def __post_init__(self):
         for name in ("api_key", "base_url", "model"):
             _validate_text(name, getattr(self, name))
         _validate_url(self.base_url)
+        slug, levels = self.openrouter_provider, self.openrouter_quantizations
+        if slug is not None or levels is not None:
+            if self.base_url != "https://openrouter.ai/api/v1":
+                raise ProviderConfigError("invalid base_url for OpenRouter routing")
+        if slug is not None:
+            _validate_text("openrouter_provider", slug)
+            if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*){0,3}", slug):
+                raise ProviderConfigError("invalid openrouter_provider")
+        if levels is not None and (not isinstance(levels, tuple) or not levels
+                                   or any(level not in _QUANTIZATIONS for level in levels)
+                                   or len(set(levels)) != len(levels)):
+            raise ProviderConfigError("invalid openrouter_quantizations")
         for name in ("context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -48,7 +62,11 @@ class ProviderConfig:
                 if item.name != "api_key"}
 
 
+_QUANTIZATIONS = ("int4", "int8", "fp4", "mxfp4", "nvfp4", "fp6", "fp8", "mxfp8",
+                  "fp16", "bf16", "fp32", "unknown")
 _FIELDS = {
+    "TAOSC_LLM_OPENROUTER_PROVIDER": "openrouter_provider",
+    "TAOSC_LLM_OPENROUTER_QUANTIZATIONS": "openrouter_quantizations",
     "OPENAI_API_KEY": "api_key",
     "OPENAI_BASE_URL": "base_url",
     "OPENAI_MODEL": "model",
@@ -135,6 +153,9 @@ def load_provider(path: Path, *, base_url=None, model=None) -> ProviderConfig:
                 values[name] = int(values[name])
             except ValueError:
                 raise ProviderConfigError(f"invalid {name}") from None
+    if "openrouter_quantizations" in values:
+        values["openrouter_quantizations"] = tuple(
+            level.strip() for level in values["openrouter_quantizations"].split(","))
     profile = values.pop("profile", "ollama-dev")
     if profile not in ("ollama-dev", "openai-compatible"):
         raise ProviderConfigError("unsupported profile")

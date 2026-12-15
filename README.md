@@ -39,6 +39,30 @@ uv run --project utils/taosc-llm taosc-llm-run --help
   ```
   Pass the resolved binary path via `--rea /path/to/rea` (avoid a `mise` shim; resolve with `(cd utils/taosc-llm && mise which rea)`).
 
+### OpenRouter provider pinning
+
+In the private file passed to `--provider-env`, keep `OPENAI_API_KEY` and set:
+
+```dotenv
+TAOSC_LLM_PROFILE=openai-compatible
+OPENAI_BASE_URL=https://openrouter.ai/api/v1
+OPENAI_MODEL=deepseek/deepseek-v4.1-flash-1214
+TAOSC_LLM_OPENROUTER_PROVIDER=deepseek
+```
+
+`OPENAI_MODEL` chooses the model; the last line pins one serving provider, not
+just a preference. Change the slug independently when switching models. A base
+slug allows that provider's variants; an exact endpoint slug can narrow them.
+The pin applies to synthesis and session feedback. No other provider is tried
+when the selected provider is unavailable.
+
+To also exclude low or undisclosed precision, add
+`TAOSC_LLM_OPENROUTER_QUANTIZATIONS=bf16,fp16,fp32`. This independent allowlist
+can leave **no eligible endpoint**. A provider name alone does not establish
+precision. See [OpenRouter routing](https://openrouter.ai/docs/guides/routing/provider-selection).
+Both filters require the exact base URL above. Omit both for default routing;
+do not set them to empty strings. The runner never auto-selects `.env.openrouter`.
+
 ### 3. Quick smoke test (harmless fixture)
 ```sh
 uv run --project utils/taosc-llm taosc-llm-fixture \
@@ -159,7 +183,16 @@ just post-patch llm "$w"
 just post-patch paired "$w"
 ```
 
-From `benchmarks/loftix/` across `exp.list`:
+For a **fresh** `exp.list` campaign from `benchmarks/loftix/`, use
+`just experiment-taosc-llm [WORKDIR [PATCHDIR [PLAN]]]`. Defaults: `workdir`,
+`WORKDIR-patch`, `PATCHDIR/out/observations`, relative to each subject. This
+runs init, concrete generation, selection and ERM preparation (50 jobs each),
+then launches independent `no-llm` (50 jobs) and `llm` (3 jobs) batches together.
+It authorizes provider calls. Failed subjects drop out at each handoff; any
+failure makes the overall exit nonzero. It does not run `paired` or FINAL.
+
+For existing selections, use the separate batch stages instead. Skip `plan`
+when reusing a completed preparation. From `benchmarks/loftix/` across `exp.list`:
 ```sh
 w=workdir-0.3.0-alpha.1-init-patch
 just post-patch-list "$w" exp.list

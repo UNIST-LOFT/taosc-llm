@@ -128,6 +128,32 @@ def test_no_ambient_fallback_for_missing_fields(tmp_path, monkeypatch, field):
         load_provider(path)
 
 
+@pytest.mark.parametrize("option", [
+    "TAOSC_LLM_OPENROUTER_PROVIDER=",
+    "TAOSC_LLM_OPENROUTER_PROVIDER=one,two",
+    "TAOSC_LLM_OPENROUTER_PROVIDER=vendor//fp8",
+    "TAOSC_LLM_OPENROUTER_PROVIDER=vendor # comment",
+    "TAOSC_LLM_OPENROUTER_PROVIDER=one\nTAOSC_LLM_OPENROUTER_PROVIDER=two",
+    "TAOSC_LLM_OPENROUTER_QUANTIZATIONS=fp16,",
+    "TAOSC_LLM_OPENROUTER_QUANTIZATIONS=bf16, bf16",
+    "TAOSC_LLM_OPENROUTER_QUANTIZATIONS=unsupported-precision",
+])
+def test_invalid_openrouter_filters_do_not_silently_relax_routing(tmp_path, option):
+    path = provider_file(tmp_path, f"TAOSC_LLM_PROFILE=openai-compatible\n{option}\n")
+    with pytest.raises(ProviderConfigError, match="^(invalid|duplicate) openrouter_(provider|quantizations)$"):
+        load_provider(path, base_url="https://openrouter.ai/api/v1")
+
+
+@pytest.mark.parametrize("endpoint", ["https://ollama.com/v1", "https://openrouter.ai.example/api/v1",
+                                       "https://openrouter.ai/api/v1/other"])
+def test_openrouter_filter_cannot_follow_endpoint_override(tmp_path, endpoint):
+    path = provider_file(tmp_path, "TAOSC_LLM_PROFILE=openai-compatible\nTAOSC_LLM_OPENROUTER_PROVIDER=vendor\n")
+    path.write_text(path.read_text().replace("https://ollama.com/v1", "https://openrouter.ai/api/v1"))
+    assert load_provider(path, model="other/model").openrouter_provider == "vendor"
+    with pytest.raises(ProviderConfigError, match="invalid base_url for OpenRouter routing"):
+        load_provider(path, base_url=endpoint)
+
+
 def test_native_environment_is_nonsecret_allowlist(monkeypatch):
     monkeypatch.setenv("PATH", "/explicit/bin")
     monkeypatch.setenv("LANG", "C.UTF-8")

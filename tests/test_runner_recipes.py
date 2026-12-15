@@ -399,6 +399,76 @@ def test_batch_post_patch_preserves_planning_timeout_environment(
     assert (log_dir / target_dir / subject.name).is_file()
 
 
+@pytest.fixture
+def experiment(tmp_path):
+    if shutil.which("just") is None or shutil.which("parallel") is None:
+        pytest.skip("just and GNU Parallel are required")
+    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
+    # File-only subjects: a repeated concrete run would overwrite the retained corpus.
+    recipe = r'''
+taosc-init work:
+    mkdir -- {{quote(work)}}
+br-gen-con work:
+    mkdir -p {{quote(work)}}/out/br-gen-con
+    echo fresh > {{quote(work)}}/out/br-gen-con/corpus
+binradar-select-patch work corpus flag patch:
+    test -s {{quote(corpus)}}/corpus && test {{quote(flag)}} = --output
+    mkdir -- {{quote(patch)}}
+    cp selection.json {{quote(patch)}}/patch-selection.json
+post-patch stage patch plan:
+    #!/usr/bin/env bash
+    set -eu
+    plan={{quote(plan)}}; stage={{quote(stage)}}
+    if [[ $stage == plan ]]; then mkdir -p "$(dirname "$plan")"; mkdir "$plan"; exit; fi
+    test -d "$plan"
+    touch "$plan/$stage"
+    test ! -e "fail-$stage"
+'''
+    def run(*subjects, paths=()):
+        for name in subjects:
+            root = tmp_path / name
+            root.mkdir(exist_ok=True)
+            (root / "Justfile").write_text(recipe)
+            family = "single" if name == "fixed" else "erm"
+            (root / "selection.json").write_text(json.dumps({"status": "selected", "selection": family}))
+        (tmp_path / "exp.list").write_text("\n".join(subjects) + "\n")
+        return subprocess.run(["just", "experiment-taosc-llm", *paths], cwd=tmp_path,
+                              capture_output=True, text=True, timeout=20)
+    return run
+
+
+def test_experiment_preserves_old_corpus_and_excludes_failed_plans(tmp_path, experiment):
+    corpus = tmp_path / "old/workdir/out/br-gen-con/corpus"
+    corpus.parent.mkdir(parents=True)
+    corpus.write_text("retained")
+    stale = tmp_path / "stale/saved plan"
+    stale.mkdir(parents=True)
+    result = experiment("old", "fixed", "stale", "ready", "ready", paths=("workdir", "new patch", "saved plan"))
+    assert result.returncode != 0, result.stderr
+    assert corpus.read_text() == "retained" and not (tmp_path / "old/new patch").exists()
+    assert not (tmp_path / "fixed/saved plan").exists() and not list(stale.iterdir())
+    assert {p.name for p in (tmp_path / "ready/saved plan").iterdir()} == {"no-llm", "llm"}
+
+
+@pytest.mark.parametrize("failure", [None, "no-llm", "llm"])
+def test_experiment_waits_for_both_arms_and_reports_either_failure(tmp_path, experiment, failure):
+    root = tmp_path / "ready"
+    root.mkdir()
+    if failure:
+        (root / f"fail-{failure}").touch()
+    result = experiment("ready")
+    assert (result.returncode == 0) == (failure is None), result.stderr
+    plan = root / "workdir-patch/out/observations"
+    assert {p.name for p in plan.iterdir()} == {"no-llm", "llm"}
+
+
+def test_experiment_stops_before_concrete_when_all_init_jobs_fail(tmp_path, experiment):
+    (tmp_path / "old/workdir").mkdir(parents=True)
+    result = experiment("old")
+    assert result.returncode != 0 and not (tmp_path / "logs/br-gen-con").exists()
+    assert not (tmp_path / "old/workdir/out").exists()
+
+
 def test_batch_run_timestamped_logs_resume_and_extract(tmp_path):
     if shutil.which("just") is None or shutil.which("parallel") is None:
         pytest.skip("just and GNU Parallel are required")

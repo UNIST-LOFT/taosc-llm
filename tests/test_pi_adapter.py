@@ -11,6 +11,7 @@ from taosc_llm.context import prepare_context
 from taosc_llm.provider import ProviderConfig
 
 PRELOAD = r'''
+import { deepStrictEqual } from 'node:assert/strict';
 const mode = __MODE__;
 const streamEnd = __STREAM_END__;
 const reasoningEffort = __REASONING_EFFORT__;
@@ -86,7 +87,9 @@ globalThis.fetch = async (input, init) => {
   if (url !== __ENDPOINT__) throw Error('unexpected endpoint');
   const body = JSON.parse(init.body);
   if (body.model !== __MODEL__ || body.tool_choice !== undefined) throw Error('wrong model/protocol');
+  deepStrictEqual(body.provider, __ROUTING__);
   count++;
+  if (mode === 'no-route') return new Response('{"error":{"message":"No matching endpoints"}}', {status:404});
   const reviewing = JSON.stringify(body.messages.at(-1)).includes('Host review phase:');
   const expectedEffort = reviewing && reasoningEffort && reasoningEffort !== 'minimal' ? 'low' : reasoningEffort;
   if (body.reasoning_effort !== (expectedEffort ?? undefined)) throw Error('wrong phase reasoning effort');
@@ -281,8 +284,9 @@ def adapter_context(tmp_path):
 
 
 def provider_script(mode, *, base_url="https://example.invalid/v1", model="offline-exact-model",
-                    stream_end="eof", reasoning_effort=None, session_path=None):
+                    stream_end="eof", reasoning_effort=None, session_path=None, routing=None):
     return (PRELOAD.replace("__MODE__", json.dumps(mode))
+            .replace("__ROUTING__", "undefined" if routing is None else json.dumps(routing))
             .replace("__ENDPOINT__", json.dumps(base_url + "/chat/completions"))
             .replace("__MODEL__", json.dumps(model))
             .replace("__STREAM_END__", json.dumps(stream_end))
@@ -439,6 +443,48 @@ def test_ollama_sends_exact_model_from_provider_file(adapter_context, tmp_path, 
     assert result["type"] == "turn_complete", result
     assert result["request_count"] == 1
     assert result["provider_metadata"]["model"] == model
+
+
+@pytest.mark.parametrize("model,options,routing,mode", [
+    ("deepseek/test-model", "TAOSC_LLM_OPENROUTER_PROVIDER=deepseek\n",
+     {"only": ["deepseek"], "allow_fallbacks": False}, "tools"),
+    ("other/Model-X:latest", "TAOSC_LLM_OPENROUTER_PROVIDER=google-vertex/us-east5\n"
+     "TAOSC_LLM_OPENROUTER_QUANTIZATIONS=bf16, fp16,fp32\n",
+     {"only": ["google-vertex/us-east5"], "allow_fallbacks": False, "quantizations": ["bf16", "fp16", "fp32"]}, "tools"),
+    ("other/test", "TAOSC_LLM_OPENROUTER_QUANTIZATIONS=fp16\n",
+     {"allow_fallbacks": False, "quantizations": ["fp16"]}, "tools"),
+    ("other/test", "", None, "tools"),
+    ("deepseek/test-model", "TAOSC_LLM_OPENROUTER_PROVIDER=deepseek\nTAOSC_LLM_OPENROUTER_QUANTIZATIONS=bf16\n",
+     {"only": ["deepseek"], "allow_fallbacks": False, "quantizations": ["bf16"]}, "no-route"),
+])
+def test_openrouter_routing_covers_tools_and_review(adapter_context, tmp_path, monkeypatch, model, options, routing, mode):
+    from taosc_llm.provider import load_provider
+
+    context, root = adapter_context
+    base_url = "https://openrouter.ai/api/v1"
+    path = tmp_path / ".env.openrouter"
+    path.write_text(f"OPENAI_API_KEY=offline-only\nOPENAI_BASE_URL={base_url}\nOPENAI_MODEL={model}\n"
+                    f"TAOSC_LLM_PROFILE=openai-compatible\n{options}")
+    monkeypatch.setenv("TAOSC_LLM_OPENROUTER_PROVIDER", "ambient-vendor")
+    monkeypatch.setenv("TAOSC_LLM_OPENROUTER_QUANTIZATIONS", "fp4")
+    preload = tmp_path / "provider.mjs"
+    preload.write_text(provider_script(mode, base_url=base_url, model=model, routing=routing))
+    command = adapter_command(root)
+    command[1:1] = ["--import", str(preload)]
+
+    async def review(proposal):
+        return FinalReview("Host review phase: return Markdown without tools.")
+
+    result = asyncio.run(run_adapter(context, load_provider(path), command, "offline", tmp_path / "turn.jsonl",
+                                     on_complete=review))
+    if mode == "no-route":
+        assert result["type"] == "turn_failed" and result["request_count"] == 1
+        assert result["http_status"] == 404 and result["error_code"] == "provider_capability_rejected"
+        return
+    assert result["type"] == "turn_complete" and result["request_count"] == 3, result
+    assert result["provider_metadata"].get("openrouter_routing") == routing
+    assert result["session_feedback"]["type"] == "feedback_complete"
+    assert result["session_feedback"]["request_count"] == 1
 
 
 @pytest.mark.parametrize("stream_end", ["eof", "pending"])
