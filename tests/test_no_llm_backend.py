@@ -242,7 +242,7 @@ def test_repeated_captures_are_durable_without_rewriting_source(prepared, tmp_pa
         assert len(paths) == 1
         path = Path(paths.pop())
         assert path.parent == journal.directory / "payloads"
-        assert read_capture_bytes(path) == (prepared.root / capture["path"]).read_bytes()
+        assert read_capture_bytes(path) == read_capture_bytes(prepared.root / capture["path"])
         assert len(list((journal.directory / "payloads").glob("*.brch*"))) == 1
         assert capture == source
         assert result["cases"][0]["capture"]["path"] == source["path"]

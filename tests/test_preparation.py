@@ -203,8 +203,9 @@ def test_rejects_mismatched_setup_identity(tmp_path, defect):
     assert not (tmp_path / "dataset").exists()
 
 
-def _frame(payload, *, timeout_excluded=True):
-    header = struct.pack("<HH", 4, int(timeout_excluded))
+def _frame(payload, *, timeout_excluded=True, external_unsupported=False):
+    flags = int(timeout_excluded) | (int(external_unsupported) << 1)
+    header = struct.pack("<HH", 4, flags)
     checksum = zlib.crc32(payload, zlib.crc32(header))
     return struct.pack("<I", len(payload)) + header + payload + struct.pack("<I", checksum & 0xffffffff)
 
@@ -263,6 +264,52 @@ def test_imports_committed_mutation_and_typed_oracle(tmp_path, family, stack_siz
     assert capture["branches"] == [0]
     assert [state.stack for state in dataset.snapshots(capture)] == [bytes(range(stack_size))]
     assert dataset.manifest["oracles"]["mutation_reference"]["address"] == 0x1234
+
+
+def test_external_state_diagnostics_never_supply_offline_or_live_cases(tmp_path):
+    from binradar import binradar_evidence
+    from taosc_llm.replay import retained_cases
+
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work)
+    path = mutation / "binradar.br"
+    raw = path.read_bytes()
+    start = 16 + 12 + struct.unpack_from("<I", raw, 16)[0]
+    path.write_bytes(raw[:start] + _frame(raw[start + 8:-4], external_unsupported=True))
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    assert not dataset.cases("function") and not retained_cases(dataset)
+    assert dataset.manifest["generation_exclusions"] == {"unsupported-external-state": 1}
+    from taosc_llm.evaluation import evaluate_dataset
+    result = evaluate_dataset(dataset, "1", case_ids=[], include_poc=False,
+                              cache_dir=tmp_path / "cache", replay_socket=mutation / "replay.sock")
+    assert result["status"] == "unavailable" and not result["cases"]
+    assert result["generation_exclusions"] == {"unsupported-external-state": 1}
+    assert not (dataset.root / "captures").exists()
+    frames = list(binradar_evidence.read_binradar(dataset.artifact("mutation-evidence.br")))
+    assert [f.iteration for f in frames if f.external_unsupported] == [2]
+    assert [case["id"] for case in dataset.cases()] == ["system:0"]
+
+
+def test_compressed_mutation_is_independent_and_authenticates_wire_bytes(tmp_path):
+    config, work, concrete = preparation_inputs(tmp_path, "ERM CWE-805")
+    mutation = mutation_inputs(tmp_path, work)
+    original = next((mutation / "binradar-feedback").glob("*.brch"))
+    raw = original.read_bytes()
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    capture = dataset.case("function:2")["capture"]
+    path = dataset.root / capture["path"]
+    assert path.name == original.name + ".zlib" and path.stat().st_size < len(raw)
+    assert capture["sha256"] == hashlib.sha256(raw).hexdigest()
+    original.write_bytes(b"changed producer")
+    assert dataset.capture_bytes(capture) == raw
+    with dataset.validation() as view:
+        alias = dict(capture)
+        del alias["encoding"]
+        with pytest.raises(ValueError, match="dataset hash mismatch"):
+            view.snapshots(alias)
+    path.write_bytes(zlib.compress(raw[:-1] + b"x"))
+    with pytest.raises(ValueError, match="dataset hash mismatch"):
+        load_dataset(dataset.root)
 
 
 def test_prepared_generic_capture_rejects_wrong_stack_size(tmp_path):

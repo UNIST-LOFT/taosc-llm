@@ -1104,6 +1104,10 @@ class SearchEngine:
             if case not in score.ignored:
                 return None
             if case in known:
+                # A normal exit can be known even when a truncated capture
+                # leaves activation unknown. It is not a proved missed hit.
+                if score.ignored[case] == "candidate-unknown":
+                    continue
                 if score.ignored[case] != "other-crash":
                     return None
                 other_crash = True

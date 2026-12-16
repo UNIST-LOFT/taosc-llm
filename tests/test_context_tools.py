@@ -108,6 +108,12 @@ def query(context, name, **args):
     return context.call_tool(name, {"context_id": context.context_id, **args})
 
 
+def record_result(context, evaluation):
+    result_id = context.reference(digest(canonical(evaluation)), kind='r')
+    context._results[result_id] = evaluation
+    return result_id
+
+
 def proposal(context, **changes):
     value = {"schema_version": 1, "context_id": context.context_id, "decision": "candidate", "predicate": "rax < 0",
              "evidence_ids": ["function:0"], "assumptions": [], "reason": "Offline fixture only; no verified claim."}
@@ -164,11 +170,12 @@ def test_termination_context_has_no_executable_destination(tmp_path, patch_forma
     ('get_case', {'case_id': 'function:0'}),
     ('evaluate_predicate', {'predicate': '0'}),
     ('test_candidate', {'predicate': '0'}),
-    ('get_candidate_result', {'result_id': 'earlier'}),
+    ('get_candidate_result', {}),
 ])
 def test_each_tool_revalidates_after_an_earlier_success(context, name, args):
     assert query(context, 'get_patch_context')['ok']
-    context._results['earlier'] = {'cases': []}
+    if name == 'get_candidate_result':
+        args = {'result_id': record_result(context, {'cases': []})}
     context.dataset.artifact('fixture.orig').write_bytes(b'changed between tools')
     result = query(context, name, **args)
     assert result['ok'] is False
@@ -316,8 +323,8 @@ def test_only_cwe_stack_is_projected_to_model(tmp_path, family):
 
 
 def test_unavailable_result_capture_rejects_state_and_cursor(context):
-    context._results["unavailable-result"] = {"cases": [{"case_id": "function:0", "capture": None}]}
-    args = {"case_id": "function:0", "result_id": "unavailable-result"}
+    result_id = record_result(context, {"cases": [{"case_id": "function:0", "capture": None}]})
+    args = {"case_id": "function:0", "result_id": result_id}
     unavailable = query(context, "get_case", **args)
     assert unavailable["ok"] and "states" not in unavailable and "note" in unavailable
     assert "zero_hits" not in unavailable
@@ -327,6 +334,43 @@ def test_unavailable_result_capture_rejects_state_and_cursor(context):
     assert query(context, "get_case", **args, cursor="malformed")["error"]["code"] == "invalid_cursor"
     analysis = query(context, "get_function_analysis", procedure_id="procedure:0x1000", view="decompilation")
     assert query(context, "get_case", **args, cursor=analysis["next_cursor"])["error"]["code"] == "invalid_cursor"
+
+
+@pytest.mark.parametrize('path', ['manifest.json', 'cases.jsonl', 'patch-instructions.json',
+                                  'workdir/fixture.brcached.brobs.json'])
+def test_static_queries_recheck_manifest_inventory_and_plan(context, path):
+    import os
+    artifact = context.dataset.root / path
+    original = artifact.read_bytes()
+    before = artifact.stat()
+    assert query(context, 'get_patch_context')['ok']
+    artifact.write_bytes(original[:-1] + b'!')
+    os.utime(artifact, ns=(before.st_atime_ns, before.st_mtime_ns))
+    for name, args in [('get_patch_context', {}), ('get_function_analysis', {
+            'procedure_id': 'procedure:0x1000', 'view': 'instructions'})]:
+        assert query(context, name, **args)['error']['code'] == 'backend_error'
+    with pytest.raises(ValueError):
+        context.verify_artifacts()
+
+
+def test_result_queries_reject_changed_private_evaluation(context):
+    result_id = query(context, 'evaluate_predicate', predicate='0')['result_id']
+    context._results[result_id]['cases'][0]['report']['candidate']['outcome'] = 'target_crash'
+    for name, args in [('get_candidate_result', {}), ('list_cases', {}), ('get_case', {'case_id': 'function:0'})]:
+        assert query(context, name, result_id=result_id, **args)['error']['code'] == 'backend_error'
+
+
+@pytest.mark.parametrize('view,correction', [('instructions', 'window.address'), ('references', 'site='),
+                                              ('decompilation', 'procedure_id')])
+def test_analysis_rejects_misplaced_function_arguments_with_recovery(context, view, correction):
+    args = {'procedure_id': 'procedure:0x1000', 'view': view}
+    for misplaced in ({'address': '0x1000'}, {'facet': 'cfg'}):
+        error = query(context, 'get_function_analysis', **args, **misplaced)['error']
+        assert error['code'] == 'out_of_scope'
+        assert 'view=function' in error['message'] and correction in error['message']
+    valid = {'instructions': {'window': {'address': '0x1000'}}, 'references': {'site': 'patch'},
+             'decompilation': {}}[view]
+    assert query(context, 'get_function_analysis', **args, **valid)['ok']
 
 
 def test_analysis_pagination_and_cursor_scope(context):
@@ -568,6 +612,60 @@ def test_observation_case_detail_never_hydrates_the_whole_population(tmp_path, m
     assert detail['observation_view']['same_register_contrast']['case_id'] == 'function:0'
 
 
+def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_path, monkeypatch):
+    dataset = observation_context(tmp_path, monkeypatch).dataset
+    rows = dataset.cases()
+    # Separate paths sharing one digest must be checked independently, but
+    # only when selected. The target and normal cases differ in slot 61.
+    raw = (dataset.root / 'obs-1.brch').read_bytes()
+    for n in range(2, 66):
+        path = dataset.root / f'obs-{n}.brch'
+        path.write_bytes(raw)
+        rows.append({**rows[1], 'id': f'function:{n}', 'capture': {**rows[1]['capture'], 'path': path.name}})
+    inventory = b''.join(canonical(row) + b'\n' for row in rows)
+    (dataset.root / 'cases.jsonl').write_bytes(inventory)
+    manifest = {**dataset.manifest, 'cases': {'path': 'cases.jsonl', 'sha256': digest(inventory)}}
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    context = prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'new-context')
+    evaluated = query(context, 'evaluate_predicate', predicate='0')
+    result_id = evaluated['result_id']
+    opened = []
+    original_open = Path.open
+    def track(path, *args, **kwargs):
+        if path.suffix == '.brch':
+            opened.append(path.name)
+        return original_open(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', track)
+    assert query(context, 'get_patch_context')['patch_context'] == context.projection
+    assert query(context, 'get_function_analysis', procedure_id='procedure:0x1000', view='instructions')['ok']
+    assert not opened
+    assert query(context, 'get_case', case_id='function:65', include_all_obs=True)['states']['total'] == 4
+    assert opened == ['obs-65.brch']
+    for args in ({}, {'result_id': result_id}):
+        opened.clear()
+        first = query(context, 'list_cases', **args)
+        assert first['search']['remaining'] == 2
+        assert opened == [f'obs-{n}.brch' for n in range(64)]
+        opened.clear()
+        last = query(context, 'list_cases', cursor=first['next_cursor'], **args)
+        assert last['search']['complete'] and opened == ['obs-64.brch', 'obs-65.brch']
+    opened.clear()
+    assert query(context, 'get_candidate_result', result_id=result_id) == evaluated
+    assert sorted(opened) == [f'obs-{n}.brch' for n in range(4)]
+    (dataset.root / 'obs-65.brch').write_bytes(b'changed')
+    assert query(context, 'get_candidate_result', result_id=result_id) == evaluated
+    assert query(context, 'list_cases')['search']['matched'] == 64
+    assert query(context, 'get_case', case_id='function:65')['error']['code'] == 'backend_error'
+    similar = query(context, 'list_cases', same_as={'case_id': 'function:65', 'features': ['domain']})
+    assert similar['error']['code'] == 'backend_error'
+    for name in ('evaluate_predicate', 'test_candidate'):
+        assert query(context, name, predicate='0')['error']['code'] == 'backend_error'
+    (dataset.root / 'obs-0.brch').write_bytes(b'changed witness')
+    assert query(context, 'get_candidate_result', result_id=result_id)['error']['code'] == 'backend_error'
+
+
 def test_bound_slot_inventory_and_distinguishing_benign_example(tmp_path, monkeypatch):
     context = observation_context(tmp_path, monkeypatch)
     inventory = context.projection['observation_slots']
@@ -781,12 +879,12 @@ def test_actual_failure_witnesses_include_late_slots_without_private_metadata(tm
     assert sample_cases(context.dataset, records) == sample_cases(context.dataset, list(reversed(records)))
     public = json.dumps(query(context, 'get_candidate_result', result_id=result['result_id']))
     assert '/private/' not in public and '0xabcdef' not in public
-    context._results['outcome-only'] = {'predicate': '0', 'cases': [{
+    result_id = record_result(context, {'predicate': '0', 'cases': [{
         'case_id': 'function:1', 'status': 'not_rejected',
-        'outcome': {'outcome': 'normal'}, 'capture': None, 'branches': None}]}
-    unavailable = query(context, 'get_case', case_id='function:1', result_id='outcome-only', include_all_obs=True)
+        'outcome': {'outcome': 'normal'}, 'capture': None, 'branches': None}]})
+    unavailable = query(context, 'get_case', case_id='function:1', result_id=result_id, include_all_obs=True)
     assert unavailable['ok'] and 'states' not in unavailable
-    examples = query(context, 'list_cases', result_id='outcome-only')['non_crash']
+    examples = query(context, 'list_cases', result_id=result_id)['non_crash']
     assert examples and 'observations' not in examples[0]
 
 

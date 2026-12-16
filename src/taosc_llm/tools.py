@@ -4,6 +4,7 @@ from __future__ import annotations
 import secrets
 
 from .context import MAX_EXPRESSION, SynthesisContext, canonical, digest, keys, strict_json
+from .dataset import _UnknownCase
 
 STATE_PAGE_SIZE = 3
 _CLAMP_PREVIEW_SIZE = 8
@@ -47,9 +48,11 @@ def tool_definitions():
     specs = [
         ("get_patch_context", "Context is already inline. Request poc_log only for detailed POC diagnostics.",
          {"view": choice(("context", "poc_log")), "cursor": cursor}, []),
-        ("get_function_analysis", "Read a frozen procedure using its canonical procedure_id from context.analysis.procedures, not a role or address. view=function lists available facets; select facet there for local CFG or value flow. Instruction windows count instructions. view=references requires site=patch or destination.",
+        ("get_function_analysis", "Read a frozen procedure using its canonical procedure_id from context.analysis.procedures, not a role or address. ONLY view=function accepts facet and top-level address. Omit both for instructions (use window.address; bounds count instructions), decompilation and references (requires site=patch or destination). view=function without facet lists availability.",
          {"procedure_id": {**identifier, "description": "Exact procedure_id returned in context.analysis.procedures (for example procedure:0x1000)."}, "view": choice(("function", "instructions", "decompilation", "references")),
-          "facet": {**choice(FUNCTION_FACETS), "description": "Only with view=function; omit to inspect availability first."}, "address": {"type": "string", "minLength": 1, "maxLength": 20},
+          "facet": {**choice(FUNCTION_FACETS), "description": "Only with view=function; omit to inspect availability first."},
+          "address": {"type": "string", "minLength": 1, "maxLength": 20,
+                      "description": "Only with view=function and a facet other than native_api. For instructions use window.address instead."},
           "site": choice(("patch", "destination")), "window": obj({
               "address": {"type": "string", "minLength": 1, "maxLength": 20},
               "before": {"type": "integer", "minimum": 0, "maximum": 100},
@@ -163,7 +166,14 @@ def _model_candidate(context, expression):
 def _known_result(context, result_id):
     if result_id not in context._results:
         raise ToolError("out_of_scope", "use a returned result_id")
-    return context._results[result_id]
+    result = context._results[result_id]
+    # Host evaluations and refinement incumbents use the same content-bound
+    # handle. Authenticate the retained report before selecting any witnesses.
+    if (context._references.get('r:' + digest(canonical(result))) != result_id
+            or result.get('dataset_id', context.dataset.dataset_id) != context.dataset.dataset_id
+            or ('observation' in result and result['observation'] != context.dataset.manifest['observation'])):
+        raise ValueError('result identity mismatch')
+    return result
 
 
 def _case_examples(context, dataset, args, *, check=None):
@@ -182,37 +192,37 @@ def _case_examples(context, dataset, args, *, check=None):
         if candidate_filters or candidate_similarity or divergence:
             raise ToolError("invalid_arguments", "candidate_outcome, activation and first_divergence require result_id; "
                             "call evaluate_predicate or test_candidate, then use its returned result_id")
-    try:
-        # Apply cheap scope restrictions before opening any warm-cache records.
+    # Restrict the authenticated inventory before copying rows or opening case
+    # payloads. An integrity failure here is not a model argument error.
+    if evaluation is None:
+        entries = [row['id'] for row in dataset._case_rows()
+                   if (domain == 'all' or domain == row['domain'])
+                   and ('mutation' not in filters or row['domain'] == 'function')]
+    else:
+        entries = [item for item in evaluation['cases']
+                   if domain == 'all' or item['case_id'].startswith(domain + ':')]
+    if offset and offset >= len(entries):
+        raise ToolError('invalid_cursor', 'cursor outside case search')
+    end = min(offset + DISCOVERY_LIMIT, len(entries))
+    window = entries[offset:end]
+    cache = context.cache_dir or context.run_dir / 'cache'
+    population = case_records(dataset, None if evaluation is None else {**evaluation, 'cases': window},
+                              cases=(dataset.case(key) for key in window) if evaluation is None else None,
+                              cache_dir=cache, check=check, refresh=True)
+    if same_as and not any(record['report']['case_id'] == same_as['case_id'] for record in population):
         if evaluation is None:
-            entries = dataset.cases(domain)
-            if 'mutation' in filters:
-                entries = [case for case in entries if case['domain'] == 'function']
+            try:
+                reference = dataset.case(same_as['case_id'])
+            except _UnknownCase:
+                raise ToolError('out_of_scope', 'similarity case is outside this population') from None
+            population.extend(case_records(dataset, cases=[reference], cache_dir=cache, check=check))
         else:
-            entries = [item for item in evaluation.get('cases', [])
-                       if domain == 'all' or item['case_id'].startswith(domain + ':')]
-        # Frozen inventory/result order is deterministic without a corpus sort.
-        if offset and offset >= len(entries):
-            raise ToolError('invalid_cursor', 'cursor outside case search')
-        end = min(offset + DISCOVERY_LIMIT, len(entries))
-        window = entries[offset:end]
-        cache = context.cache_dir or context.run_dir / 'cache'
-        population = case_records(dataset, None if evaluation is None else {**evaluation, 'cases': window},
-                                  cases=window if evaluation is None else None, cache_dir=cache, check=check, refresh=True)
-        if same_as and not any(record['report']['case_id'] == same_as['case_id'] for record in population):
-            if evaluation is None:
-                try:
-                    reference = dataset.case(same_as['case_id'])
-                except ValueError:
-                    raise KeyError('similarity case is outside this population') from None
-                population.extend(case_records(dataset, cases=[reference], cache_dir=cache, check=check))
-            else:
-                reference = next((item for item in evaluation.get('cases', [])
-                                  if item['case_id'] == same_as['case_id']), None)
-                if reference is None:
-                    raise KeyError('similarity case is outside this result')
-                population.extend(case_records(dataset, {**evaluation, 'cases': [reference]},
-                                               cache_dir=cache, check=check, refresh=True))
+            reference = next((item for item in evaluation['cases'] if item['case_id'] == same_as['case_id']), None)
+            if reference is None:
+                raise ToolError('out_of_scope', 'similarity case is outside this result')
+            population.extend(case_records(dataset, {**evaluation, 'cases': [reference]},
+                                           cache_dir=cache, check=check, refresh=True))
+    try:
         records = select_cases(dataset, population, domain, filters, same_as)
     except KeyError as error:
         raise ToolError("out_of_scope", str(error)) from None
@@ -249,18 +259,17 @@ def _case_examples(context, dataset, args, *, check=None):
     return result
 
 
-def _result(context, dataset, result_id, *, check=None):
+def _result(dataset, evaluation, *, check=None, retained=False):
     from .presentation import feedback
-    result = _known_result(context, result_id)
-    return {"result_id": result_id, "predicate": result.get("predicate"),
-            "mode": result.get("evaluation_mode", "recorded"), **feedback(dataset, result, check=check)}
+    return {"predicate": evaluation.get("predicate"), "mode": evaluation.get("evaluation_mode", "recorded"),
+            **feedback(dataset, evaluation, check=check, verify_witnesses=retained)}
 
 
 def _resolve_case(dataset, case_id):
     from .cases import resolve_case
     try:
         return resolve_case(dataset, case_id)
-    except ValueError:
+    except _UnknownCase:
         raise ToolError("out_of_scope", "use a returned case_id") from None
 
 
@@ -289,14 +298,14 @@ def _case_detail(context, dataset, args, *, check=None):
     from .cases import _capture, _neutral_record, _original_case
     from .evidence import project_case
     from .presentation import compact_case
-    case = _resolve_case(dataset, args["case_id"])
     result_id = args.get("result_id")
     evaluation = _known_result(context, result_id) if result_id else {}
     evaluated = None
     if result_id:
-        evaluated = next((item for item in evaluation.get("cases", []) if item["case_id"] == case["id"]), None)
+        evaluated = next((item for item in evaluation['cases'] if item['case_id'] == args['case_id']), None)
         if evaluated is None:
             raise ToolError("out_of_scope", "case is not in that result")
+    case = _resolve_case(dataset, args["case_id"])
     neutral_record = None if result_id else _neutral_record(
         dataset, case, context.cache_dir or context.run_dir / 'cache', check=check)
     if result_id:
@@ -471,14 +480,18 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
         if args.get("context_id") != context.context_id:
             raise ToolError("stale_context", "context ID mismatch")
         _validate(args, definitions[name]["parameters"])
-        if name in ("evaluate_predicate", "test_candidate"):
-            # A rejected expression cannot read evidence, publish a result or
-            # execute a target. Successful parsing grants no trust: below we
-            # still authenticate the whole dataset and parse its bound family.
+        evaluating = name in ("evaluate_predicate", "test_candidate")
+        if evaluating:
+            # Reject malformed predicates before any dataset I/O. Both offline
+            # and host evaluation still authenticate the complete population.
             _model_candidate(context, args["predicate"])
-        scope = (context.dataset.validation() if operation_check is None
-                 else context.dataset.validation(check=operation_check))
+            validate = context.dataset.validation
+        else:
+            validate = context.dataset.read_validation
+        scope = validate() if operation_check is None else validate(check=operation_check)
         with scope as dataset:
+            if dataset.dataset_id != context._audit['dataset_id']:
+                raise ValueError('context dataset identity mismatch')
             if name == "get_patch_context":
                 if args.get("view", "context") == "poc_log":
                     result = _poc_log(context, dataset, args)
@@ -493,7 +506,9 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             elif name == "get_case":
                 result = _case_detail(context, dataset, args, check=operation_check)
             elif name == "get_candidate_result":
-                result = _result(context, dataset, args["result_id"], check=operation_check)
+                evaluation = _known_result(context, args['result_id'])
+                result = _result(dataset, evaluation, check=operation_check, retained=True)
+                result['result_id'] = args['result_id']
             else:
                 from .evaluation import evaluate_dataset
                 candidate = _candidate(dataset, args["predicate"],
@@ -507,14 +522,20 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                     operation_check=operation_check)
                 if operation_check is not None:
                     operation_check()
-                result_id = context.reference(digest(canonical(evaluation)), kind="r")
-                context._results[result_id] = evaluation
-                result = _result(context, dataset, result_id, check=operation_check)
+                result_digest = digest(canonical(evaluation))
+                result = _result(dataset, evaluation, check=operation_check)
                 if repeated:
                     result['warning'] = ('This predicate was already evaluated. Use get_candidate_result with its '
                                          'result_id for unchanged incumbents. This call followed host execution policy: '
                                          'only authenticated full-vector-equivalent concrete captures are reused; '
                                          'retained function replay runs again and unavailable cases may execute again.')
+        if operation_check is not None:
+            operation_check()
+        if evaluating:
+            # A deadline during projection or scope exit must not issue a handle.
+            result_id = context.reference(result_digest, kind='r')
+            context._results[result_id] = evaluation
+            result['result_id'] = result_id
         return {**base, "ok": True, **result}
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}

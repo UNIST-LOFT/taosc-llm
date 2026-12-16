@@ -112,6 +112,8 @@ let toolCalls = 0;
 let modelTurns = 0;
 let serial = 0;
 let timer;
+let providerDeadline;
+let hostRemainingMs;
 let inputBuffer = Buffer.alloc(0);
 const pending = new Map();
 const usedIds = new Set();
@@ -306,7 +308,7 @@ function validateStart(frame) {
   insist(typeof frame.system_prompt === 'string' && typeof frame.user_prompt === 'string' && isAbsolute(frame.private_dir));
   const p = frame.provider;
   exactKeys(p, ['base_url', 'model', 'context_window', 'max_tokens', 'timeout_seconds', 'max_turns', 'max_tool_calls',
-    'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations']);
+    'host_evaluation_timeout_seconds', 'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations']);
   insist(p.reasoning_effort === null || REASONING_EFFORTS.includes(p.reasoning_effort), 'configuration_error');
   insist(text(p.base_url) && !/[\x00-\x20\x7f]/.test(p.base_url) && text(p.model), 'configuration_error');
   let base;
@@ -317,7 +319,9 @@ function validateStart(frame) {
     insist(p.base_url === 'https://ollama.com/v1', 'configuration_error');
   }
   chatEndpoint = new URL(base.href.replace(/\/$/, '') + '/chat/completions').href;
-  insist([p.context_window, p.max_tokens, p.max_turns, p.max_tool_calls].every(positive) && Number.isFinite(p.timeout_seconds) && p.timeout_seconds > 0 && p.timeout_seconds * 1000 <= 2147483647, 'configuration_error');
+  insist([p.context_window, p.max_tokens, p.max_turns, p.max_tool_calls].every(positive), 'configuration_error');
+  insist([p.timeout_seconds, p.host_evaluation_timeout_seconds].every(
+    seconds => positive(seconds) && seconds * 1000 <= 2147483647), 'configuration_error');
   insist(Array.isArray(frame.tools) && frame.tools.length === TOOL_NAMES.length, 'invalid_tool_schema');
   insist(new Set(frame.tools.map(t => t.name)).size === TOOL_NAMES.length && frame.tools.every(t => TOOL_NAMES.includes(t.name)), 'invalid_tool_schema');
   for (const tool of frame.tools) {
@@ -337,7 +341,7 @@ function retryDelay(value) {
 async function guardedFetch(input, init) {
   const url = new URL(input instanceof Request ? input.url : input);
   insist(chatEndpoint && url.href === chatEndpoint && (init?.method ?? (input instanceof Request ? input.method : 'GET')) === 'POST', 'transport_rejected');
-  insist(!failure && !requests.some(r => r.active || !r.complete), 'transport_rejected');
+  insist(!failure && !pending.size && remoteSettled(), 'transport_rejected');
   const record = { active: true, complete: false, usage: null };
   requests.push(record);
   const requestIndex = requests.length;
@@ -476,6 +480,27 @@ function prepareArguments(tool, args) {
   return result;
 }
 
+// Only a serialized test_candidate wait can spend the host balance. Never
+// suspend an active provider request or give the continuation a fresh turn.
+function beginEvaluation() {
+  const started = performance.now();
+  const remaining = providerDeadline - started;
+  if (pending.size || !remoteSettled()) stop('provider_unsettled');
+  if (remaining <= 0) stop('timeout');
+  if (failure) throw new SafeError(failure);
+  clearTimeout(timer);
+  timer = setTimeout(() => stop('host_evaluation_timeout'), Math.ceil(hostRemainingMs));
+  return () => {
+    clearTimeout(timer);
+    if (failure) return;
+    const now = performance.now();
+    hostRemainingMs -= now - started;
+    if (hostRemainingMs <= 0) { stop('host_evaluation_timeout'); return; }
+    providerDeadline = now + remaining;
+    timer = setTimeout(() => stop('timeout'), Math.ceil(remaining));
+  };
+}
+
 function toolBridge(tool) {
   return {
     ...tool, label: tool.name, executionMode: 'sequential',
@@ -490,13 +515,19 @@ function toolBridge(tool) {
       let requestId;
       do { requestId = `tool-${++serial}`; } while (usedIds.has(requestId));
       usedIds.add(requestId);
-      const result = await new Promise((resolveResult, reject) => {
-        const onAbort = () => { pending.delete(requestId); reject(new SafeError('cancelled')); };
-        const clean = () => signal?.removeEventListener('abort', onAbort);
-        pending.set(requestId, { resolve: resolveResult, reject, clean });
-        signal?.addEventListener('abort', onAbort, { once: true });
-        emit({ type: 'tool_request', request_id: requestId, context_id: start.context_id, tool: tool.name, arguments: args });
-      });
+      const evaluation = tool.name === 'test_candidate';
+      const resume = evaluation ? beginEvaluation() : undefined;
+      let result;
+      try {
+        result = await new Promise((resolveResult, reject) => {
+          const onAbort = () => { pending.delete(requestId); reject(new SafeError('cancelled')); };
+          const clean = () => signal?.removeEventListener('abort', onAbort);
+          pending.set(requestId, { resolve: resolveResult, reject, clean, evaluation });
+          signal?.addEventListener('abort', onAbort, { once: true });
+          emit({ type: 'tool_request', request_id: requestId, context_id: start.context_id, tool: tool.name, arguments: args });
+        });
+      } finally { resume?.(); }
+      if (failure) throw new SafeError(failure);
       return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {} };
     },
   };
@@ -534,6 +565,8 @@ async function run(frame, options, keyPromise) {
     const routing = openRouterRouting(frame.provider);
     validStart = true;
     usedIds.add(frame.request_id);
+    hostRemainingMs = frame.provider.host_evaluation_timeout_seconds * 1000;
+    providerDeadline = performance.now() + frame.provider.timeout_seconds * 1000;
     timer = setTimeout(() => stop('timeout'), frame.provider.timeout_seconds * 1000);
     const privateInfo = await stat(frame.private_dir);
     insist(privateInfo.isDirectory() && (privateInfo.mode & 0o077) === 0, 'isolation_error');
@@ -699,6 +732,10 @@ function receive(frame, options, keyPromise) {
     outcomeWaiter.resolve(frame);
     // Reject duplicate host outcomes before the awaiting continuation runs.
     outcomeWaiter = undefined;
+  } else if (frame.type === 'host_evaluation_timeout') {
+    exactKeys(frame, ['protocol_version', 'run_id', 'request_id', 'type']);
+    insist(pending.get(frame.request_id)?.evaluation);
+    stop('host_evaluation_timeout');
   } else if (frame.type === 'cancel') {
     exactKeys(frame, ['protocol_version', 'run_id', 'request_id', 'type']);
     insist(!usedIds.has(frame.request_id));

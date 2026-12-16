@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -24,6 +25,11 @@ from .provider import ProviderConfig
 
 MAX_FRAME = 4 * 1024 * 1024
 SESSION_REVIEW_MAX_TOKENS = 32768
+_SETTLEMENT_SECONDS = 20
+# Load the worker alongside the Python protocol, not after a potentially long
+# preparation or between attempts from an editable, possibly updated checkout.
+_ADAPTER = files("taosc_llm").joinpath("pi/adapter.mjs")
+_ADAPTER_SOURCE = _ADAPTER.read_bytes()
 
 
 def review_max_tokens(provider: ProviderConfig) -> int:
@@ -51,8 +57,22 @@ def adapter_command(sdk_root: Path | None = None) -> list[str]:
     node = shutil.which(os.environ.get("TAOSC_LLM_NODE", "node"))
     if node is None:
         raise AdapterError("Node >=22.19 is required")
-    return [node, str(files("taosc_llm").joinpath("pi/adapter.mjs")),
-            "--sdk-root", str(root)]
+    return [node, str(_ADAPTER), "--sdk-root", str(root)]
+
+
+@contextmanager
+def pinned_adapter(command: list[str]):
+    """Keep one private ESM entry point for the run, retaining Node flags and SDK root."""
+    if str(_ADAPTER) not in command:
+        yield command
+        return
+    with TemporaryDirectory(prefix="taosc-llm-adapter-") as directory:
+        entry = Path(directory) / "adapter.mjs"
+        entry.write_bytes(_ADAPTER_SOURCE)
+        entry.chmod(0o400)
+        pinned = command.copy()
+        pinned[pinned.index(str(_ADAPTER))] = str(entry)
+        yield pinned
 
 
 @dataclass(frozen=True)
@@ -64,13 +84,15 @@ class FinalReview:
 
 def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, session_feedback: bool) -> str:
     budgets = {key: getattr(provider, key) for key in (
-        "context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls")}
+        "context_window", "max_tokens", "timeout_seconds", "host_evaluation_timeout_seconds",
+        "max_turns", "max_tool_calls")}
     review = (" After the host outcome, a separate tool-free Markdown review may be requested in this session."
               if session_feedback else "")
     # Put the authoritative identity after all untrusted evidence and historical responses.
     identity = {"schema_version": 1, "context_id": context.context_id}
     return (context.initial_prompt() + "\nHost client budgets (not provider maxima): " + json.dumps(budgets)
-            + ". Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."
+            + ". Only test_candidate uses the separate cumulative host evaluation budget."
+            + " Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."
             + review + "\nHost proposal contract for THIS round: use this context_id in every tool call. "
             "Copy both fixed fields into your final JSON: " + json.dumps(identity) + ". "
             "Seven keys TOTAL: schema_version, context_id, decision, predicate, evidence_ids, assumptions, reason. "
@@ -167,20 +189,38 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 raise AdapterError("invalid adapter failure code")
             return frame
 
+        async def before_settlement(awaitable):
+            # Recompute from the absolute deadline; no fresh budget per frame.
+            return await asyncio.wait_for(awaitable, tool_deadline + _SETTLEMENT_SECONDS - time.monotonic())
+
+        async def dispatch(frame):
+            task = asyncio.create_task(asyncio.to_thread(
+                context.call_tool, frame["tool"], frame["arguments"],
+                operation_check=check_tool_operation))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                tool_cancelled.set()
+                await task  # Drain admitted native work before disposing the worker.
+                raise
+
         async def conversation():
-            nonlocal inspected
+            nonlocal inspected, tool_deadline
             assert process is not None and process.stdout is not None
             tool_transport_closed = False
+            host_remaining = provider.host_evaluation_timeout_seconds
             while True:
-                frame = receive(await process.stdout.readline())
+                frame = receive(await before_settlement(process.stdout.readline()))
                 if frame["type"] in ("turn_complete", "turn_failed"):
                     result = final(frame)
+                    if host_remaining <= 0 and frame["type"] != "turn_failed":
+                        raise AdapterError("completion after host evaluation timeout")
                     record("adapter", frame)
                     result["host_inspected_context"] = inspected
                     result["host_checked_predicates"] = sorted(checked)
                     if on_complete is not None and frame["type"] == "turn_complete":
                         return result
-                    await process.wait()
+                    await before_settlement(process.wait())
                     if process.returncode != (0 if frame["type"] == "turn_complete" else 1):
                         raise AdapterError("adapter exit disagrees with terminal frame")
                     return result
@@ -192,18 +232,33 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 if len(seen) > provider.max_tool_calls:
                     raise AdapterError("adapter tool limit exceeded")
                 record("adapter", frame)
-                # One host tool at a time. Cancellation drains native work before
-                # stopping the adapter; the evaluator owns bounded process-group
-                # execution and worker limits.
-                task = asyncio.create_task(asyncio.to_thread(
-                    context.call_tool, frame["tool"], frame["arguments"],
-                    operation_check=check_tool_operation))
-                try:
-                    result = await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    tool_cancelled.set()
-                    await task
-                    raise
+                if frame["tool"] == "test_candidate":
+                    # Serial dispatch: only this worker observes the host deadline.
+                    # Settlement slack cannot admit another evaluation.
+                    started = time.monotonic()
+                    provider_remaining = tool_deadline - started
+                    if provider_remaining <= 0:
+                        raise TimeoutError("provider operation expired")
+                    tool_deadline = started + host_remaining
+                    try:
+                        result = await asyncio.wait_for(dispatch(frame), host_remaining)
+                    except asyncio.TimeoutError:
+                        host_remaining = 0
+                    finished = time.monotonic()
+                    host_remaining = min(host_remaining, tool_deadline - finished)
+                    tool_deadline = finished + (provider_remaining if host_remaining > 0 else 0)
+                    if host_remaining <= 0:
+                        # Never send a late result or accept a continuation. Node
+                        # may already have timed out and queued its own terminal.
+                        tool_transport_closed = True
+                        try:
+                            await before_settlement(send({**envelope, "type": "host_evaluation_timeout",
+                                                          "request_id": frame["request_id"]}))
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                        continue
+                else:
+                    result = await before_settlement(dispatch(frame))
                 if result.get("ok"):
                     if frame["tool"] in ("evaluate_predicate", "test_candidate"):
                         requested = frame["arguments"]["predicate"]
@@ -217,7 +272,8 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                     elif frame["tool"] != "get_candidate_result":
                         inspected = True
                 try:
-                    await send({**envelope, "type": "tool_result", "request_id": frame["request_id"], "result": result})
+                    await before_settlement(send({**envelope, "type": "tool_result",
+                                                  "request_id": frame["request_id"], "result": result}))
                 except (BrokenPipeError, ConnectionResetError):
                     # Node can time out and close stdin while host work drains.
                     # Its queued terminal is authoritative; do not replace timeout
@@ -259,15 +315,16 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 write_fd = -1
                 pipe.write(key_bytes)
             tool_deadline = time.monotonic() + provider.timeout_seconds
-            await send({**envelope, "type": "start_turn", "request_id": request_id,
-                        "provider": provider.public_dict(), "context_id": context.context_id,
-                        "system_prompt": context.system_prompt(),
-                        "user_prompt": _synthesis_prompt(context, provider, session_feedback=on_complete is not None),
-                        **({"session_feedback": True} if on_complete is not None else {}),
-                        "tools": context.tool_definitions(), "private_dir": private,
-                        "session_path": str(journal.with_suffix(".pi.jsonl").absolute()),
-                        "error_dir": str(journal.with_suffix(".errors").absolute())})
-            terminal = await asyncio.wait_for(conversation(), timeout=provider.timeout_seconds + 20)
+            await before_settlement(send({
+                **envelope, "type": "start_turn", "request_id": request_id,
+                "provider": provider.public_dict(), "context_id": context.context_id,
+                "system_prompt": context.system_prompt(),
+                "user_prompt": _synthesis_prompt(context, provider, session_feedback=on_complete is not None),
+                **({"session_feedback": True} if on_complete is not None else {}),
+                "tools": context.tool_definitions(), "private_dir": private,
+                "session_path": str(journal.with_suffix(".pi.jsonl").absolute()),
+                "error_dir": str(journal.with_suffix(".errors").absolute())}))
+            terminal = await conversation()
             if on_complete is not None and terminal["type"] == "turn_complete":
                 # Native build/evaluation is host work, outside the provider deadline.
                 review = await on_complete(terminal)
@@ -282,7 +339,8 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                                 "review_prompt": prompt, "review_reasoning_effort": effort,
                                 "review_max_tokens": review_max_tokens(provider) if prompt is not None else None})
                     assert process.stdout is not None
-                    frame = receive(await asyncio.wait_for(process.stdout.readline(), provider.timeout_seconds + 20))
+                    frame = receive(await asyncio.wait_for(process.stdout.readline(),
+                                                           provider.timeout_seconds + _SETTLEMENT_SECONDS))
                     record("adapter", frame)
                     common = {*envelope, "type", "request_id", "remote_settled", "request_count",
                               "model_turns", "tool_calls", "usage"}

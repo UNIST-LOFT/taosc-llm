@@ -142,7 +142,8 @@ def _read_capture_metadata(dataset):
 
 def _snapshots(dataset, capture):
     """Authenticate a capture even when called outside an evaluation/tool scope."""
-    with dataset.validation() as validated:
+    from .dataset import _inspection
+    with _inspection(dataset) as validated:
         return _validated_snapshots(validated, capture, _capture_metadata(validated))
 
 
@@ -678,6 +679,8 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
               'evaluation_mode': 'host' if execute else 'offline',
               'quality': summarize_quality(item['report'] for item in results),
               'report_summary': summarize_reports(item['report'] for item in results)}
+    if 'generation_exclusions' in dataset.manifest:
+        result['generation_exclusions'] = dict(dataset.manifest['generation_exclusions'])
     if replay_result is not None:
         result['replay'] = replay_result['replay']
         result['candidate_id'] = _digest({'base': base_identity,

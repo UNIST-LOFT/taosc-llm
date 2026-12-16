@@ -5,7 +5,7 @@ import pytest
 
 from taosc_llm.context import digest, prepare_context
 from taosc_llm.dataset import canonical, load_dataset
-from test_context_tools import make_dataset, proposal, query
+from test_context_tools import make_dataset, proposal, query, record_result
 
 
 def context_for(tmp_path, count=70):
@@ -99,26 +99,26 @@ def test_register_filter_rejects_non_i64_values_even_without_matches(tmp_path, v
 
 def test_missing_candidate_state_cannot_match_baseline_register(tmp_path):
     context = context_for(tmp_path, 1)
-    context._results["outcome-only"] = {"cases": [{"case_id": "function:0", "domain": "function",
+    result_id = record_result(context, {"cases": [{"case_id": "function:0", "domain": "function",
         "status": "not_rejected", "reason": "observed-not-same-crash", "source": "executed",
-        "outcome": {"outcome": "normal"}, "branches": None}]}
-    result = query(context, "list_cases", domain="all", result_id="outcome-only", filters={"register": {
+        "outcome": {"outcome": "normal"}, "branches": None}]})
+    result = query(context, "list_cases", domain="all", result_id=result_id, filters={"register": {
         "register": "rax", "op": "eq", "value": "-3", "hit": "any"}})
     assert result["ok"] and result["crash"] == result["non_crash"] == []
-    detail = query(context, "get_case", case_id="function:0", result_id="outcome-only")
+    detail = query(context, "get_case", case_id="function:0", result_id=result_id)
     assert detail["case"]["candidate"] == "normal"
     assert "activation" not in detail["case"] and "states" not in detail
 
 
 def test_non_equivalent_capture_is_not_candidate_search_evidence(tmp_path):
     context = context_for(tmp_path, 1)
-    context._results["mismatch"] = {"predicate": "rax < 0", "cases": [{
+    result_id = record_result(context, {"predicate": "rax < 0", "cases": [{
         "case_id": "function:0", "domain": "function", "status": "not_rejected",
-        "outcome": {"outcome": "normal"}, "capture": context.dataset.case("function:0")["capture"]}]}
-    result = query(context, "list_cases", domain="all", result_id="mismatch", filters={"register": {
+        "outcome": {"outcome": "normal"}, "capture": context.dataset.case("function:0")["capture"]}]})
+    result = query(context, "list_cases", domain="all", result_id=result_id, filters={"register": {
         "register": "rax", "op": "eq", "value": "-3", "hit": "any"}})
     assert result["ok"] and result["crash"] == result["non_crash"] == []
-    detail = query(context, "get_case", case_id="function:0", result_id="mismatch")
+    detail = query(context, "get_case", case_id="function:0", result_id=result_id)
     assert "activation" not in detail["case"] and "states" not in detail
 
 
@@ -149,22 +149,22 @@ def test_feedback_finds_late_target_failure_and_unavailable_evidence(tmp_path):
         from taosc_llm.evidence import project_case
         case['report'] = project_case(context.dataset, prepared, case, predicate='0')
         cases.append(case)
-    context._results["many"] = {"predicate": "0", "status": "reject_same_crash", "cases": cases}
-    result = query(context, "get_candidate_result", result_id="many")
+    result_id = record_result(context, {"predicate": "0", "status": "reject_same_crash", "cases": cases})
+    result = query(context, "get_candidate_result", result_id=result_id)
     assert result["ok"] and result["missed_target_crashes"]["count"] == 1
     assert [case["case_id"] for case in result["missed_target_crashes"]["examples"]] == ["function:68"]
     assert result['diagnostics']['quality']['counts']['unavailable'] == 1
     assert [case['case_id'] for case in result['diagnostics']['examples']['unavailable']] == ['function:69']
     assert "cases" not in result and "summary" not in result
-    other = query(context, 'list_cases', result_id='many', filters={'candidate_outcome': 'other_crash'})
+    other = query(context, 'list_cases', result_id=result_id, filters={'candidate_outcome': 'other_crash'})
     assert other['ok'] and other['crash'] == other['non_crash'] == []
     assert other['search']['matched'] == 2
     assert [(row['case_id'], row['basis'], row['outcome']) for row in other['other_crashes']] == [
         ('function:3', 'candidate', 'other_crash'), ('function:4', 'candidate', 'other_crash')]
-    similar = query(context, 'list_cases', result_id='many',
+    similar = query(context, 'list_cases', result_id=result_id,
                     same_as={'case_id': 'function:3', 'features': ['candidate_outcome']})
     assert [row['case_id'] for row in similar['other_crashes']] == ['function:4']
-    last = query(context, 'list_cases', result_id='many', filters={'candidate_outcome': 'other_crash'},
+    last = query(context, 'list_cases', result_id=result_id, filters={'candidate_outcome': 'other_crash'},
                  cursor=other['next_cursor'])
     assert last['search']['complete'] and last['other_crashes'] == []
 
@@ -317,6 +317,10 @@ def test_returned_result_tools_reauthenticate_used_capture_bytes(tmp_path, monke
     capture = context.dataset.root / 'state.brch'
     raw = capture.read_bytes()
     capture.write_bytes(raw[:-1] + b'\xff')
+    # The known target witness cannot be returned with its old activity after
+    # the external (not prepared) capture changed.
+    assert evaluated['missed_target_crashes']['count'] == 1
+    assert query(context, 'get_candidate_result', result_id=result_id)['error']['code'] == 'backend_error'
     detail = query(context, 'get_case', case_id='system:1', result_id=result_id)
     assert detail['ok'] and detail['case']['candidate'] == 'normal' and 'states' not in detail
     assert 'authenticated' in detail['note']

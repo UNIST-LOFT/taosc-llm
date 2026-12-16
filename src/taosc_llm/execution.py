@@ -18,7 +18,7 @@ from binradar.native_exec import (
     ExecutionUnavailable, PrivateQemuRunner, native_environment, sha256,
 )
 
-from .dataset import encode_capture_bytes
+from .dataset import _ValidatedDataset, encode_capture_bytes
 
 
 def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=False) -> dict:
@@ -27,6 +27,8 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
     Every call owns a copied artifact tree, input, environment, cwd and runner.
     The ordinary collector's empty-manifest fallback is deliberately not used.
     """
+    if isinstance(dataset, _ValidatedDataset) and not dataset._full:
+        raise ValueError('read-only dataset scope cannot execute')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Commands and copied inputs must remain valid after Popen changes cwd
     # into the worker, even when the caller supplied a relative cache path.

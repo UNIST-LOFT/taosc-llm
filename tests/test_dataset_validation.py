@@ -74,6 +74,61 @@ def test_new_scope_authenticates_same_size_changes_even_with_restored_mtime(data
         assert restored.case("system:0")["domain"] == "system"
 
 
+@pytest.mark.parametrize('kind', ['input', 'capture', 'sidecar'])
+def test_read_scope_authenticates_selected_payloads_only(dataset, kind):
+    selected, other = ('system:0', 'function:2') if kind == 'input' else ('function:2', 'system:0')
+    path = owned_path(dataset, kind)
+    before = path.stat()
+    original = path.read_bytes()
+    with dataset.read_validation() as view:
+        assert view.case(selected)['id'] == selected
+    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with dataset.read_validation() as view:
+        assert view.case(other)['id'] == other
+        with pytest.raises(ValueError, match='hash mismatch|invalid-compressed-capture'):
+            view.case(selected)
+    with pytest.raises(ValueError, match='expired'):
+        view.case(other)
+    with pytest.raises(ValueError, match='hash mismatch|invalid-compressed-capture'):
+        dataset.verify_artifacts()
+
+
+def test_read_scope_rejects_native_execution_before_creating_worker(dataset, tmp_path):
+    from taosc_llm.execution import execute_capture, execute_original
+    directory = tmp_path / 'forbidden-worker'
+    with dataset.read_validation() as view:
+        case = view.case('system:0')
+        with pytest.raises(ValueError, match='read-only dataset scope'):
+            execute_original(view, case, directory)
+        with pytest.raises(ValueError, match='read-only dataset scope'):
+            execute_capture(view, case, 'p0', directory)
+    assert not directory.exists()
+
+
+def test_read_view_cannot_bypass_full_validation_even_for_visited_payloads(dataset, monkeypatch):
+    from taosc_llm import evaluation
+    from taosc_llm.evaluation import evaluate_dataset, warm_dataset
+    from taosc_llm.publication import publish_candidate, validate_publication
+    monkeypatch.setattr(evaluation, '_evaluate', lambda *a, **kw: pytest.fail('unauthenticated evaluation'))
+    path = owned_path(dataset, 'sidecar')
+    with dataset.read_validation() as view:
+        assert view.case('function:2')['capture']['complete']
+        path.write_bytes(b'changed after the read')
+        # None of these operations can reuse even that case's old read cache.
+        with pytest.raises(ValueError, match='hash mismatch'):
+            view.verify_artifacts()
+        for execute in (False, True):
+            with pytest.raises(ValueError, match='hash mismatch'):
+                evaluate_dataset(view, '0', case_ids=['system:0'], execute=execute)
+        with pytest.raises(ValueError, match='hash mismatch'):
+            warm_dataset(view)
+        with pytest.raises(ValueError, match='hash mismatch'):
+            publish_candidate(view, '0', evaluation={})
+        with pytest.raises(ValueError, match='hash mismatch'):
+            validate_publication(view, {}, '0', evaluation={})
+
+
 @pytest.mark.parametrize("kind", ["input", "analysis", "env", "capture", "sidecar", "artifact"])
 def test_scope_rejects_symlink_to_identical_external_bytes(dataset, tmp_path, kind):
     path = owned_path(dataset, kind)

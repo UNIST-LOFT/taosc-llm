@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .bridge import FinalReview, adapter_command, review_max_tokens, run_adapter
+from .bridge import FinalReview, adapter_command, pinned_adapter, review_max_tokens, run_adapter
 from .collection_metrics import candidate_admission, compare_selection, selection_case_sets, selection_objective
 from .context import SynthesisContext, canonical, prepare_context
 from .family import parse_candidate
@@ -168,7 +168,12 @@ async def synthesize_context(context: SynthesisContext, provider: ProviderConfig
                              max_rounds: int = 4, session_feedback: bool = False) -> dict:
     if type(max_rounds) is not int or not 1 <= max_rounds <= 16:
         raise ValueError("max_rounds must be between 1 and 16")
-    command = adapter_command(sdk_root)
+    with pinned_adapter(adapter_command(sdk_root)) as command:
+        return await _synthesize(context, provider, command, max_rounds, session_feedback)
+
+
+async def _synthesize(context: SynthesisContext, provider: ProviderConfig, command: list[str],
+                      max_rounds: int, session_feedback: bool) -> dict:
     context.verify_artifacts()
     run_id = uuid.uuid4().hex
     run_dir = context.run_dir

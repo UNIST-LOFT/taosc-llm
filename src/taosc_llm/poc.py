@@ -25,7 +25,8 @@ def poc_case(dataset) -> dict | None:
     No arbitrary case/input is admitted, and the returned synthetic row is never
     written into the frozen manifest.
     """
-    with dataset.validation() as validated:
+    from .dataset import _inspection
+    with _inspection(dataset) as validated:
         return _poc_case(validated)
 
 

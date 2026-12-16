@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import RLock
 import hashlib
 import json
@@ -58,6 +58,16 @@ def read_capture_bytes(path: Path) -> bytes:
         if len(data) != size:
             raise ValueError("invalid-compressed-capture")
     return decompress_capture_bytes(data)
+
+
+def _encoded_record(record: dict) -> bool:
+    # Owned absolute cache/journal names carry their own codec. Relative
+    # dataset records are raw unless cases.jsonl explicitly binds zlib.
+    if "encoding" not in record:
+        return False
+    if record["encoding"] != "zlib" or not record["path"].endswith(".brch.zlib"):
+        raise ValueError("invalid capture encoding")
+    return True
 
 
 def canonical(value: object) -> bytes:
@@ -115,10 +125,16 @@ def _capture_selector(capture: dict) -> int:
     return selector
 
 
+class _UnknownCase(ValueError):
+    """An inventory miss, distinct from invalid evidence for a known case."""
+
+
 @dataclass(frozen=True)
 class PreparedDataset:
     root: Path
     manifest: dict
+    # Explicitly constructed in-memory revisions have no backing manifest file.
+    _manifest_name: str | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def dataset_id(self) -> str:
@@ -149,18 +165,29 @@ class PreparedDataset:
             raise ValueError(f"dataset hash mismatch: {record['path']}")
         return path
 
-    @contextmanager
     def validation(self, *, check=None):
-        """Authenticate one operation; never retain trust on the source dataset.
+        """Authenticate the complete dataset, including every prepared case."""
+        return self._validation(full=True, check=check)
 
-        The yielded view may be shared with read-only workers which finish before
-        this context exits. Nested scopes on that view reuse its validation.
+    def read_validation(self, *, check=None):
+        """Authenticate inventory now and payloads on case(id), never for execution.
+
+        cases() enumerates metadata only. Only explicit read helpers can reuse
+        this scope; validation() always requires complete population coverage.
         """
+        return self._validation(full=False, check=check)
+
+    @contextmanager
+    def _validation(self, *, full, check):
         if check is not None:
             check()
-        validated = _ValidatedDataset(self)
+        validated = _ValidatedDataset(self, full=full)
         try:
-            validated._validate_all(check=check)
+            if self._manifest_name is not None:
+                current = read_json(validated._path(self._manifest_name))
+                if canonical(current) != canonical(validated.manifest):
+                    raise ValueError("dataset manifest identity mismatch")
+            validated._validate_inventory(full=full, check=check)
             validated.execution_environment()
             if check is not None:
                 check()
@@ -172,7 +199,7 @@ class PreparedDataset:
         with self.validation():
             pass
 
-    def _validate_all(self, *, check=None) -> None:
+    def _validate_inventory(self, *, full: bool, check=None) -> None:
         if type(self.manifest.get("schema_version")) is not int or self.manifest["schema_version"] != 3:
             raise ValueError("only prepared v3 ERM datasets are supported; regenerate old datasets")
         identity = dict(self.manifest)
@@ -194,8 +221,6 @@ class PreparedDataset:
             seen.add(case["id"])
             if not re.fullmatch(r"(?:system|function):[0-9]+", case["id"]) or not case["id"].startswith(case["domain"] + ":"):
                 raise ValueError("invalid scoped case id/domain binding")
-            if case["input_path"] is not None:
-                self._verify({"path": case["input_path"], "sha256": case["input_sha256"]})
             if case["domain"] == "function" and (
                     not isinstance(case["capture"], dict)
                     or case["capture"].get("timeout_excluded") is not True
@@ -204,8 +229,14 @@ class PreparedDataset:
                 raise ValueError(
                     "function evidence lacks authenticated timeout exclusion; regenerate "
                     "the BinRadar mutation run and prepare a new dataset (old caches are not reusable)")
-            if case["capture"] is not None:
-                self.snapshots(case["capture"])
+            if full:
+                self._validate_payload(case)
+
+    def _validate_payload(self, case: dict) -> None:
+        if case["input_path"] is not None:
+            self._verify({"path": case["input_path"], "sha256": case["input_sha256"]})
+        if case["capture"] is not None:
+            self.snapshots(case["capture"])
 
     def _case_rows(self) -> list[dict]:
         # Internal readers must not mutate these rows or expose them to callers.
@@ -220,11 +251,11 @@ class PreparedDataset:
 
     def case(self, case_id: str) -> dict:
         if not isinstance(case_id, str) or not re.fullmatch(r"(?:system|function):[0-9]+", case_id):
-            raise ValueError("invalid scoped case id")
+            raise _UnknownCase("invalid scoped case id")
         for row in self.cases():
             if row["id"] == case_id:
                 return row
-        raise ValueError(f"unknown dataset case: {case_id}")
+        raise _UnknownCase(f"unknown dataset case: {case_id}")
 
     def _runtime_manifest(self) -> predicates.RuntimeManifest:
         """Share the table with journal readers only within this validation scope."""
@@ -321,7 +352,8 @@ class PreparedDataset:
             absolute = path.is_absolute()
             if not absolute:
                 path = bound_path(self.root, record["path"])
-            raw = read_capture_bytes(path) if absolute and brch else path.read_bytes()
+            encoded = brch and (_encoded_record(record) or absolute)
+            raw = read_capture_bytes(path) if encoded else path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ValueError("capture-hash-mismatch" if absolute
                                  else f"dataset hash mismatch: {record['path']}")
@@ -399,12 +431,14 @@ class PreparedDataset:
 class _ValidatedDataset(PreparedDataset):
     """Short-lived trust state, owned by exactly one validation context."""
 
-    def __init__(self, source: PreparedDataset):
+    def __init__(self, source: PreparedDataset, *, full: bool):
         root = source.root.resolve(strict=True)
         if root != source.root.absolute() or not root.is_dir():
             raise ValueError("dataset root is no longer immutable")
         object.__setattr__(self, "root", root)
         object.__setattr__(self, "manifest", deepcopy(source.manifest))
+        object.__setattr__(self, "_manifest_name", source._manifest_name)
+        object.__setattr__(self, "_full", full)
         object.__setattr__(self, "_active", True)
         object.__setattr__(self, "_lock", RLock())
         object.__setattr__(self, "_paths", {})
@@ -436,8 +470,15 @@ class _ValidatedDataset(PreparedDataset):
             object.__setattr__(self, "_environment", None)
             object.__setattr__(self, "manifest", {})
 
-    @contextmanager
     def validation(self, *, check=None):
+        self._ensure_active()
+        if not self._full:
+            # Never promote partial coverage or carry its caches into execution.
+            return super().validation(check=check)
+        return self._reuse(check=check)
+
+    @contextmanager
+    def _reuse(self, *, check=None):
         self._ensure_active()
         if check is not None:
             check()
@@ -461,20 +502,22 @@ class _ValidatedDataset(PreparedDataset):
 
     def _record_bytes(self, record: dict, *, brch=False) -> bytes:
         key = (record["path"], record["sha256"])
+        encoded = brch and _encoded_record(record)
         def load():
             path = Path(record["path"])
             absolute = path.is_absolute()
             if not absolute:
                 path = self._path(record["path"])
-            raw = read_capture_bytes(path) if absolute and brch else path.read_bytes()
+            raw = read_capture_bytes(path) if encoded or (absolute and brch) else path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ValueError("capture-hash-mismatch" if absolute
                                  else f"dataset hash mismatch: {record['path']}")
-            if not absolute:
+            if not absolute and not encoded:
                 self._verified[key] = path
             return raw
-        # A decoded capture cannot vouch for the physical bytes of a sidecar.
-        return self._memo("record-bytes" if brch else "sidecar-bytes", key, load)
+        # A decoded capture cannot vouch for a raw record or a sidecar.
+        namespace = "encoded-brch" if encoded else "record-bytes" if brch else "sidecar-bytes"
+        return self._memo(namespace, key, load)
 
     def _path(self, relative):
         self._ensure_active()
@@ -545,13 +588,16 @@ class _ValidatedDataset(PreparedDataset):
     def case(self, case_id: str) -> dict:
         with self._lock:
             if not isinstance(case_id, str) or not re.fullmatch(r"(?:system|function):[0-9]+", case_id):
-                raise ValueError("invalid scoped case id")
+                raise _UnknownCase("invalid scoped case id")
             if self._rows is None:
                 self._case_rows()
             try:
-                return deepcopy(self._case_index[case_id])
+                row = self._case_index[case_id]
             except KeyError as exc:
-                raise ValueError(f"unknown dataset case: {case_id}") from exc
+                raise _UnknownCase(f"unknown dataset case: {case_id}") from exc
+            if not self._full:
+                self._validate_payload(row)
+            return deepcopy(row)
 
     def snapshots(self, capture: dict) -> list[predicates.CachedSnapshot]:
         with self._lock:
@@ -571,6 +617,13 @@ class _ValidatedDataset(PreparedDataset):
             return dict(self._environment)
 
 
+def _inspection(dataset):
+    """Read helpers alone may reuse a tool's partial view. Standalone calls stay full."""
+    if isinstance(dataset, _ValidatedDataset):
+        return dataset._reuse()
+    return dataset.validation()
+
+
 def load_dataset(path: Path) -> PreparedDataset:
     path = Path(path).resolve(strict=True)
     manifest_path = path / "manifest.json" if path.is_dir() else path
@@ -588,4 +641,5 @@ def load_dataset(path: Path) -> PreparedDataset:
         raise ValueError("invalid ELF patch addresses")
     dataset = PreparedDataset(manifest_path.parent, manifest)
     dataset.verify_artifacts()
+    object.__setattr__(dataset, "_manifest_name", manifest_path.name)
     return dataset

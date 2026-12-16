@@ -239,32 +239,57 @@ def _counterexample(dataset, record, predicate, *, diagnostic=False, branch=Fals
     return result
 
 
-def feedback(dataset, evaluation, *, check=None):
-    """Observed target/branch objective, separate from strict-quality diagnostics.
+def feedback(dataset, evaluation, *, check=None, verify_witnesses=False):
+    """Count the whole host result, but open captures only for selected examples.
 
     Target failures use actual candidate outcomes; branch failures require the
     shared authenticated comparison. Every example group is bounded to three.
     Raw reports, capture identities and observed fault addresses remain private.
     """
     from .cases import _prepare_observations
-    records = case_records(dataset, evaluation)
-    _prepare_observations(dataset, records, evaluation.get('predicate'), check=check)
+    from .evaluation import _snapshots
     case_sets = selection_case_sets(evaluation)
+    records = evaluation['cases']
     groups = {key: [] for key in ('crash_regressions', 'other_crashes', 'same_branch_other_crashes',
                                   'unavailable', 'baseline_gaps', 'unproven')}
     for record in records:
+        if check is not None:
+            check()
         quality = record['report'].get('quality') or classify_quality(record['report'])
         for facet in quality['facets']:
             if facet in groups:
                 groups[facet].append(record)
+    objectives = {'missed_target_crashes': 'target_crashes', 'branch_regressions': 'branch_regressions',
+                  'predicate_traps': 'predicate_traps'}
+    selected = {key: _representatives(group) for key, group in groups.items() if group}
+    for public, private in objectives.items():
+        selected[public] = _representatives(row for row in records if row['case_id'] in case_sets[private])
+    witnesses = {item['case_id']: item for group in selected.values() for item in group}
+    # Preserve opposite-outcome contrast without reading every successful case.
+    if case_sets['target_crashes'] and dataset.observation_binding()['count']:
+        for row in _representatives(row for row in records if row['report']['candidate']['outcome'] == 'normal'):
+            witnesses[row['case_id']] = row
+    hydrated = case_records(dataset, {**evaluation, 'cases': witnesses.values()}, check=check)
+    if verify_witnesses:
+        # Retained outcomes are historical, not a fresh evaluation. Recheck
+        # every complete capture behind selected activity/comparison claims.
+        for item in witnesses.values():
+            for observation in (item, item.get('neutral_baseline') or {}):
+                for key in ('capture', 'offline_reference'):
+                    capture = observation.get(key)
+                    if capture is not None and capture.get('complete') is True:
+                        if check is not None:
+                            check()
+                        _snapshots(dataset, capture)
     predicate = evaluation.get('predicate')
-    def examples(group, **options):
-        return [_counterexample(dataset, record, predicate, **options)
-                for record in _representatives(group)]
+    _prepare_observations(dataset, hydrated, predicate, check=check)
+    by_id = {record['report']['case_id']: record for record in hydrated}
+    def examples(key, **options):
+        return [_counterexample(dataset, by_id[item['case_id']], predicate, **options) for item in selected[key]]
     quality = summarize_quality(record['report'] for record in records)
     diagnostics = {
         'quality': quality,
-        'examples': {key: examples(group, diagnostic=True) for key, group in groups.items() if group},
+        'examples': {key: examples(key, diagnostic=True) for key in groups if key in selected},
     }
     if quality['status'] in ('incomplete', 'unproven') or any(
             groups[key] for key in ('unavailable', 'baseline_gaps', 'unproven')):
@@ -274,12 +299,9 @@ def feedback(dataset, evaluation, *, check=None):
     admission = candidate_admission(evaluation)
     result = {'objective': selection_objective(evaluation), 'diagnostics': diagnostics,
               'admission': {key: admission[key] for key in ('status', 'predicate_traps')}}
-    for public, private in (('missed_target_crashes', 'target_crashes'),
-                            ('branch_regressions', 'branch_regressions'),
-                            ('predicate_traps', 'predicate_traps')):
-        group = [record for record in records if record['report']['case_id'] in case_sets[private]]
+    for public, private in objectives.items():
         result[public] = {'count': len(case_sets[private]),
-                          'examples': examples(group, branch=private == 'branch_regressions')}
+                          'examples': examples(public, branch=private == 'branch_regressions')}
     return result
 
 

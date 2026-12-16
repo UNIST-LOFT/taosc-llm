@@ -11,6 +11,10 @@ class ProviderConfigError(ValueError):
     """Invalid provider input; messages identify fields, never supplied values."""
 
 
+_TIMEOUTS = ("timeout_seconds", "host_evaluation_timeout_seconds")
+_BOUNDS = ("context_window", "max_tokens", *_TIMEOUTS, "max_turns", "max_tool_calls")
+
+
 @dataclass(frozen=True)
 class ProviderConfig:
     api_key: str = field(repr=False)
@@ -19,6 +23,7 @@ class ProviderConfig:
     context_window: int = 400000
     max_tokens: int = 100000
     timeout_seconds: int = 3600
+    host_evaluation_timeout_seconds: int = field(default=10800, kw_only=True)
     max_turns: int = 128
     max_tool_calls: int = 256
     reasoning_effort: str | None = None
@@ -41,9 +46,10 @@ class ProviderConfig:
                                    or any(level not in _QUANTIZATIONS for level in levels)
                                    or len(set(levels)) != len(levels)):
             raise ProviderConfigError("invalid openrouter_quantizations")
-        for name in ("context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls"):
+        for name in _BOUNDS:
             value = getattr(self, name)
-            if type(value) is not int or value < 1:
+            # Node clamps overflowing millisecond timers to one millisecond.
+            if type(value) is not int or value < 1 or (name in _TIMEOUTS and value > 2147483):
                 raise ProviderConfigError(f"invalid {name}")
         if self.reasoning_effort is not None and self.reasoning_effort not in (
                 "minimal", "low", "medium", "high", "xhigh", "max"):
@@ -72,8 +78,7 @@ _FIELDS = {
     "OPENAI_MODEL": "model",
     "TAOSC_LLM_PROFILE": "profile",
     "TAOSC_LLM_REASONING_EFFORT": "reasoning_effort",
-    **{f"TAOSC_LLM_{name.upper()}": name for name in (
-        "context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls")},
+    **{f"TAOSC_LLM_{name.upper()}": name for name in _BOUNDS},
 }
 _PLACEHOLDERS = {"changeme", "change-me", "replace-me", "replace_me", "your-api-key",
                  "your_api_key", "your-key", "your_key", "placeholder", "todo", "xxx",
@@ -145,7 +150,7 @@ def load_provider(path: Path, *, base_url=None, model=None) -> ProviderConfig:
     for name, value in (("base_url", base_url), ("model", model)):
         if value is not None:
             values[name] = value
-    for name in ("context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls"):
+    for name in _BOUNDS:
         if name in values and isinstance(values[name], str):
             if not re.fullmatch(r"[0-9]+", values[name]):
                 raise ProviderConfigError(f"invalid {name}")

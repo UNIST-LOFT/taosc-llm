@@ -47,27 +47,38 @@ if (mode.startsWith('release-invalid')) {
     return write(data, ...args);
   };
 }
-if (mode === 'feedback-deadline') {
-  // Drive only the configured 30-second deadlines at protocol boundaries.
-  // SDK import speed and host load must not decide this lifecycle regression.
+const budget = mode.startsWith('budget-');
+const twoEvaluations = ['budget-node', 'budget-python'].includes(mode);
+if (mode === 'feedback-deadline' || budget) {
+  // Advance the operation clocks at protocol boundaries, independent of SDK
+  // startup speed. The stall spends 21s of a turn with only 20s left.
+  let now = 0;
+  if (budget) Object.defineProperty(performance, 'now', {value: () => now});
   const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout;
   const deadlines = new Set();
   globalThis.setTimeout = (callback, milliseconds, ...args) => {
-    if (milliseconds !== 30000) return schedule(callback, milliseconds, ...args);
-    const timer = {callback: () => callback(...args), unref() { return this; }};
+    if (!(budget ? [20000, 30000, 90000] : [30000]).includes(milliseconds)) {
+      return schedule(callback, milliseconds, ...args);
+    }
+    const timer = {at: now + milliseconds, callback: () => callback(...args), unref() { return this; }};
     deadlines.add(timer);
     return timer;
   };
   globalThis.clearTimeout = timer => {
     if (!deadlines.delete(timer)) cancel(timer);
   };
-  expireDeadlines = () => {
-    const expired = [...deadlines]; deadlines.clear();
-    for (const timer of expired) timer.callback();
+  expireDeadlines = (elapsed = 30000) => {
+    now += elapsed;
+    for (const timer of [...deadlines]) {
+      if (timer.at <= now && deadlines.delete(timer)) timer.callback();
+    }
   };
   process.stdin.on('data', data => {
     // An uncleared synthesis deadline would fail before review admission.
     if (data.toString().includes('"type":"host_outcome"')) expireDeadlines();
+    if (budget && (count === 2 || twoEvaluations) && data.toString().includes('"type":"tool_result"')) {
+      expireDeadlines(60000);
+    }
   });
 }
 if (mode === 'write-failure') {
@@ -89,6 +100,16 @@ globalThis.fetch = async (input, init) => {
   if (body.model !== __MODEL__ || body.tool_choice !== undefined) throw Error('wrong model/protocol');
   deepStrictEqual(body.provider, __ROUTING__);
   count++;
+  if (budget && count === 1) expireDeadlines(10000);
+  if (mode === 'budget-stall' && count === 3) {
+    return new Response(new ReadableStream({start(c) {
+      init.signal.addEventListener('abort', () => c.error(Error('aborted')), {once:true});
+      setImmediate(() => {
+        expireDeadlines(21000);
+        if (!init.signal.aborted) c.close();
+      });
+    }}), {headers:{'content-type':'text/event-stream'}});
+  }
   if (mode === 'no-route') return new Response('{"error":{"message":"No matching endpoints"}}', {status:404});
   const reviewing = JSON.stringify(body.messages.at(-1)).includes('Host review phase:');
   const expectedEffort = reviewing && reasoningEffort && reasoningEffort !== 'minimal' ? 'low' : reasoningEffort;
@@ -193,8 +214,10 @@ globalThis.fetch = async (input, init) => {
   else if (mode === 'truncated') data = chunk({role:'assistant',content:'incomplete'},'stop');
   else if (count <= 2 && mode !== 'abstain' && !mode.startsWith('release-')) {
     const slots = mode === 'slots';
-    const name = count === 1 ? (slots ? 'get_case' : 'get_patch_context') : 'evaluate_predicate';
-    const args = count === 1 ? (slots ? {context_id:context,case_id:'function:0',include_all_obs:true} : {context_id:context})
+    const name = budget && (twoEvaluations || count === 2) ? 'test_candidate'
+      : count === 1 ? (slots ? 'get_case' : 'get_patch_context') : 'evaluate_predicate';
+    const args = count === 1 && twoEvaluations ? {context_id:context,predicate:'rax < 0'}
+      : count === 1 ? (slots ? {context_id:context,case_id:'function:0',include_all_obs:true} : {context_id:context})
       : {context_id:context,predicate:slots ? 'valid(o61) && o61 < 0' : mode.startsWith('spacing-') ? spacedPredicate : 'rax <= 0'};
     data = chunk({role:'assistant',content:'Intermediate explanation '+count,reasoning_content:'Intermediate reasoning '+count,
       tool_calls:[{index:0,id:'call-'+count,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
@@ -227,16 +250,28 @@ globalThis.fetch = async (input, init) => {
 '''
 
 
-@pytest.mark.parametrize("error_code", ["timeout", "cancelled", None])
+@pytest.mark.parametrize("error_code", ["timeout", "cancelled", "host_evaluation_timeout", None])
 def test_closed_tool_result_pipe_preserves_only_valid_terminal(tmp_path, monkeypatch, error_code):
     import sys
+    from types import SimpleNamespace
+    from taosc_llm import bridge
     from test_context_tools import make_dataset
 
     context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "run")
     calls = []
+    tool = "test_candidate" if error_code == "host_evaluation_timeout" else "get_patch_context"
+    now = 0
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: now))
 
     def drained_tool(current, name, arguments, *, operation_check=None):
+        nonlocal now
         calls.append(name)
+        if name == "test_candidate":
+            now = 60
+            operation_check()  # More than a whole provider turn, but still admitted.
+            now = 90
+            with pytest.raises(TimeoutError):
+                operation_check()
         return {"context_id": current.context_id, "ok": False,
                 "error": {"code": "backend_error", "message": "operation stopped"}}
 
@@ -250,15 +285,20 @@ os.close(0)
 envelope = {key: start[key] for key in ("protocol_version", "run_id")}
 def emit(frame):
     print(json.dumps({**envelope, **frame}), flush=True)
+tool = ''' + repr(tool) + '''
+args = {"context_id": start["context_id"]}
+if tool == "test_candidate":
+    args["predicate"] = "rax <= 0"
 emit({"request_id": "tool-1", "type": "tool_request", "context_id": start["context_id"],
-      "tool": "get_patch_context", "arguments": {"context_id": start["context_id"]}})
+      "tool": tool, "arguments": args})
 code = ''' + repr(error_code) + '''
 if code is not None:
     emit({"request_id": start["request_id"], "type": "turn_failed", "error_code": code,
           "remote_settled": True, "request_count": 1, "retry_after_seconds": None, "http_status": None})
 sys.exit(1)
 ''')
-    provider = ProviderConfig(api_key="offline-closed-pipe", base_url="https://example.invalid/v1", model="offline")
+    provider = ProviderConfig(api_key="offline-closed-pipe", base_url="https://example.invalid/v1", model="offline",
+                              timeout_seconds=30, host_evaluation_timeout_seconds=90)
     journal = tmp_path / "turn.jsonl"
     operation = run_adapter(context, provider, [sys.executable, str(worker)], "offline", journal)
     if error_code is None:
@@ -268,7 +308,7 @@ sys.exit(1)
         terminal = asyncio.run(operation)
         assert terminal["type"] == "turn_failed" and terminal["error_code"] == error_code
         assert terminal["remote_settled"] is True
-    assert calls == ["get_patch_context"]
+    assert calls == [tool]
     frames = [record["frame"] for record in native_records(journal)]
     assert not any(frame["type"] == "tool_result" for frame in frames)
     assert context._results == {}
@@ -296,7 +336,7 @@ def provider_script(mode, *, base_url="https://example.invalid/v1", model="offli
 
 def offline_adapter(root, tmp_path, mode, *, session_path=None,
                     api_key="offline-secret-for-transport", stream_end="eof", reasoning_effort=None,
-                    timeout_seconds=30, max_tokens=65536):
+                    timeout_seconds=30, max_tokens=65536, host_evaluation_timeout_seconds=90):
     preload = tmp_path / "provider.mjs"
     preload.write_text(provider_script(mode, stream_end=stream_end, reasoning_effort=reasoning_effort,
                                        session_path=session_path))
@@ -304,6 +344,7 @@ def offline_adapter(root, tmp_path, mode, *, session_path=None,
     command[1:1] = ["--import", str(preload)]
     provider = ProviderConfig(api_key=api_key, base_url="https://example.invalid/v1",
                               model="offline-exact-model", timeout_seconds=timeout_seconds,
+                              host_evaluation_timeout_seconds=host_evaluation_timeout_seconds,
                               max_tokens=max_tokens, reasoning_effort=reasoning_effort)
     return command, provider
 
@@ -425,6 +466,31 @@ def test_synthesis_exact_whitespace_and_callback_accounting(adapter_context, tmp
     assert not any(frame["type"] == "host_outcome" for frame in frames)
     if session_feedback:
         assert frames[-1]["type"] == "turn_failed" and frames[-1]["error_code"] == "cancelled"
+
+
+def test_synthesis_pins_adapter_across_checkout_change(adapter_context, tmp_path, monkeypatch):
+    from taosc_llm import bridge, synthesis
+
+    context, root = adapter_context
+    live = tmp_path / "adapter.mjs"
+    live.write_bytes(bridge._ADAPTER_SOURCE)
+    monkeypatch.setattr(bridge, "_ADAPTER", live)
+    command, provider = offline_adapter(root, tmp_path, "release-malformed")
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: command)
+    prepare = synthesis.prepare_context
+
+    def change_checkout(*args, **kwargs):
+        if kwargs["feedback"]:
+            # A new process must still start the original strict protocol peer.
+            live.write_text("throw new Error('incompatible protocol revision');\n")
+            (tmp_path / "provider.mjs").write_text(provider_script("abstain"))
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(synthesis, "prepare_context", change_checkout)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
+    assert [r["status"] for r in result["rounds"]] == ["parse_rejected", "abstained"]
+    assert [r["request_count"] for r in result["attempts"]] == [1, 1]
+    assert all(r["remote_settled"] for r in result["attempts"])
 
 
 @pytest.mark.parametrize("model", ["Lab/Model-X:1214", "Other:cloud"])
@@ -1114,6 +1180,47 @@ def test_callback_failure_cancels_and_disposes_live_session(adapter_context, tmp
     assert frames[-1]["remote_settled"] is True
 
 
+@pytest.mark.parametrize("mode", ["budget-success", "budget-stall", "budget-node", "budget-python"])
+def test_test_candidate_has_separate_cumulative_budget(adapter_context, tmp_path, monkeypatch, mode):
+    from types import SimpleNamespace
+    from taosc_llm import bridge, presentation
+
+    # Use the real captured-only function dataset and expire during result
+    # rendering, after evaluation but before publication. The Node-only expiry
+    # covers its own cumulative watchdog even when Python finishes in time.
+    now = 0
+    monkeypatch.setattr(bridge, "time", SimpleNamespace(monotonic=lambda: now))
+    render = presentation.feedback
+
+    def spend_host_budget(*args, **kwargs):
+        nonlocal now
+        result = render(*args, **kwargs)
+        now += 40 if mode == "budget-node" else 60
+        return result
+
+    monkeypatch.setattr(presentation, "feedback", spend_host_budget)
+    result, context = operation(adapter_context, tmp_path, mode)
+    frames = [row["frame"] for row in native_records(tmp_path / "turn.jsonl")]
+    replies = [frame["result"] for frame in frames if frame["type"] == "tool_result"]
+    if mode in ("budget-node", "budget-python"):
+        assert result["type"] == "turn_failed" and result["error_code"] == "host_evaluation_timeout"
+        assert result["remote_settled"] and result["request_count"] == 2
+        assert replies[0]["ok"] and replies[0]["predicate"] == "rax < 0"
+        if mode == "budget-python":
+            assert len(replies) == 1 and list(context._results) == [replies[0]["result_id"]]
+            assert result["host_checked_predicates"] == ["rax < 0"]
+            assert frames[-2]["type"] == "host_evaluation_timeout"
+    else:
+        assert result["request_count"] == 3 and result["host_checked_predicates"] == ["rax <= 0"]
+        assert replies[-1]["ok"] and replies[-1]["result_id"] in context._results
+        if mode == "budget-stall":
+            assert result["type"] == "turn_failed" and result["error_code"] == "timeout"
+            assert not result["remote_settled"]
+        else:
+            assert result["type"] == "turn_complete" and result["remote_settled"]
+            assert context.validate_proposal(result["final_text"])["predicate"] == "rax <= 0"
+
+
 def test_provider_deadline_does_not_admit_or_mark_expired_evaluation(adapter_context, tmp_path, monkeypatch):
     from types import SimpleNamespace
     from taosc_llm import bridge
@@ -1134,7 +1241,8 @@ def test_provider_deadline_does_not_admit_or_mark_expired_evaluation(adapter_con
     assert context._results == {}
 
 
-def test_host_cancellation_stops_tool_work_before_adapter_disposal(adapter_context, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode,tool", [("tools", "evaluate_predicate"), ("budget-success", "test_candidate")])
+def test_host_cancellation_stops_tool_work_before_adapter_disposal(adapter_context, tmp_path, monkeypatch, mode, tool):
     from threading import Event
 
     context, root = adapter_context
@@ -1142,7 +1250,7 @@ def test_host_cancellation_stops_tool_work_before_adapter_disposal(adapter_conte
     original = type(context).call_tool
 
     def host_work(current, name, arguments, *, operation_check=None):
-        if name != "evaluate_predicate":
+        if name != tool:
             return original(current, name, arguments, operation_check=operation_check)
         entered.set()
         try:
@@ -1156,7 +1264,7 @@ def test_host_cancellation_stops_tool_work_before_adapter_disposal(adapter_conte
 
     monkeypatch.setattr(type(context), "call_tool", host_work)
     journal = tmp_path / "turn.jsonl"
-    command, provider = offline_adapter(root, tmp_path, "tools", api_key="offline-secret",
+    command, provider = offline_adapter(root, tmp_path, mode, api_key="offline-secret",
                                         session_path=journal.with_suffix(".pi.jsonl"))
 
     async def cancel_active_tool():

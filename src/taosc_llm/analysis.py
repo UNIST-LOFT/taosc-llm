@@ -752,7 +752,11 @@ def _view(dataset, procedures, sites, procedure_id, view, site, window, offset, 
     if window is not None and view != "instructions":
         raise ValueError("window is only supported for instructions")
     if (facet is not None or address is not None) and view != "function":
-        raise ValueError("facet/address are only supported for function; use window.address for instructions")
+        guidance = {"instructions": "put the instruction address in window.address",
+                    "references": "specify site=patch or destination",
+                    "decompilation": "use procedure_id and optionally cursor"}
+        raise ValueError(f"facet and top-level address are only supported for view=function; "
+                         f"for view={view} omit both and {guidance[view]}")
     if facet is not None and facet not in FUNCTION_FACETS:
         raise ValueError("facet must be one of: " + ", ".join(FUNCTION_FACETS))
     if address is not None and facet is None:
@@ -832,7 +836,8 @@ def _view(dataset, procedures, sites, procedure_id, view, site, window, offset, 
 
 def analysis_view(dataset, procedure_id, view, *, site=None, window=None, offset=0, facet=None, address=None):
     """Read bounded, authenticated frozen facts; no backend execution or pseudocode address inference."""
-    with dataset.validation() as validated:
+    from .dataset import _inspection
+    with _inspection(dataset) as validated:
         procedures, sites = _frozen(validated)
         return _view(validated, procedures, sites, procedure_id, view, site, window, offset, facet, address)
 

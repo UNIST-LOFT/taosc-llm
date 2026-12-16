@@ -173,6 +173,22 @@ def test_host_collects_and_reuses_neutral_before_divergent_candidate(dataset, tm
     assert second['cases'][0]['report']['neutral_baseline']['outcome'] == 'target_crash'
 
 
+@pytest.mark.parametrize('destination,branch,same,warning', [
+    (0, 1, True, True), (0x42, 1, True, False), (0, 0, True, False), (0, 1, False, False),
+])
+def test_exit_action_never_erases_a_function_target(dataset, destination, branch, same, warning):
+    dataset.manifest['patch']['destination'] = destination
+    dataset.manifest['oracles']['mutation_reference'] = {
+        'address': 99, 'source': 'provenance-access', 'image': None, 'offset': None}
+    case = {**dataset.rows[0], 'id': 'function:7', 'domain': 'function', 'capture': capture(dataset, same=True)}
+    candidate = capture(dataset, branches=(branch,), values=(1,), same=same,
+                        descriptor=parse_candidate(dataset.patch_format, str(branch)).descriptor)
+    report = project_case(dataset, case, observed(candidate, same=same))
+    assert ('function_target_despite_exit_action' in report['warnings']) == warning
+    assert (report['candidate']['outcome'] == 'target_crash') == same
+    assert not report['transition']['fired_and_target_to_normal']
+
+
 def test_function_prepared_neutral_and_replay_other_crash_are_distinct(dataset):
     case = dataset.rows[0]
     case.update(id='function:7', domain='function', capture=capture(dataset, same=True))

@@ -1614,6 +1614,36 @@ def test_known_uncovered_target_is_not_an_evidence_gap(tmp_path, outcome, patien
             "normal-without-repair" if outcome == "normal" else "other-crash")
 
 
+@pytest.mark.parametrize("other,expected,spent", [
+    (False, "partial-evidence-stalled", 4), (True, "objective-stalled", 3),
+])
+def test_known_normal_with_unknown_activation_keeps_partial_evidence(tmp_path, other, expected, spent):
+    class Truncated(OtherCrashExecution if other else PartialExecution):
+        cases = PartialExecution.cases + (((-2,), "target_crash", False),)
+
+        def _result(self, source):
+            result = super()._result(source)
+            if source != "0":
+                report = result["cases"][3]["report"]
+                report["candidate"].update(outcome="normal", capture={"status": "incomplete"})
+                report["activation"]["status"] = "unknown"
+                report["branch_comparison"]["status"] = "unavailable"
+            return result
+
+    limits = SearchLimits(partial_stall_evaluations=3, objective_stall_evaluations=2, max_evaluations=6)
+    with Journal(tmp_path / "truncated", limits.to_dict()) as journal:
+        engine = SearchEngine(Truncated(journal, limits))
+        engine._run((("rax == 2",),))
+        engine._start_draft("introduce", "function:2")
+        engine.state["draft"].update(queue=[[f"rax >= {i}"] for i in range(10, 15)], depth=1)
+        result = engine.run()
+        assert result["termination"] == expected and result["budgets"]["evaluations"] == spent
+        assert "system:3" in result["score"]["selection"]["known"]
+        assert result["score"]["ignored"]["system:3"] == "candidate-unknown"
+        assert result["score"]["coverage"] == "partial"
+        assert result["score"]["covered"] == ["system:0"]
+
+
 @pytest.mark.parametrize("obligation", ["no-repair", "missing-hit"])
 def test_other_crash_alone_cannot_authorize_early_stop(tmp_path, obligation):
     class IneligiblePlateau(OtherCrashExecution):

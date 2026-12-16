@@ -22,14 +22,15 @@ def case_order(case_id):
 
 def resolve_case(dataset, case_id):
     """Resolve prepared cases and the one sanctioned frozen-POC input."""
+    from .dataset import _UnknownCase
     try:
         return dataset.case(case_id)
-    except ValueError:
+    except _UnknownCase:
         from .poc import poc_case
         case = poc_case(dataset)
         if case is not None and case['id'] == case_id:
             return case
-        raise ValueError('unknown scoped case id') from None
+        raise _UnknownCase('unknown scoped case id') from None
 
 
 def _original_case(dataset, case, cache_dir):

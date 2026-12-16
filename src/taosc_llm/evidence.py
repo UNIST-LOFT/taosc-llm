@@ -225,7 +225,8 @@ def _observation(dataset, case, record, *, artifact, source, metadata, descripto
 
 def mutation_provenance(dataset, case):
     """Full authenticated ordered writes for host matching, not model paging."""
-    with dataset.validation() as validated:
+    from .dataset import _inspection
+    with _inspection(dataset) as validated:
         return _mutation_provenance(validated, case)
 
 
@@ -454,7 +455,8 @@ def _branch_comparison(neutral, candidate):
 
 def project_case(dataset, case, evaluated=None, *, descriptor=None, predicate=None):
     """Project a case; legacy results may supply their overall candidate identity."""
-    with dataset.validation() as validated:
+    from .dataset import _inspection
+    with _inspection(dataset) as validated:
         if descriptor is None and predicate is not None:
             from .family import parse_candidate
             descriptor = parse_candidate(validated.patch_format, predicate).descriptor
@@ -506,6 +508,11 @@ def _project_case(dataset, case, evaluated, *, metadata=None, descriptor=None):
     neutral_transition = transition(neutral) if neutral_compatible else None
     original_transition = transition(original)
     warnings = []
+    # A terminal action cannot undo an earlier deferred finding. Branch
+    # evidence alone does not date the finding or authorize relabelling it.
+    if (case['domain'] == 'function' and dataset.manifest['patch']['destination'] == 0
+            and activation['status'] == 'fired' and candidate['outcome'] == 'target_crash'):
+        warnings.append('function_target_despite_exit_action')
     if neutral_compatible and neutral['outcome'] in ('normal', 'other_crash') and oracle['target'] is not None:
         warnings.append('control_does_not_reproduce_target')
     if neutral_compatible and neutral['outcome'] == 'normal' and candidate['outcome'] in ('target_crash', 'other_crash'):
