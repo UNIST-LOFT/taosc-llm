@@ -1023,8 +1023,10 @@ def test_prepared_run_supplies_private_copies_to_independent_and_paired_producer
                                              "--rea", sys.executable]
         with _directory_lock(c["workdir"], shared=True):
             assert main(["--workdir", str(c["workdir"]), "--mode", mode, "--output", str(root),
-                         "--prepared-run", str(prepared_run), "--ready-timeout", "5", *extra]) == 0
+                         "--prepared-run", str(prepared_run), "--mount-namespace", "--ready-timeout", "5", *extra]) == 0
         record = json.loads(capsys.readouterr().out)
+        assert record["options"]["mount_namespace"] is True
+        assert [name for name, args in c["calls"] if isinstance(args, list) and "--mount-namespace" in args] == ["binradar.cli"]
         assert record["observation_plan"]["source"] == "prepared"
         assert record["prepared_manifest_sha256"] == manifest_digest
         names = [name for name, _ in c["calls"]]
@@ -1212,6 +1214,14 @@ def test_preparation_rejects_selected_single_without_planning_or_verification(tm
                  "--stop-after", "preparation"]) == 1
     assert "authenticated ERM" in capsys.readouterr().err
     assert not root.exists() and not selected_contract["calls"]
+
+
+def test_namespace_rejects_selected_single_before_verification(tmp_path, capsys, selected_contract):
+    output = tmp_path / "namespace-single"
+    assert main(["--workdir", str(selected_contract["workdir"]), "--mount-namespace",
+                 "--output", str(output)]) == 1
+    assert "--mount-namespace requires" in capsys.readouterr().err
+    assert not output.exists()
 
 
 def test_paired_rejects_selected_single_before_provider_or_verification(tmp_path, capsys, selected_contract):

@@ -516,6 +516,70 @@ finish:
             assert actual.returncode == expected
 
 
+def test_namespaced_residents_share_layout_not_outputs(tmp_path):
+    """Two real producers, one fixed guest path, distinct socket and evidence owners."""
+    import re
+    import socket
+    import struct
+    import sys
+    from binradar.process_supervisor import Supervisor
+    from taosc_llm import replay
+
+    require_native_tools()
+    if not Path(paths.TRACER_BIN).is_file():
+        pytest.skip('requires the checkout tracer')
+    prepared = prepare_fixture(tmp_path / 'fixture', rea=str(tmp_path / 'no-rea'))
+    parent_ns = os.readlink('/proc/self/ns/mnt')
+    host_mount = Path('/mnt').stat()
+    residents = []
+    with Supervisor(2) as supervisor:
+        for label in ('short', 'much longer output path with spaces to cross stack alignment'):
+            root = tmp_path / label
+            work = root / 'preparation-workdir'
+            shutil.copytree(prepared['workdir'], work)
+            output = root / 'binradar'
+            log = root / 'producer.log'
+            job = supervisor.start([sys.executable, '-m', 'binradar.cli', '--generate-binradar',
+                                    '--replay-server', '--mount-namespace', '-w', str(work),
+                                    '--output', str(output), '--timeout', '20',
+                                    '--binradar-representative-budget', '2'],
+                                   cwd=work, stdout=log, stderr=log, name=label)
+            residents.append((job, output, log))
+        layouts = []
+        namespaces = {parent_ns}
+        for job, output, log in residents:
+            endpoint = output / 'replay.sock'
+            try:
+                state = replay.wait_ready(endpoint, timeout=30, pid=job.pid)
+            except (ValueError, TimeoutError) as error:
+                detail = log.read_text(errors='replace')
+                if '--mount-namespace: [Errno 1] unshare' in detail:
+                    pytest.skip('Linux user namespaces not permitted')
+                pytest.fail(f'{error}: {detail[-3000:]}')
+            namespaces.add(os.readlink(f'/proc/{job.pid}/ns/mnt'))
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.connect(str(endpoint.resolve()))
+                assert struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0] == job.pid
+            assert state['retained_mutations'] == 1
+            assert '/mnt/fixture.brcached --file /mnt/poc/input' in (output / 'binradar.log').read_text()
+        assert len(namespaces) == 3
+        assert not (residents[0][1] / 'binradar.br').samefile(residents[1][1] / 'binradar.br')
+        for job, output, log in residents:
+            replay.shutdown(output / 'replay.sock')
+            assert supervisor.wait(job, timeout=10) == 0, log.read_text(errors='replace')[-1000:]
+            assert not os.path.lexists(output / 'replay.sock')
+            # The bounded tracer diagnostic writer flushes on shutdown, not Ready.
+            stderr = (output / 'binradar-tracer-stderr.log').read_text(errors='replace')
+            stack = re.search(r'start_stack\s+(0x[0-9a-f]+)', stderr)
+            trace = (output / 'binradar-tracer-msg.log').read_text(errors='replace')
+            digest = re.search(r'\[plan-content-digest ([0-9a-f]{128})\]', trace)
+            assert stack and digest, stderr[-1000:]
+            layouts.append((stack[1], digest[1]))
+        assert layouts[0] == layouts[1]
+    assert os.readlink('/proc/self/ns/mnt') == parent_ns
+    assert os.path.samestat(host_mount, Path('/mnt').stat())
+
+
 def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(tmp_path):
     """Benign local ELF and actual captures, not a fabricated runtime observation."""
     from copy import deepcopy

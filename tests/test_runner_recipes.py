@@ -39,6 +39,7 @@ def recipe_environment(tmp_path, monkeypatch):
     for key, value in {"BINARY": "fixture", "POC_INPUT": "poc", "POC_DIR": "input/poc", "GUIX_SPEC": "fixture", "TEST_CMD": "@@"}.items():
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("TAOSC_LLM_OBSERVATION_TIMEOUT", raising=False)
+    monkeypatch.delenv("TAOSC_LLM_MOUNT_NAMESPACE", raising=False)
     subject = tmp_path / "subject"
     subject.mkdir()
     (subject / "Justfile").write_text(f'import "{_ROOT / "benchmarks/loftix/loftix.justfile"}"\n')
@@ -342,13 +343,23 @@ def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recip
     args = json.loads(capture.read_text())
     assert args[args.index("--mode") + 1] == mode
     assert args[args.index("--prepared-run") + 1] == "saved plan"
-    assert not {"--observation-plan", "--plan-observations", "--concrete-run"}.intersection(args)
+    assert not {"--observation-plan", "--plan-observations", "--concrete-run", "--mount-namespace"}.intersection(args)
     assert args[args.index("--run-prefix") + 1] == "post-patch-" + mode
     for option in ("--rea", "--provider-env", "--session-feedback", "--pi-sdk-root"):
         assert (option in args) == (mode in ("llm", "paired"))
 
 
-def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_environment):
+def test_invalid_namespace_setting_never_launches_a_producer(recipe_environment, monkeypatch):
+    subject, capture = recipe_environment
+    monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "yes")
+    result = subprocess.run(["just", "post-patch", "no-llm", "selected work", "saved plan"],
+                            cwd=subject, capture_output=True, text=True, timeout=5)
+    assert result.returncode and "TAOSC_LLM_MOUNT_NAMESPACE" in result.stderr
+    assert not capture.exists()
+
+
+def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_environment, monkeypatch):
+    monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "1")
     if shutil.which("parallel") is None:
         pytest.skip("GNU Parallel is not installed")
     subject, capture = recipe_environment
@@ -364,6 +375,7 @@ def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_envir
     assert result.returncode == 0, result.stderr
     args = json.loads(capture.read_text())
     assert args[args.index("--mode") + 1] == "paired"
+    assert "--mount-namespace" in args
     assert args[args.index("--prepared-run") + 1] == "saved plan"
     assert args[args.index("--provider-env") + 1] == str(Path(args[2]) / ".env")
     rows = (tmp_path / "logs/post-patch-paired/latest.tsv").read_text().splitlines()

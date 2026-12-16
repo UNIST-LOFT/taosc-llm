@@ -39,6 +39,16 @@ def test_prepared_run_uses_invocation_directory_without_replanning(tmp_path, mon
         assert args.search_policy == "stratified-v2"
 
 
+@pytest.mark.parametrize("extra", [
+    ["--dataset", "frozen"], ["--resume", "--output", "old"], ["--binradar-run", "existing"],
+    ["--concrete-only"], ["--stop-after", "observations"], ["--stop-after", "preparation"],
+])
+def test_mount_namespace_requires_a_new_mutation_producer(extra, capsys):
+    with pytest.raises(SystemExit) as error:
+        parse_args(["--mount-namespace", *extra])
+    assert error.value.code == 2 and "--mount-namespace requires" in capsys.readouterr().err
+
+
 def test_defaults_capture_invocation_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args = parse_args([])

@@ -182,6 +182,8 @@ def _preflight(args) -> None:
     if args.dataset is None and os.path.lexists(args.workdir / "patch-selection.json"):
         selection = _bind_selection(args)
         if selection["selection"] == "single":
+            if args.mount_namespace:
+                raise ValueError("--mount-namespace requires owned ERM mutation generation, not Single verification")
             if args.mode == "paired":
                 raise ValueError("paired evaluation requires an authenticated ERM selection")
             if args.stop_after == "preparation":
@@ -574,6 +576,8 @@ class Experiment:
                 "--generate-concrete", *native_limits), cwd=subject, structured=False)
         if mutation is not None and args.binradar_run is None:
             mutation_limits = list(native_limits)
+            if args.mount_namespace:
+                mutation_limits.append("--mount-namespace")
             if args.binradar_representative_budget is not None:
                 mutation_limits.extend(("--binradar-representative-budget", str(args.binradar_representative_budget)))
             self.resident_job = self._start("binradar", _python(

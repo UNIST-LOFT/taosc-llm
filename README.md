@@ -246,6 +246,7 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--output` / `--run-prefix` | Without `--output`, allocates `<workdir>/out/<prefix>-00000` (`taosc-llm-no-llm-out` for `no-llm`, `taosc-llm-paired` for `paired`, `taosc-llm-out` otherwise). |
 | `--stop-after` | `observations` (analysis only), `preparation` (analysis + neutral build), `generation`, `dataset`, `warm`, or `synthesis` (default). |
 | `--prepared-run DIR` | Reuse a completed preparation; no new E9 build. Independent runs own separate resident producers and outputs. |
+| `--mount-namespace` | Off by default. Give the owned mutation producer a private Linux user/mount namespace and stable `/mnt` workdir; see below. |
 | `--generation-timeout` | Per-phase generation cap in seconds (`7200`; `0` disables). |
 | `--stage-timeout` | Optional wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). |
 | `--execution-workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |
@@ -253,6 +254,26 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--max-rounds` / `--session-feedback` | LLM refinement rounds (`1..16`, default `4`) and optional tool-free post-run review (`session-feedback.md`). |
 
 ---
+
+### Stable mutation generation paths (Linux)
+
+Pass `--mount-namespace` to `taosc-llm-run` or set `TAOSC_LLM_MOUNT_NAMESPACE=1`
+for Loftix `post-patch no-llm`, `llm` or `paired`. Example from a subject:
+
+```sh
+TAOSC_LLM_MOUNT_NAMESPACE=1 just post-patch no-llm "$w"
+```
+
+Each owned BinRadar producer privately bind-mounts its workdir at `/mnt`.
+The executable, cwd and `@@` input use this fixed prefix; output, logs and
+socket remain at host paths. Requires user/mount namespaces, an existing
+non-symlink `/mnt`, host workdir/output outside it and a workdir-local PoC.
+Namespace errors stop generation, never fall back. The bind is writable and
+**not a sandbox**. Setup, concrete evaluation workers and model calls run as
+before. Incompatible with `--dataset`, `--binradar-run`, `--concrete-only`,
+`--resume`, planning/preparation-only runs and selected Single verification.
+Use `paired` for matched evidence: equal path prefixes do not guarantee equal
+mutation populations.
 
 ## Non-LLM branch-selection synthesis
 

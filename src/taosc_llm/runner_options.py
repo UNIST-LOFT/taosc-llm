@@ -91,6 +91,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     for name, help_text in path_options.items():
         parser.add_argument(f"--{name}", type=Path, help=help_text)
     parser.add_argument("--concrete-only", action="store_true")
+    parser.add_argument("--mount-namespace", action="store_true",
+                        help="give the owned mutation producer a private Linux mount namespace with workdir /mnt")
     observations = parser.add_mutually_exclusive_group()
     observations.add_argument("--plan-observations", action="store_true",
                               help="run the offline planner on the selected ERM's concrete corpus before building its cache")
@@ -148,6 +150,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     search_names += ("search_policy", "partial_stall_evaluations", "objective_stall_evaluations")
     args = parser.parse_args(argv)
 
+    if args.mount_namespace and (args.stop_after in ("observations", "preparation") or args.resume
+                                 or args.concrete_only or args.binradar_run is not None or args.dataset is not None):
+        parser.error("--mount-namespace requires owned mutation generation")
     if args.stop_after in ("observations", "preparation"):
         if args.observation_plan is not None or args.prepared_run is not None:
             parser.error(f"--stop-after {args.stop_after} generates a new plan; omit --observation-plan and --prepared-run")
