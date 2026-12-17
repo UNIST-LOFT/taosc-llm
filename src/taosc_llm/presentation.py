@@ -8,7 +8,7 @@ from __future__ import annotations
 from binradar.binradar_taosc_predicates import REGISTER_TO_VAR
 
 from .cases import case_order, case_records, relevant_registers
-from .collection_metrics import candidate_admission, selection_case_sets, selection_objective
+from .collection_metrics import _admission, _objective, selection_case_sets
 from .evidence import classify_quality, project_case, summarize_quality
 
 
@@ -296,8 +296,8 @@ def feedback(dataset, evaluation, *, check=None, verify_witnesses=False):
         diagnostics['warning'] = (
             'Limited evidence: missing candidate observations, unmatched controls or unproven repair. '
             'These are diagnostic limitations, not selection penalties; missing data is not success.')
-    admission = candidate_admission(evaluation)
-    result = {'objective': selection_objective(evaluation), 'diagnostics': diagnostics,
+    admission = _admission(case_sets)
+    result = {'objective': _objective(evaluation, case_sets), 'diagnostics': diagnostics,
               'admission': {key: admission[key] for key in ('status', 'predicate_traps')}}
     for public, private in objectives.items():
         result[public] = {'count': len(case_sets[private]),

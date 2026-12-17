@@ -580,11 +580,12 @@ def test_namespaced_residents_share_layout_not_outputs(tmp_path):
     assert os.path.samestat(host_mount, Path('/mnt').stat())
 
 
-def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(tmp_path):
+def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(tmp_path, monkeypatch):
     """Benign local ELF and actual captures, not a fabricated runtime observation."""
+    from contextlib import closing
     from copy import deepcopy
     from binradar import observation_plan
-    from taosc_llm import evaluation, publication, replay
+    from taosc_llm import evaluation, execution, publication, replay
     from taosc_llm.context import prepare_context
     from taosc_llm.dataset import canonical
     from taosc_llm.preparation import prepare_dataset
@@ -616,7 +617,23 @@ def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(
     assert binding['count'] == 1 and binding['plan_sha256'] != '0' * 64
     assert dataset.artifact('observation-plan.json').read_bytes() == canonical(plan)
     predicate = 'valid(o0) && o0 <= 0'
-    result = evaluation.evaluate_dataset(dataset, predicate, cache_dir=tmp_path / 'cache')
+    launches = []
+    run = execution.PrivateQemuRunner._test_with_capture
+
+    def observe(self, binary, *args, **kwargs):
+        if kwargs['capture_cached']:
+            launches.append((Path(binary), Path(binary).stat()))
+        return run(self, binary, *args, **kwargs)
+
+    with monkeypatch.context() as patcher, closing(evaluation._EvaluationSession()) as session:
+        patcher.setattr(execution.PrivateQemuRunner, '_test_with_capture', observe)
+        with session.validation(dataset) as view:
+            result = evaluation.evaluate_dataset(view, predicate, cache_dir=tmp_path / 'cache')
+        assert len(launches) >= 2
+        binary, identity = launches[0]
+        assert not binary.samefile(dataset.artifact('fixture.brcached'))
+        assert all(path == binary and os.path.samestat(identity, info) for path, info in launches)
+    assert not binary.parent.exists()
     assert result['observation'] == binding
     assert result['admission']['status'] == 'eligible'
     for case in result['cases']:

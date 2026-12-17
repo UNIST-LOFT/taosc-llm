@@ -188,10 +188,10 @@ class SearchEngine:
         return sorted(families or {"constant"})
 
     @staticmethod
-    def _learning_reward(before, after, result):
+    def _learning_reward(before, after):
         # Learning is deliberately stricter than the independent final archive:
         # never reward lost observations or newly hidden responsibility evidence.
-        return (candidate_admission(result)["status"] == "eligible"
+        return (not after.selection['predicate_traps']
                 and before.selection["known"] <= after.selection["known"]
                 and before.selection["branch_comparable"] <= after.selection["branch_comparable"]
                 and set(after.ignored) <= set(before.ignored)
@@ -210,7 +210,7 @@ class SearchEngine:
         if any(row["descriptor"] == result["descriptor"] for row in self.state["operator_evaluations"]):
             return
         families = self._operator_families(program)
-        reward = self._learning_reward(self.score, score, result)
+        reward = self._learning_reward(self.score, score)
         self.state["operator_evaluations"].append({
             "descriptor": result["descriptor"], "program": [list(row) for row in program],
             "evaluation": reference, "before": self.state["evaluation"],
@@ -227,7 +227,7 @@ class SearchEngine:
             program = tuple(tuple(clause) for clause in row["program"])
             expected = parse_candidate(self.family, self.space.expression(program))
             families = self._operator_families(program)
-            reward = self._learning_reward(before, after, result)
+            reward = self._learning_reward(before, after)
             if (row["descriptor"] in descriptors or row["descriptor"] != result["descriptor"]
                     or expected.descriptor != result["descriptor"]
                     or row["families"] != families or row["reward"] is not reward):
@@ -751,7 +751,7 @@ class SearchEngine:
     def _archive(self, program, result, score, reference):
         # Reject only final promotion: the evaluated draft and its ordered
         # factors still participate in ownership and bounded continuation work.
-        if candidate_admission(result)["status"] != "eligible":
+        if score.selection['predicate_traps']:
             if (self.state["best_result"] is not None
                     and self.best_evaluation["descriptor"] == result["descriptor"]):
                 # New evidence for the incumbent cannot leave its older,

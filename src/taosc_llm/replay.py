@@ -242,7 +242,18 @@ def retained_cases(dataset) -> list[dict]:
     are discarded before commit. Of the remaining cases, only normal exits and
     authenticated target crashes have retained plans; other crashes stay offline.
     """
-    cases = dataset.cases("function")
+    from .dataset import _copy_json
+    return [_copy_json(row) for row in _retained_cases(dataset)]
+
+
+def _retained_cases(dataset):
+    from .evaluation import _memo
+    return _memo(dataset, 'retained-cases', None, lambda: _select_retained(dataset))
+
+
+def _select_retained(dataset):
+    from .dataset import _case_rows
+    cases = _case_rows(dataset, 'function')
     if any((case.get("capture") or {}).get("timeout_excluded") is not True
            for case in cases):
         raise ReplayError(
@@ -260,13 +271,19 @@ def validate_dataset(dataset, socket_path, *, operation_check=None) -> tuple[Pat
     The dataset records the exact mutation run it imported, so a socket from a
     different generation is a mismatch, not an interchangeable endpoint.
     """
+    from .dataset import _copy_json
+    path, cases, info = _validate_dataset(dataset, socket_path, operation_check=operation_check)
+    return path, [_copy_json(row) for row in cases], info
+
+
+def _validate_dataset(dataset, socket_path, *, operation_check):
     expected = dataset_socket(dataset)
     actual = Path(socket_path).expanduser().absolute()
     if actual.resolve() != expected.resolve():
         raise ReplayError(
             f"replay socket {actual} is not the dataset's binradar run "
             f"({expected})")
-    cases = retained_cases(dataset)
+    cases = _retained_cases(dataset)
     info = status(actual, operation_check=operation_check)
     if info["state"] not in ("ready", "evaluating"):
         raise ReplayError(
@@ -486,7 +503,7 @@ def _evaluate_replay(dataset, candidate, *, socket_path, admission_timeout,
     validate_predicate_observations(candidate.parsed, dataset.observation_binding()["count"])
     if candidate.family != PATCH_FORMAT_TO_FAMILY[dataset.patch_format]:
         raise ReplayError("replay candidate family mismatch")
-    path, cases, _info = validate_dataset(
+    path, cases, _info = _validate_dataset(
         dataset, dataset_socket(dataset) if socket_path is None else socket_path,
         operation_check=operation_check)
     if not cases:

@@ -5,8 +5,10 @@ import uuid
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ._report import EncodedReport
 from .bridge import FinalReview, adapter_command, pinned_adapter, review_max_tokens, run_adapter
-from .collection_metrics import candidate_admission, compare_selection, selection_case_sets, selection_objective
+from .collection_metrics import (_admission, _objective, candidate_admission, compare_selection,
+                                 selection_case_sets, selection_objective)
 from .context import SynthesisContext, _ResultStore, canonical, prepare_context
 from .evaluation import _EvaluationSession
 from .family import parse_candidate
@@ -16,8 +18,18 @@ from .provider import ProviderConfig, load_provider
 from .publication import publish_candidate
 
 
-def write_record(path: Path, value: object) -> None:
-    _write_private(path, canonical(value))
+def write_record(path: Path, value: object, *, _evaluation: EncodedReport | None = None) -> None:
+    if _evaluation is None:
+        _write_private(path, canonical(value))
+        return
+    # Only the host-owned evaluation is frozen. Serialize the mutable run
+    # envelope (including provider fields) with the usual canonical encoder.
+    assert isinstance(value, dict)
+    before = canonical({k: v for k, v in value.items() if k < 'evaluation'})
+    after = canonical({k: v for k, v in value.items() if k > 'evaluation'})
+    _write_private(path, memoryview(before)[:-1], b',' if before != b'{}' else b'',
+                   b'"evaluation":', _evaluation.data, b',' if after != b'{}' else b'',
+                   memoryview(after)[1:])
 
 
 def _check_output(output: Path | None) -> None:
@@ -44,12 +56,12 @@ def _start_run(context: SynthesisContext, result: dict) -> None:
     write_record(run_dir / "run.json", result)
 
 
-def _write_private(path: Path, data: bytes) -> None:
+def _write_private(path: Path, *parts: bytes | memoryview) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as temporary:
         name = Path(temporary.name)
         try:
-            temporary.write(data)
+            temporary.writelines(parts)
             temporary.flush()
             os.fsync(temporary.fileno())
         except BaseException:
@@ -115,13 +127,6 @@ def _observed_minimum(objective: dict) -> bool:
     return (bool(objective["candidate_known"])
             and objective["candidate_target_crashes"] == 0
             and objective["branch_regressions"] == 0)
-
-
-def _select_candidate(previous: dict | None, candidate: dict) -> tuple[bool, dict]:
-    """Compare targets first, then branches, on shared observed support only."""
-    return compare_selection(
-        selection_case_sets(previous["evaluation"]) if previous is not None else None,
-        selection_case_sets(candidate["evaluation"]))
 
 
 def _check_replay(context: SynthesisContext) -> None:
@@ -190,6 +195,10 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
     prior_evidence = set(context._evidence_ids)
     prior_references = dict(context._references)
     incumbent = None
+    incumbent_cases = None
+    # Between rounds keep only the inline canonical snapshot and objective
+    # support sets, never an incumbent graph alongside the next evaluation.
+    inline = None
     try:
         await _blocking(_check_replay, context)
         with evaluations.validation(context.dataset) as validated:
@@ -209,8 +218,8 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                 write_record(run_dir / "context.json", current.projection)
 
             async def finish_round(terminal, current=current, trials=trials, index=index):
-                nonlocal incumbent
-                evaluation = None
+                nonlocal incumbent, incumbent_cases, inline
+                evaluation = selected_evaluation = None
                 prior_evidence.update(current._evidence_ids)
                 (trials / "final.txt").write_text(terminal["final_text"])
                 round_result: dict = {"round": index + 1, "final_text": terminal["final_text"]}
@@ -237,7 +246,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         if incumbent is not None:
                             result.update(status=_objective_outcome(incumbent["objective"]),
                                           termination="abstained")
-                        elif "evaluation" in result:
+                        elif inline is not None:
                             result.update(status="no_candidate", termination="abstained")
                         else:
                             result.update(status="abstained", proposal=proposal, termination="abstained")
@@ -249,36 +258,40 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                                             repeated_proposal_of=evaluated_rounds[descriptor])
                     else:
                         from .evaluation import evaluate_dataset
+                        reports = []
                         with evaluations.validation(current.dataset) as validated:
                             evaluation = await _blocking(evaluate_dataset, validated, proposal["predicate"],
-                                workers=current.workers, execute=True,
+                                workers=current.workers, execute=True, _encoded=reports.append,
                                 cache_dir=current.cache_dir or current.run_dir / "cache",
                                 replay_socket=current.replay_socket)
                         # The round number locates the durable report; result_id binds its exact bytes.
-                        # Keep only the incumbent (or latest ineligible diagnostic) inline in run.json.
-                        encoded = canonical(evaluation)
-                        _write_private(run_dir / "candidates" / str(index + 1) / "evaluation.json", encoded)
-                        public_result_id = results.retain(current, evaluation, encoded=encoded)
-                        del encoded
+                        encoded = reports.pop() if reports else EncodedReport.encode(evaluation)
+                        path = run_dir / "candidates" / str(index + 1) / "evaluation.json"
+                        _write_private(path, encoded.data)
+                        public_result_id = results.retain(current, evaluation, encoded=encoded, saved=path)
                         evaluated_rounds[descriptor] = index + 1
-                        objective = selection_objective(evaluation)
-                        admission = candidate_admission(evaluation)
+                        candidate_cases = selection_case_sets(evaluation)
+                        objective = _objective(evaluation, candidate_cases)
+                        admission = _admission(candidate_cases)
                         round_result.update(result_id=results.checksum(public_result_id), admission=admission,
                                             objective=objective, status="reject_predicate_trap" if
                                             admission["status"] == "rejected-predicate-trap"
                                             else _objective_outcome(objective))
-                        selected, selection = _select_candidate(result if incumbent is not None else None,
-                                                                {"evaluation": evaluation})
+                        selected, selection = compare_selection(incumbent_cases, candidate_cases)
                         round_result["selection"] = selection
                         if selected or incumbent is None:
                             # These are diagnostics until a terminal eligible selection is published.
-                            result.update(evaluation=evaluation, proposal=proposal, admission=admission,
+                            result.update(proposal=proposal, admission=admission,
                                           objective=objective, quality=evaluation.get("quality"))
+                            inline = encoded
+                            selected_evaluation = evaluation
+                        del encoded
                         if selected:
                             incumbent = round_result
+                            incumbent_cases = candidate_cases
                             result["selected_round"] = index + 1
                 if not abstained:
-                    if (incumbent is None and "evaluation" not in result
+                    if (inline is None
                             and round_result["status"] == "parse_rejected" and index + 1 == max_rounds):
                         raise ValueError(round_result["reason"])
                     minimized = incumbent is not None and _observed_minimum(incumbent["objective"])
@@ -287,7 +300,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         result.update(status="not_rejected", termination="observed_objective_minimum")
                     elif repeated or index + 1 == max_rounds:
                         result.update(status=_objective_outcome(incumbent["objective"]) if incumbent
-                                      else "no_candidate" if "evaluation" in result else "refinement_exhausted",
+                                      else "no_candidate" if inline is not None else "refinement_exhausted",
                                       termination="repeated_proposal" if repeated else "round_limit")
                     else:
                         observations = None
@@ -315,6 +328,12 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                                 "result_id": current.reference(incumbent["result_id"], kind="r")}
                         feedback.append(update)
                         result["status"] = "refining"
+                if result["status"] != "refining" and inline is not None:
+                    if selected_evaluation is None:
+                        # The current trial lost or was skipped; restore the frozen winner.
+                        evaluation = None
+                        selected_evaluation = inline.decode()
+                    result["evaluation"] = selected_evaluation
                 if result["status"] != "refining" and incumbent is not None:
                     try:
                         candidate = await _blocking(publish_candidate, current.dataset,
@@ -325,7 +344,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         raise
                     result.update(candidate=candidate, publication_status="published")
                 prior_references.update(current._references)
-                write_record(run_dir / "run.json", result)
+                write_record(run_dir / "run.json", result, _evaluation=inline)
                 if session_feedback and result["status"] != "refining":
                     try:
                         return FinalReview(_review_prompt(current, result, round_result, provider))
@@ -351,14 +370,14 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                     except (OSError, UnicodeError):
                         result["session_feedback"].update(type="feedback_failed", error_code="feedback_persistence_error")
             if "session_feedback" in result:
-                write_record(run_dir / "run.json", result)
+                write_record(run_dir / "run.json", result, _evaluation=inline)
             if result["status"] != "refining":
                 return result
         return result
     except BaseException as error:
         result["status"] = "cancelled" if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)) else "infrastructure_error"
         result["error_type"] = type(error).__name__
-        write_record(run_dir / "run.json", result)
+        write_record(run_dir / "run.json", result, _evaluation=inline)
         raise
     finally:
         try:
@@ -385,12 +404,15 @@ def generate_manual(dataset: Path, predicate: str, *, execution_workers=1, outpu
                   "binradar_verification": "not_run"}
         _start_run(context, result)
         write_record(run_dir / "context.json", context.projection)
+        inline = None
         try:
             await _blocking(_check_replay, context)
+            reports = []
             result["evaluation"] = await _blocking(evaluate_dataset, context.dataset, parsed.expression,
-                workers=context.workers, execute=True,
+                workers=context.workers, execute=True, _encoded=reports.append,
                 cache_dir=context.cache_dir or context.run_dir / "cache",
                 replay_socket=context.replay_socket)
+            inline = reports.pop() if reports else None
             result["quality"] = result["evaluation"].get("quality")
             result["objective"] = selection_objective(result["evaluation"])
             result["admission"] = candidate_admission(result["evaluation"])
@@ -405,9 +427,9 @@ def generate_manual(dataset: Path, predicate: str, *, execution_workers=1, outpu
         except BaseException as error:
             result["status"] = "cancelled" if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)) else "infrastructure_error"
             result["error_type"] = type(error).__name__
-            write_record(run_dir / "run.json", result)
+            write_record(run_dir / "run.json", result, _evaluation=inline)
             raise
-        write_record(run_dir / "run.json", result)
+        write_record(run_dir / "run.json", result, _evaluation=inline)
         return result
     return asyncio.run(generate())
 

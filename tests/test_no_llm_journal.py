@@ -922,6 +922,45 @@ def test_changing_checkpoints_skip_unchanged_reports_but_load_and_result_reopen(
         assert set(opened) == tracked
 
 
+def test_private_evaluation_authenticates_nested_evidence_independently(tmp_path):
+    directory = tmp_path / 'search'
+    with Journal(directory, IDENTITY) as journal:
+        capture = journal.store_bytes(b'ordered-vector' * 2048, suffix='.brch')
+        path = directory / capture['path']
+        result = {'cases': [{'capture': {**capture, 'path': str(path)},
+                             'branches': [1, 0, 1] * 12000}]}
+        dependencies = {path.name}
+        report = journal.store_evaluation(result, dependencies)
+        dependencies.clear()
+        assert report['sha256'] == hashlib.sha256(canonical(result)).hexdigest()
+        journal.append('evaluation', {'result': report})
+        state = journal.store({'future': [{'nested': (report,)}]})
+        journal.append('checkpoint', {'state': state})
+        replace_bytes(path, b'changed')
+        for kind in ('publication', 'result'):
+            with pytest.raises(JournalError, match='checksum'):
+                journal.append(kind, {'state': state})
+        with pytest.raises(JournalError, match='checksum'):
+            journal.load(state)
+        assert [event['kind'] for event in journal.events] == ['evaluation', 'checkpoint']
+    with pytest.raises(JournalError, match='compressed|checksum'):
+        with Journal(directory, IDENTITY, resume=True):
+            pass
+    assert len(segments(directory)) == 1
+
+
+def test_private_evaluation_cannot_certify_an_unknown_capture(tmp_path):
+    directory = tmp_path / 'search'
+    with Journal(directory, IDENTITY) as journal:
+        name = 'a' * 64 + '.brch'
+        capture = {'path': 'payloads/' + name, 'sha256': 'a' * 64}
+        report = journal.store_evaluation({'cases': [{'capture': capture}]}, {name})
+        for kind in ('evaluation', 'checkpoint'):
+            with pytest.raises(JournalError, match='missing'):
+                journal.append(kind, {'result': report})
+        assert not journal.events
+
+
 def test_failed_incremental_walk_never_certifies_a_missing_child(tmp_path):
     with Journal(tmp_path / 'search', IDENTITY) as journal:
         leaf = journal.store_bytes(b'vector', suffix='.brch')
@@ -1047,8 +1086,12 @@ def test_failed_payload_directory_sync_cannot_be_bypassed_by_deduplication(tmp_p
 
         with monkeypatch.context() as patch:
             patch.setattr(module.os, "fsync", fail_directory_sync)
+            before = snapshot(directory / 'segments')
+            reference = journal.store(payload)
             with pytest.raises(OSError, match="directory sync"):
-                journal.store(payload)
+                journal.append("commit", {"evaluation": reference})
+            assert snapshot(directory / 'segments') == before
+            assert not journal.events
         with pytest.raises(RuntimeError, match="healthy"):
             journal.store(payload)
         with pytest.raises(RuntimeError, match="healthy"):
@@ -1058,6 +1101,62 @@ def test_failed_payload_directory_sync_cannot_be_bypassed_by_deduplication(tmp_p
         journal.append("commit", {"evaluation": reference})
     with Journal(directory, IDENTITY, resume=True) as journal:
         assert journal.load(journal.events[0]["data"]["evaluation"]) == payload
+
+
+def test_failed_data_sync_leaves_only_unreferenced_complete_names(tmp_path, monkeypatch):
+    directory = tmp_path / 'search'
+    with Journal(directory, IDENTITY) as journal:
+        previous = journal.append('checkpoint', {'revision': 1})
+        first = journal.store_bytes(b'first')
+        with monkeypatch.context() as patch:
+            def fail(fd):
+                raise OSError('failed payload sync')
+            patch.setattr(module.os, 'fsync', fail)
+            with pytest.raises(OSError, match='payload sync'):
+                journal.store_bytes(b'second')
+        assert list((directory / 'payloads').iterdir()) == [directory / first['path']]
+        with pytest.raises(RuntimeError, match='healthy'):
+            journal.append('commit', {'capture': first})
+    with Journal(directory, IDENTITY, resume=True) as journal:
+        assert journal.events == [previous]
+        orphan = (directory / first['path']).stat()
+        real_sync = module.os.fsync
+
+        def fail_adoption(fd):
+            if os.path.samestat(os.fstat(fd), orphan):
+                raise OSError('failed adoption sync')
+            real_sync(fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(module.os, 'fsync', fail_adoption)
+            with pytest.raises(JournalError):
+                journal.append('commit', {'capture': journal.store_bytes(b'first')})
+        with pytest.raises(RuntimeError, match='healthy'):
+            journal.append('commit', {'capture': first})
+    with Journal(directory, IDENTITY, resume=True) as journal:
+        assert journal.events == [previous]
+        journal.append('commit', {'capture': first})
+
+
+def test_storage_substitution_at_batch_barrier_prevents_event_write(tmp_path, monkeypatch):
+    directory = tmp_path / 'search'
+    with Journal(directory, IDENTITY) as journal:
+        old = snapshot(directory / 'segments')
+        captures = [journal.store_bytes(data) for data in (b'first', b'second')]
+        real_sync = module.os.fsync
+
+        def replace_after_sync(fd):
+            real_sync(fd)
+            if fd == journal._payloads:
+                (directory / 'payloads').rename(directory / 'displaced')
+                (directory / 'payloads').mkdir(mode=0o700)
+
+        monkeypatch.setattr(module.os, 'fsync', replace_after_sync)
+        with pytest.raises(JournalError, match='replaced'):
+            journal.append('commit', {'captures': captures})
+        assert snapshot(directory / 'segments') == old
+        with pytest.raises(RuntimeError, match='healthy'):
+            journal.append('commit', {})
 
 
 def test_payload_and_commit_fsync_order_is_observable(tmp_path, monkeypatch):
@@ -1093,10 +1192,14 @@ def test_payload_and_commit_fsync_order_is_observable(tmp_path, monkeypatch):
             patch.setattr(module, "_write_all", write)
             patch.setattr(module.os, "fsync", sync)
             patch.setattr(module, "_publish", publish)
-            reference = journal.store({"vector": [1]})
+            capture = journal.store_bytes(b"vector", suffix=".brch")
+            reference = journal.store({"capture": capture})
             journal.append("commit", {"evaluation": reference})
+            journal.append("checkpoint", {"evaluation": reference})
         assert operations == ["payload-write", "payload-sync", "publish",
-                              "payload-directory-sync", "event-write", "event-sync"]
+                              "payload-write", "payload-sync", "publish",
+                              "payload-directory-sync", "event-write", "event-sync",
+                              "event-write", "event-sync"]
 
 
 def test_resume_syncs_each_recovered_dependency_once_before_writing_new_segment(tmp_path, monkeypatch):

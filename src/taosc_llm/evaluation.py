@@ -9,7 +9,6 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from copy import deepcopy
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -32,8 +31,9 @@ from binradar.binradar_verifier import CONCRETE_ORACLE
 
 from binradar.native_exec import ExecutionUnavailable, sha256
 
-from .dataset import PreparedDataset, load_dataset, read_capture_bytes
-from .execution import execute_capture, execution_identity
+from ._report import finalize_report
+from .dataset import PreparedDataset, _case_rows, _copy_json, load_dataset, read_capture_bytes
+from .execution import _Workspaces, execute_capture, execution_identity
 from .family import parse_candidate
 
 
@@ -57,9 +57,10 @@ def _digest(value) -> str:
 def _atomic(path: Path, value) -> None:
     fd, part = tempfile.mkstemp(prefix='.part-', dir=path.parent)
     try:
-        with os.fdopen(fd, 'w') as stream:
-            stream.write(json.dumps(value, sort_keys=True, separators=(',', ':')))
-            stream.write('\n')
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(value if isinstance(value, bytes) else
+                         json.dumps(value, sort_keys=True, separators=(',', ':')).encode())
+            stream.write(b'\n')
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(part, path)
@@ -149,8 +150,15 @@ def _snapshots(dataset, capture):
 
 
 def _validated_snapshots(dataset, capture, metadata):
-    # Include every metadata assertion, not only the content address. The tuple
-    # is immutable and retained for stable per-operation replay-cache identity.
+    # Private inventory rows have already passed the exact metadata checks.
+    prepared = getattr(dataset, '_prepared_states', None)
+    if prepared:
+        states = prepared.get(id(capture))
+        if states is not None:
+            if metadata.pie and 1 in capture['branches']:
+                raise ValueError('pie-descriptor-relocation-capability-unavailable')
+            return states
+    # Caller-owned captures can change: bind all their metadata, not just bytes.
     from .dataset import canonical
     key = (canonical(capture), metadata)
     return _memo(dataset, 'validated-captures', key,
@@ -214,23 +222,24 @@ def _read_validated_snapshots(dataset, capture, metadata):
 
 def _vector(descriptor, snapshots, dataset=None):
     """Replay the full vector, retaining diagnostics even after divergence."""
+    if descriptor == 'p0':
+        return [0] * len(snapshots)
     # Only immutable state sequences can safely carry a cached replay identity.
     # Keep a strong reference so an ephemeral tuple's id cannot be recycled.
     scoped = dataset if isinstance(snapshots, tuple) else None
-    _memo(scoped, 'snapshot-sequences', id(snapshots), lambda: snapshots)
     def replay_inputs():
         environments = prepare_generic_environments(snapshots)
         return snapshots, None if environments is None else tuple(environments)
     def replay():
-        if descriptor == 'p0':
-            return (0,) * len(snapshots)
         parsed = _descriptor(dataset, descriptor)
         required = predicate_stack_bytes(parsed)
         if any(len(state.stack) < required for state in snapshots):
             raise ValueError('representative-stack-unavailable')
         _, environments = _memo(scoped, 'replay-inputs', id(snapshots), replay_inputs)
         return tuple(evaluate_cached_predicate(parsed, snapshots, environments))
-    return list(_memo(scoped, 'vectors', (id(snapshots), descriptor), replay))
+    _, vector = _memo(scoped, 'vectors', (id(snapshots), descriptor),
+                      lambda: (snapshots, replay()))
+    return list(vector)
 
 
 @dataclass(frozen=True)
@@ -347,6 +356,84 @@ def _cache_record(path, key):
         return None
 
 
+class _RepresentativePool:
+    """An inverted index over ordered (visit, predicate-visible state, branch).
+
+    Bit i is durable insertion position i. Unseen and truncated routes always
+    remain eligible for full comparison. Index entries never prove an outcome.
+    """
+
+    def __init__(self, descriptors):
+        self.descriptors = descriptors
+        self.positions = {text: i for i, text in enumerate(descriptors)}
+        self.size = 512 + sum(128 + len(d) for d in descriptors)
+        self._indexed = 0
+        self._slots = {}
+        self._states = []
+        self._levels = []
+        self._environments = None
+
+    def append(self, descriptor):
+        self.positions[descriptor] = len(self.descriptors)
+        self.descriptors.append(descriptor)
+        self.size += 128 + len(descriptor)
+
+    def learn(self, position, states):
+        bit = 1 << position
+        if self._indexed & bit or not states:
+            return False
+        # Limit the work and retained memory for unusually long or unique
+        # traces. A short prefix can only rule out a definite mismatch.
+        for hit, state in enumerate(states):
+            if hit == 64 or self.size >= 4 * 1024 * 1024 or state.branch == 2:
+                break
+            key = (state.registers, state.stack, state.clamps,
+                   state.observation_values, state.observation_status)
+            slot = self._slots.get(key)
+            if slot is None:
+                slot = self._slots[key] = len(self._states)
+                self._states.append(state)
+                self._environments = None
+                self.size += (1536 + len(state.stack) + 144 * len(state.clamps)
+                              + 80 * len(state.observation_values))
+            if hit == len(self._levels):
+                self._levels.append({})
+            masks = self._levels[hit].get(slot)
+            if masks is None:
+                masks = self._levels[hit][slot] = [0, 0]
+                self.size += 256 + (position // 4)
+            masks[state.branch] |= bit
+        self._indexed |= bit
+        return True
+
+    def candidates(self, dataset, descriptor):
+        count = len(self.descriptors)
+        eligible = (1 << count) - 1
+        if not self._states or count < 2:
+            return eligible
+        if descriptor == 'p0':
+            predictions = [0] * len(self._states)
+        else:
+            if self._environments is None and not self._states[0].is_CWE805:
+                self._environments = prepare_generic_environments(self._states)
+            predictions = evaluate_cached_predicate(_descriptor(dataset, descriptor),
+                                                    self._states, self._environments)
+        # A trap reached before any mismatch must still be checked in the
+        # original order. A later trap cannot revive an already excluded bit.
+        traps = 0
+        for level in self._levels:
+            for slot, (zeros, ones) in level.items():
+                branch = predictions[slot]
+                if branch == 2:
+                    traps |= eligible & (zeros | ones)
+                else:
+                    eligible &= ~(zeros if branch else ones)
+            if not eligible:
+                break
+        # Always recheck the last witness, including on a total miss.
+        return eligible | traps | (1 << (count - 1))
+
+
 class _RepresentativeIndex:
     """Bounded session-owned records and routing hints, never verdicts."""
 
@@ -377,32 +464,19 @@ class _RepresentativeIndex:
         found = self.get(path)
         if found is not None:
             # Caller-visible reports must never alias a later cache hit.
-            return deepcopy(found)
+            return _copy_json(found)
         capture = _cache_record(path, identity)
         if capture is not None:
             self.remember_record(path, capture)
         return capture
 
     def remember_record(self, path, capture):
-        with self._lock:
-            previous = self._entries.pop(('prefix', path), None)
-            if previous is not None:
-                self._bytes -= previous[1]
         branches = capture.get('branches')
         size = 3072 + (8 * len(branches) if isinstance(branches, list) else 0) + len(str(capture.get('descriptor', '')))
-        self._put(path, deepcopy(capture), size)
+        self._put(path, _copy_json(capture), size)
 
-    def remember_pool(self, path, descriptors):
-        self._put(path, descriptors, 512 + sum(64 + len(d) for d in descriptors))
-
-    def remember_prefix(self, path, states):
-        # Bound retained stack/clamp/observation payload as well as entry count.
-        prefix = states[:8]
-        if not prefix or any(state.branch == 2 for state in prefix):
-            return
-        size = 512 + sum(1024 + len(s.stack) + 144 * len(s.clamps)
-                         + 80 * len(s.observation_values) for s in prefix)
-        self._put(('prefix', path), prefix, size)
+    def remember_pool(self, path, pool):
+        self._put(path, pool, pool.size)
 
 
 class _EvaluationSession:
@@ -410,6 +484,7 @@ class _EvaluationSession:
 
     def __init__(self):
         self._scope = ExitStack()
+        self.workspaces = _Workspaces()
         self._source = self._inventory = None
         self._lease = Lock()
         self._pool = None
@@ -417,28 +492,31 @@ class _EvaluationSession:
         self.index = _RepresentativeIndex()
 
     @contextmanager
-    def validation(self, dataset, *, check=None):
-        if type(dataset) is not PreparedDataset:
-            with dataset.validation(check=check) as view:
+    def validation(self, dataset, *, check=None, read_only=False):
+        validate = dataset.read_validation if read_only else dataset.validation
+        # An overlapping inspection gets independent read-only authority, not
+        # a partially constructed snapshot or a lock held by its own caller.
+        if type(dataset) is not PreparedDataset or (read_only and not self._lease.acquire(False)):
+            with validate(check=check) as view:
                 yield view
             return
-        # One operation owns the writable index. Await its workers before
-        # admitting another request, without ignoring a waiting tool's deadline.
-        if check is None:
-            self._lease.acquire()
-        else:
-            while not self._lease.acquire(timeout=0.05):
-                check()
+        if not read_only:
+            if check is None:
+                self._lease.acquire()
+            else:
+                while not self._lease.acquire(timeout=0.05):
+                    check()
         try:
             if check is not None:
                 check()
-            if self._source is not dataset:
+            if self._source is not dataset or (not read_only and not self._inventory._full):
+                self.workspaces.close()
                 self._scope.close()
                 self._source = self._inventory = None
                 self.index = _RepresentativeIndex()
-                self._inventory = self._scope.enter_context(dataset.validation(check=check))
+                self._inventory = self._scope.enter_context(validate(check=check))
                 self._source = dataset
-            with self._inventory._operation(self) as view:
+            with self._inventory._operation(self, read_only=read_only) as view:
                 yield view
         finally:
             self._lease.release()
@@ -447,6 +525,7 @@ class _EvaluationSession:
         if self._workers != workers:
             if self._pool is not None:
                 self._pool.shutdown()
+                self.workspaces.close()
             self._pool = ThreadPoolExecutor(max_workers=workers)
             self._workers = workers
         return self._pool
@@ -456,18 +535,15 @@ class _EvaluationSession:
             if self._pool is not None:
                 self._pool.shutdown()
                 self._pool = self._workers = None
+            self.workspaces.close()
             self._scope.close()
             self._source = self._inventory = None
             self.index = _RepresentativeIndex()
 
 
-def _pool_descriptors(path, identity, index=None):
+def _pool_descriptors(path, identity):
     """The durable index holds record references, never reusable verdicts."""
     try:
-        if index is not None:
-            cached = index.get(path)
-            if cached is not None:
-                return cached
         value = json.loads(path.read_bytes())
         if (not isinstance(value, dict) or value.get('schema_version') != 1
                 or value.get('identity') != identity):
@@ -477,8 +553,6 @@ def _pool_descriptors(path, identity, index=None):
                 or any(not isinstance(item, str) or not item for item in descriptors)
                 or len(set(descriptors)) != len(descriptors)):
             return []
-        if index is not None:
-            index.remember_pool(path, descriptors)
         return descriptors
     except (OSError, ValueError, TypeError):
         return []
@@ -539,40 +613,34 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
     with lock:
         if operation_check is not None:
             operation_check()
-        representatives: list[str]
-        routing = None
+        routes = None
+        position = None
         deferred = False
 
-        def pooled(screen):
-            nonlocal routing, deferred
-            predictions = {}
-            for representative in representatives:
+        def pooled(mask):
+            nonlocal position, deferred
+            previous = -1
+            while mask:
                 if operation_check is not None:
                     operation_check()
+                bit = mask & -mask
+                mask ^= bit
+                position = bit.bit_length() - 1
+                if position != previous + 1:
+                    deferred = True
+                previous = position
+                representative = routes.descriptors[position]
                 if representative in (descriptor, 'p0'):
                     continue
                 key = {**pool_identity, 'descriptor': representative}
                 path = root / (_digest(key) + '.json')
-                routing = None
-                if index is not None and descriptor != 'p0':
-                    prefix = index.get(('prefix', path))
-                    if prefix is None:
-                        routing = path
-                    elif screen and representative != representatives[-1]:
-                        if prefix not in predictions:
-                            predicted = evaluate_cached_predicate(_descriptor(dataset, descriptor), prefix)
-                            first = next((b for b, state in zip(predicted, prefix) if b != state.branch), None)
-                            predictions[prefix] = first in (0, 1)
-                        if predictions[prefix]:
-                            deferred = True
-                            continue
                 capture = read_record(path, key)
                 if capture is not None:
                     yield capture, 'cache'
 
         def captures():
             # Function cases have no concrete worker or durable concrete pool.
-            nonlocal representatives
+            nonlocal routes
             if not concrete:
                 if case.get('capture'):
                     yield case['capture'], 'offline'
@@ -589,12 +657,13 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 neutral = read_record(root / (_digest(neutral_identity) + '.json'), neutral_identity)
                 if neutral:
                     yield neutral, 'cache'
-            representatives = _pool_descriptors(pool_path, pool_identity, index)
-            yield from pooled(screen=True)
+            routes = index.get(pool_path) if index is not None else None
+            if routes is None:
+                routes = _RepresentativePool(_pool_descriptors(pool_path, pool_identity))
+            yield from pooled(routes.candidates(dataset, descriptor))
             if deferred:
-                # No later valid witness superseded the skipped divergences
-                # (e.g. corrupt tail). Recover the original ordered diagnostics.
-                yield from pooled(screen=False)
+                # A corrupt or excluded tail cannot stand in for a witness.
+                yield from pooled((1 << len(routes.descriptors)) - 1)
 
         for capture, source in captures():
             if operation_check is not None:
@@ -606,9 +675,11 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 actual = capture['branches']
                 if _vector(capture['descriptor'], snapshots, dataset=dataset) != actual:
                     raise ValueError('representative-evaluator-mismatch')
-                if routing is not None:
-                    index.remember_prefix(routing, snapshots)
-                branches = _vector(descriptor, snapshots, dataset=dataset)
+                if (index is not None and position is not None
+                        and routes.learn(position, snapshots)):
+                    index.remember_pool(pool_path, routes)
+                branches = (actual.copy() if descriptor == capture['descriptor']
+                            else _vector(descriptor, snapshots, dataset=dataset))
                 deferred = False
                 base['offline_branches'] = branches
                 base['offline_reference'] = capture
@@ -650,6 +721,10 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                                   'capture_digest': _digest(capture)})
             if index is not None:
                 index.remember_record(record_path, capture)
+                if descriptor in routes.positions:
+                    # Replacing a corrupt/partial record invalidates its route.
+                    routes = _RepresentativePool(routes.descriptors)
+                    index.remember_pool(pool_path, routes)
             base.update(source='executed', reuse='fresh', branches=capture.get('branches'),
                         outcome=capture.get('outcome'), capture=capture)
             snapshots = _validated_snapshots(dataset, capture, metadata)
@@ -660,13 +735,14 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             if 2 in capture['branches']:
                 return {**base, 'reason': 'predicate-trap'}
             same = _same_crash(dataset, case, capture)
-            if same is not None and descriptor not in representatives:
-                updated = [*representatives, descriptor]
-                _atomic(pool_path, {'schema_version': 1, 'identity': pool_identity,
-                                    'descriptors': updated})
+            if same is not None and descriptor != 'p0':
+                if descriptor not in routes.positions:
+                    _atomic(pool_path, {'schema_version': 1, 'identity': pool_identity,
+                                        'descriptors': [*routes.descriptors, descriptor]})
+                    routes.append(descriptor)
                 if index is not None:
-                    index.remember_pool(pool_path, updated)
-                    index.remember_prefix(record_path, snapshots)
+                    routes.learn(routes.positions[descriptor], snapshots)
+                    index.remember_pool(pool_path, routes)
             return {**base, 'source': 'executed', 'branches': capture['branches'],
                     'status': 'reject_same_crash' if same is True else ('not_rejected' if same is False else 'unavailable'),
                     'reason': 'same-crash' if same is True else ('observed-not-same-crash' if same is False else 'oracle-unavailable'),
@@ -685,7 +761,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
 
 def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_check=None):
     from . import replay
-    function_ids = {case['id'] for case in dataset.cases('function')}
+    function_ids = {case['id'] for case in _case_rows(dataset, 'function')}
     if case_ids is not None and any(case not in function_ids for case in case_ids):
         raise ValueError('live replay selects only function cases')
     result = replay.evaluate_replay(dataset, candidate, socket_path=socket_path,
@@ -709,9 +785,23 @@ def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_che
     return result
 
 
+def _detach_capture(item, capture, owned):
+    """Replace all aliases of a borrowed capture in an outgoing case record."""
+    for record in (item, item.get('neutral_baseline')):
+        if not record:
+            continue
+        if record.get('capture') is capture:
+            record['capture'] = owned
+            for key in ('branches', 'outcome'):
+                if key in record and record[key] is capture.get(key):
+                    record[key] = owned.get(key)
+        if record.get('offline_reference') is capture:
+            record['offline_reference'] = owned
+
+
 def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cache_dir,
               replay_socket=None, include_poc=True, operation_check=None,
-              execution_failures=None, journaled=False):
+              execution_failures=None, journaled=False, _encoded=None):
     """Evaluate one candidate inside the caller's active validation scope.
 
     ``replay_socket`` selects the trusted live host bridge for **function**
@@ -731,29 +821,30 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     # Public entry points hold a validation scope until all worker threads settle.
     from .poc import poc_case
     original_poc = poc_case(dataset) if include_poc else None
-    prepared = dataset.cases()
-    by_id = {case['id']: case for case in prepared}
-    if original_poc is not None:
-        by_id.setdefault(original_poc['id'], original_poc)
+    prepared = _case_rows(dataset)
     if case_ids is None:
-        cases = list(by_id.values())
+        cases = prepared
     else:
+        by_id = {case['id']: case for case in prepared}
+        if original_poc is not None:
+            by_id.setdefault(original_poc['id'], original_poc)
         if any(case_id not in by_id for case_id in case_ids):
             raise ValueError('unknown scoped case id')
+        if len(set(case_ids)) != len(case_ids):
+            raise ValueError('duplicate case ids')
         cases = [by_id[case_id] for case_id in case_ids]
-    if len({c['id'] for c in cases}) != len(cases):
-        raise ValueError('duplicate case ids')
     if (original_poc is not None
             and not any(case.get('input_sha256') == original_poc['input_sha256']
                         for case in cases if case['domain'] == 'system')):
-        cases.append(original_poc)
+        cases = [*cases, original_poc]
     # Offline is an API guarantee, even if a trusted context has an endpoint.
     if not execute:
         replay_socket = None
     if replay_socket is not None and candidate is None:
         raise ValueError('live replay requires a candidate predicate, not --warm')
-    live_cases = [c for c in cases if c['domain'] == 'function']
+    live_cases = []
     if replay_socket is not None:
+        live_cases = [c for c in cases if c['domain'] == 'function']
         from . import replay
         # Requesting a bridge for a dataset without a frozen mutation run must
         # not silently degrade to concrete-only evaluation.
@@ -762,7 +853,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     # bridge then has nothing to evaluate, and concrete cases take their normal
     # path instead of failing the whole candidate.
     if replay_socket is not None and live_cases:
-        retained_ids = {case['id'] for case in replay.retained_cases(dataset)}
+        retained_ids = {case['id'] for case in replay._retained_cases(dataset)}
         live_cases = [case for case in live_cases if case['id'] in retained_ids]
     use_replay = replay_socket is not None and bool(live_cases)
     cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
@@ -835,6 +926,9 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         from .cases import _original_case
         report_case = _original_case(dataset, case, cache_base)
         item['report'] = _project_case(dataset, report_case, item, metadata=metadata, descriptor=descriptor)
+        captured = case.get('capture')
+        if not journaled and captured is not None and id(captured) in getattr(dataset, '_prepared_states', ()):
+            _detach_capture(item, captured, _copy_json(captured))
     from .collection_metrics import candidate_admission
     admission = candidate_admission({'cases': results})
     trap_cases = set(admission['trap_cases'])
@@ -866,17 +960,21 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     if journaled:
         # The journal hashes the definitive report after capture relocation.
         return result
-    result_id = _digest(result)
-    result['result_id'] = result_id
-    if execute and getattr(dataset, '_inventory', None) is None:
-        _atomic(root / (result_id + '.result.json'), result)
+    if _encoded is not None or (execute and getattr(dataset, '_inventory', None) is None):
+        encoded = finalize_report(result)
+        if _encoded is not None:
+            _encoded(encoded)
+        if execute and getattr(dataset, '_inventory', None) is None:
+            _atomic(root / (result['result_id'] + '.result.json'), encoded.data)
+    else:
+        result['result_id'] = _digest(result)
     return result
 
 
 def evaluate_dataset(dataset, predicate: str, *, case_ids: list[str] | None = None,
                      workers: int = 1, execute: bool = True, cache_dir: Path | None = None,
                      replay_socket=None, include_poc: bool = True,
-                     operation_check=None) -> dict:
+                     operation_check=None, _encoded=None) -> dict:
     """Evaluate a family predicate; ``replay_socket`` is trusted host input.
 
     It is never serialized into a model tool argument or a public patch entry.
@@ -894,7 +992,7 @@ def evaluate_dataset(dataset, predicate: str, *, case_ids: list[str] | None = No
         return _evaluate(validated, candidate, candidate.descriptor, case_ids=case_ids,
                          workers=workers, execute=execute, cache_dir=cache_dir,
                          replay_socket=replay_socket, include_poc=include_poc,
-                         operation_check=operation_check)
+                         operation_check=operation_check, _encoded=_encoded)
 
 
 def warm_dataset(dataset, *, workers: int = 1, cache_dir: Path | None = None) -> dict:
@@ -903,5 +1001,5 @@ def warm_dataset(dataset, *, workers: int = 1, cache_dir: Path | None = None) ->
         dataset = load_dataset(Path(dataset))
     with closing(_EvaluationSession()) as session, session.validation(dataset) as validated:
         return _evaluate(validated, None, 'p0',
-                         case_ids=[c['id'] for c in validated.cases('system')],
+                         case_ids=[c['id'] for c in _case_rows(validated, 'system')],
                          workers=workers, execute=True, cache_dir=cache_dir)

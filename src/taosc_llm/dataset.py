@@ -428,6 +428,26 @@ class PreparedDataset:
         return result
 
 
+def _case_rows(dataset, domain='all'):
+    """Borrow only for host reads. Public results must detach mutable fields."""
+    if not isinstance(dataset, _ValidatedDataset):
+        return dataset.cases() if domain == 'all' else dataset.cases(domain)
+    if domain == 'all':
+        return dataset._case_rows()
+    return dataset._memo('case-domain', domain, lambda: tuple(
+        row for row in dataset._case_rows() if row['domain'] == domain))
+
+
+def _copy_json(value):
+    # Validated JSON has no cycles or arbitrary Python objects. Only the two
+    # container types need copying at an external ownership boundary.
+    if type(value) is dict:
+        return {key: _copy_json(child) for key, child in value.items()}
+    if type(value) is list:
+        return [_copy_json(child) for child in value]
+    return value
+
+
 class _ValidatedDataset(PreparedDataset):
     """Short-lived trust state, owned by exactly one validation context."""
 
@@ -446,15 +466,17 @@ class _ValidatedDataset(PreparedDataset):
         object.__setattr__(self, "_rows", None)
         object.__setattr__(self, "_case_index", {})
         object.__setattr__(self, "_captures", {})
+        object.__setattr__(self, '_prepared_states', {})
         object.__setattr__(self, "_operation_cache", {})
         object.__setattr__(self, "_environment", None)
         object.__setattr__(self, '_inventory', None)
 
     @contextmanager
-    def _operation(self, session):
+    def _operation(self, session, *, read_only=False):
         """Borrow an immutable inventory, never its mutable operation results."""
-        view = _ValidatedDataset(self, full=self._full)
-        object.__setattr__(view, '_evaluation_session', session)
+        view = _ValidatedDataset(self, full=self._full and not read_only)
+        object.__setattr__(view, '_evaluation_session', None if read_only else session)
+        object.__setattr__(view, '_prepared_states', self._prepared_states)
         object.__setattr__(view, '_inventory', self)
         object.__setattr__(view, '_rows', self._rows)
         object.__setattr__(view, '_environment', self._environment)
@@ -465,10 +487,12 @@ class _ValidatedDataset(PreparedDataset):
             object.__setattr__(view, '_inventory', None)
             object.__setattr__(view, '_evaluation_session', None)
 
-    def __getattribute__(self, name):
-        if not name.startswith("_"):
-            object.__getattribute__(self, "_ensure_active")()
-        return object.__getattribute__(self, name)
+    def __getattr__(self, name):
+        # Expired views release their root and manifest. Avoid intercepting
+        # every attribute access in the evaluator's inner loops.
+        if name in ('root', 'manifest'):
+            self._ensure_active()
+        raise AttributeError(name)
 
     def _ensure_active(self):
         if not self._active:
@@ -484,7 +508,9 @@ class _ValidatedDataset(PreparedDataset):
             self._operation_cache.clear()
             object.__setattr__(self, "_rows", None)
             object.__setattr__(self, "_environment", None)
-            object.__setattr__(self, "manifest", {})
+            object.__setattr__(self, '_prepared_states', {})
+            object.__delattr__(self, 'manifest')
+            object.__delattr__(self, 'root')
 
     def validation(self, *, check=None):
         self._ensure_active()
@@ -503,18 +529,26 @@ class _ValidatedDataset(PreparedDataset):
     _SESSION_KEYS = frozenset({
         'execution-context', 'execution-digest', 'capture-metadata', 'worker-files',
         'worker-runtime', 'producer-metadata', 'producer-descriptor', 'mutation-provenance',
+        'case-domain', 'poc-case', 'retained-cases', 'case-list-ids',
     })
 
     def _memo(self, namespace, key, factory):
         with self._lock:
             self._ensure_active()
-            if self._inventory is not None:
+            owner = self._inventory
+            caches = self._operation_cache
+            if owner is not None:
                 if namespace in self._SESSION_KEYS:
-                    return self._inventory._memo(namespace, key, factory)
-                prepared = self._inventory._operation_cache.get(namespace)
-                if prepared is not None and key in prepared:
-                    return prepared[key]
-            cache = self._operation_cache.setdefault(namespace, {})
+                    # The session lease grants one view exclusive ownership;
+                    # this view's lock already covers its worker threads.
+                    caches = owner._operation_cache
+                else:
+                    prepared = owner._operation_cache.get(namespace)
+                    if prepared is not None and key in prepared:
+                        return prepared[key]
+            cache = caches.get(namespace)
+            if cache is None:
+                cache = caches[namespace] = {}
             if key not in cache:
                 cache[key] = factory()
             return cache[key]
@@ -621,7 +655,7 @@ class _ValidatedDataset(PreparedDataset):
         with self._lock:
             if domain not in ("all", "system", "function"):
                 raise ValueError("invalid case domain")
-            return deepcopy([row for row in self._case_rows() if domain == "all" or row["domain"] == domain])
+            return [_copy_json(row) for row in _case_rows(self, domain)]
 
     def case(self, case_id: str) -> dict:
         with self._lock:
@@ -634,9 +668,17 @@ class _ValidatedDataset(PreparedDataset):
                 row = index._case_index[case_id]
             except KeyError as exc:
                 raise _UnknownCase(f"unknown dataset case: {case_id}") from exc
-            if not self._full:
-                self._validate_payload(row)
-            return deepcopy(row)
+            if not index._full:
+                index._memo('read-payload', case_id, lambda: index._validate_payload(row))
+            return _copy_json(row)
+
+    def _validate_payload(self, case):
+        # Only internal inventory rows enter here. The row stays alive and
+        # immutable until expiration, unlike caller-provided capture dicts.
+        super()._validate_payload(case)
+        capture = case['capture']
+        if capture is not None:
+            self._prepared_states[id(capture)] = self._operation_cache['parsed-brch'][capture['sha256']]
 
     def snapshots(self, capture: dict) -> list[predicates.CachedSnapshot]:
         with self._lock:

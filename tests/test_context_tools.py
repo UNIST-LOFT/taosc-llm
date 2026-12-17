@@ -170,8 +170,9 @@ def test_termination_context_has_no_executable_destination(tmp_path, patch_forma
     ('test_candidate', {'predicate': '0'}),
     ('get_candidate_result', {}),
 ])
-def test_each_tool_revalidates_after_an_earlier_success(context, name, args):
+def test_each_tool_revalidates_after_reopening_a_session(context, name, args):
     assert query(context, 'get_patch_context')['ok']
+    context._evaluations.close()
     if name == 'get_candidate_result':
         args = {'result_id': record_result(context, {'cases': []})}
     context.dataset.artifact('fixture.orig').write_bytes(b'changed between tools')
@@ -342,6 +343,7 @@ def test_static_queries_recheck_manifest_inventory_and_plan(context, path):
     original = artifact.read_bytes()
     before = artifact.stat()
     assert query(context, 'get_patch_context')['ok']
+    context._evaluations.close()
     artifact.write_bytes(original[:-1] + b'!')
     os.utime(artifact, ns=(before.st_atime_ns, before.st_mtime_ns))
     for name, args in [('get_patch_context', {}), ('get_function_analysis', {
@@ -689,8 +691,9 @@ def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_p
     assert query(context, 'get_function_analysis', procedure_id='procedure:0x1000', view='instructions')['ok']
     assert not opened
     assert query(context, 'get_case', case_id='function:65', include_all_obs=True)['states']['total'] == 4
-    assert opened == ['obs-65.brch']
+    assert not opened  # Existing full validation already covered this capture.
     for args in ({}, {'result_id': result_id}):
+        context._evaluations.close()
         opened.clear()
         first = query(context, 'list_cases', **args)
         assert first['search']['remaining'] == 2
@@ -698,9 +701,13 @@ def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_p
         opened.clear()
         last = query(context, 'list_cases', cursor=first['next_cursor'], **args)
         assert last['search']['complete'] and opened == ['obs-64.brch', 'obs-65.brch']
-    opened.clear()
+        opened.clear()
+        assert query(context, 'get_case', case_id='function:65', **args)['states']['total'] == 4
+        assert not opened
+    context._evaluations.close()
     assert query(context, 'get_candidate_result', result_id=result_id) == evaluated
     assert sorted(opened) == [f'obs-{n}.brch' for n in range(4)]
+    context._evaluations.close()
     (dataset.root / 'obs-65.brch').write_bytes(b'changed')
     assert query(context, 'get_candidate_result', result_id=result_id) == evaluated
     assert query(context, 'list_cases')['search']['matched'] == 64

@@ -15,7 +15,7 @@ from binradar.binradar_verifier import CONCRETE_ORACLE
 
 from binradar.native_exec import sha256
 
-from .dataset import load_dataset
+from .dataset import _case_rows, _copy_json, load_dataset
 from .execution import execute_original, execution_identity
 
 
@@ -27,14 +27,15 @@ def poc_case(dataset) -> dict | None:
     """
     from .dataset import _inspection
     with _inspection(dataset) as validated:
-        return _poc_case(validated)
+        from .evaluation import _memo
+        return _copy_json(_memo(validated, 'poc-case', None, lambda: _poc_case(validated)))
 
 
 def _poc_case(dataset):
     artifact = dataset.manifest['artifacts'].get('poc')
     if artifact is None:
         return None
-    cases = dataset.cases('system')
+    cases = _case_rows(dataset, 'system')
     for case in cases:
         if case.get('input_sha256') == artifact['sha256']:
             return case
@@ -129,7 +130,7 @@ def poc_observation(dataset, *, cache_dir, execute: bool) -> dict:
             return {'subject': None, 'case': None, 'matching_case_ids': [],
                     'original': {'basis': 'original-artifact', 'source': 'unavailable', 'outcome': None},
                     'neutral': None, 'note': 'The frozen dataset has no original POC artifact.'}
-        matches = [row for row in validated.cases('system')
+        matches = [_copy_json(row) for row in _case_rows(validated, 'system')
                    if row.get('input_sha256') == case['input_sha256']]
         original = {'basis': 'original-artifact', 'source': 'unavailable', 'outcome': None}
         for row in matches:

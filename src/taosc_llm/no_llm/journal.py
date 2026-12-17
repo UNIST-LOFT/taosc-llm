@@ -19,6 +19,7 @@ import zlib
 from pathlib import Path
 from threading import get_native_id
 
+from .._report import encode_report
 from ..dataset import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes, encode_capture_bytes
 
 
@@ -179,6 +180,11 @@ class Journal:
         self._poisoned = False
         self._seq = 0
         self._chain = ""
+        # Data reaches disk before rename. All names published since the last
+        # event share a directory barrier before any new event bytes are written.
+        self._synced: set[str] = set()
+        self._staging = False
+        self._payloads_dirty = False
         # Private, append-only payloads cannot change during this writer's
         # lifetime. Loads, terminal references and resume read from disk.
         self._verified: set[str] = set()
@@ -203,6 +209,15 @@ class Journal:
         self._created.append((parent, name, os.fstat(fd).st_ino, False))
         return fd
 
+    def _sync_recovered(self, fd: int) -> None:
+        # A writeback error can be reported just once. Never let adoption of
+        # an orphan retry the barrier through another descriptor in this writer.
+        try:
+            os.fsync(fd)
+        except BaseException:
+            self._poisoned = True
+            raise
+
     def _read(self, parent: int, name: str, *, recovered: _RecoveryFiles | None = None) -> bytes:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
@@ -225,7 +240,7 @@ class Journal:
             if recovered is not None:
                 # A prior writer may have died between write/rename and fsync.
                 # Seal only bytes made durable again by this recovery.
-                os.fsync(fd)
+                self._sync_recovered(fd)
                 recovered[name] = info, _digest(data)
             return data
         finally:
@@ -307,6 +322,7 @@ class Journal:
                 self._check_recovered_files(self._root, identity)
                 self._check_recovered_files(self._segments, segments)
                 self._check_recovered_files(self._payloads, payloads)
+                self._synced.update(payloads)
                 self._identity_info, _ = identity["identity.json"]
             else:
                 self._check_new_output(locked=True)
@@ -508,28 +524,43 @@ class Journal:
         except OSError as exc:
             raise JournalError("missing or unsafe journal storage") from exc
 
-    def _require_active(self) -> None:
+    def _require_active(self, *, staging: bool = False) -> None:
         if not self._active or self._poisoned:
             raise RuntimeError("journal is not an active healthy writer")
         # Never let an inherited writer share a partially committed transaction.
         if get_native_id() != self._writer:
             raise RuntimeError("journal must be used by its original writer thread")
+        if staging and self._staging:
+            # Further writes use only our pinned directory fd. Recheck all
+            # named components before event write, even for a dedup-only batch.
+            return
         try:
             self._check_storage()
+            self._staging = staging
         except BaseException:
             self._poisoned = True
             raise
 
+    def _sync_payloads(self) -> None:
+        if self._payloads_dirty:
+            os.fsync(self._payloads)
+            self._check_storage()
+            self._payloads_dirty = False
+        self._staging = False
+
     def append(self, kind: str, data: dict) -> dict:
         """Persist one event; caller, not the journal, defines semantic commits."""
-        self._require_active()
+        # A dirty batch checks storage after its directory sync instead.
+        self._require_active(staging=self._payloads_dirty)
         if not isinstance(kind, str) or not kind or not isinstance(data, dict):
             raise TypeError("journal events require a nonempty kind and dict data")
         record = _signed({"seq": self._seq + 1, "kind": kind,
                           "data": _decode(_canonical(data)), "prev": self._chain})
         self._references(record['data'], incremental=kind in ('baseline', 'evaluation', 'checkpoint', 'commit'))
+        encoded = _canonical(record)
         try:
-            _write_all(self._segment, _canonical(record) + b"\n")
+            self._sync_payloads()
+            _write_all(self._segment, encoded + b"\n")
             os.fsync(self._segment)
             self._check_storage()
         except BaseException:
@@ -538,7 +569,7 @@ class Journal:
         self._seq += 1
         self._chain = record["sha256"]
         self.events.append(record)
-        return _decode(_canonical(record))
+        return _decode(encoded)
 
     @staticmethod
     def _reference(path, digest) -> str:
@@ -608,7 +639,7 @@ class Journal:
                 if checksum.hexdigest() != digest:
                     raise JournalError("payload checksum mismatch")
                 if recovered is not None:
-                    os.fsync(fd)
+                    self._sync_recovered(fd)
                     recovered[name] = info, digest
             finally:
                 os.close(fd)
@@ -640,32 +671,56 @@ class Journal:
                 continue
             if isinstance(seen, set):
                 seen.add(name)
-                recovered = None
+                # A referenced orphan was neither recovered nor published by
+                # this writer. Hash and sync its actual inode before adoption.
+                recovered = None if name in self._synced else {}
             else:
                 recovered = seen
             pending.extend(self._payload_dependencies(name, recovered=recovered,
                                                        owned_prefix=owned_prefix))
+            if recovered is not None and recovered is not seen:
+                self._synced.add(name)
+                self._payloads_dirty = True
 
     def store(self, value: dict, *, compress: bool = False) -> dict:
         if not isinstance(value, dict):
             raise TypeError("journal JSON payload must be a dict")
-        self._require_active()
+        self._require_active(staging=True)
         data = _canonical(value)
+        dependencies = self._dependencies(value, str(self.directory / 'payloads') + '/')
+        reference = self._store_json(data, compress)
+        name = reference['path'][len('payloads/'):]
+        self._dependency_graph[name] = dependencies
+        if name in self._synced and all(child in self._verified for child in dependencies):
+            self._verified.add(name)
+        else:
+            self._verified.discard(name)
+        return reference
+
+    def store_evaluation(self, result: dict, dependencies: set[str]) -> dict:
+        """Stage a private backend report with all preserved capture basenames.
+
+        Only incremental appends may rely on the producer's complete set. Never
+        seed the disk authentication graph from it: full walks discover edges
+        independently from the stored report, including unfamiliar shapes.
+        """
+        if not isinstance(result, dict):
+            raise TypeError("journal evaluation must be a dict")
+        self._require_active(staging=True)
+        reference = self._store_json(encode_report(result), True)
+        name = reference['path'][len('payloads/'):]
+        if (name in self._synced and name not in self._dependency_graph
+                and dependencies.issubset(self._verified)):
+            self._verified.add(name)
+        return reference
+
+    def _store_json(self, data: bytes, compress: bool) -> dict:
         digest = _digest(data)
-        suffix = '.json'
         if compress and _MIN_JSON_COMPRESSION <= len(data) <= _MAX_JSON_COMPRESSION:
             encoded = zlib.compress(data, level=1)
             if len(encoded) < len(data):
-                data, suffix = encoded, '.json.zlib'
-        reference = self._store(data, suffix, digest)
-        # We own the canonical encoder and the bytes just committed. Do not
-        # reopen, inflate and decode the same report to rediscover its edges.
-        name = digest + suffix
-        dependencies = self._dependencies(value, str(self.directory / 'payloads') + '/')
-        self._dependency_graph[name] = dependencies
-        if all(child in self._verified for child in dependencies):
-            self._verified.add(name)
-        return reference
+                return self._store(encoded, '.json.zlib', digest)
+        return self._store(data, '.json', digest)
 
     def public_json(self, reference: dict) -> dict:
         """Keep the selected evaluation readable by plain-JSON result consumers."""
@@ -677,8 +732,8 @@ class Journal:
         return self._store(self._load_bytes(name, digest), ".json", digest)
 
     def store_bytes(self, data: bytes, suffix: str = ".bin") -> dict:
-        """Publish immutable bytes only after their contents have reached storage."""
-        self._require_active()
+        """Sync immutable bytes now; sync their names at append or clean exit."""
+        self._require_active(staging=True)
         if not isinstance(data, bytes):
             raise TypeError("journal byte payload must be bytes")
         if (not isinstance(suffix, str) or suffix.endswith(_COMPRESSED)
@@ -692,6 +747,8 @@ class Journal:
             name = digest + ".brch.zlib"
             if name in self._encoded_digests:
                 self._verify_payload(name, self._encoded_digests[name])
+                if name in self._synced:
+                    self._verified.add(name)
                 return {"path": "payloads/" + name, "sha256": digest}
             suffix, data = encode_capture_bytes(data)
         return self._store(data, suffix, digest)
@@ -708,17 +765,23 @@ class Journal:
                 self._load_bytes(name, digest)
             else:
                 self._verify_payload(name, self._encoded_digests.get(name, digest))
+            if name in self._synced and not name.endswith(('.json', '.json.zlib')):
+                self._verified.add(name)
             return reference
         temporary = ".pending-" + uuid.uuid4().hex
         try:
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                          0o400, dir_fd=self._payloads)
+            winner: _RecoveryFiles | None = None
+            published = False
             try:
                 _write_all(fd, data)
+                # Never expose a final name for possibly torn data, even if a
+                # crash leaves the file unreferenced by any event.
                 os.fsync(fd)
-                winner: _RecoveryFiles | None = None
                 try:
                     _publish(self._payloads, temporary, name)
+                    published = True
                 except FileExistsError:
                     # The winner may encode the same content differently. Sync its
                     # inode and bind its actual bytes, not the discarded temporary.
@@ -726,21 +789,21 @@ class Journal:
                     self._load_bytes(name, digest, recovered=winner)
             finally:
                 os.close(fd)
-                try:
-                    os.unlink(temporary, dir_fd=self._payloads)
-                except FileNotFoundError:
-                    pass
-            os.fsync(self._payloads)
-            self._check_storage()
+                if not published:
+                    try:
+                        os.unlink(temporary, dir_fd=self._payloads)
+                    except FileNotFoundError:
+                        pass
+            self._payloads_dirty = True
             if winner is not None:
+                self._sync_payloads()
                 self._check_recovered_files(self._payloads, winner)
             elif suffix in _COMPRESSED:
                 self._encoded_digests[name] = _digest(data)
+            self._synced.add(name)
             if not name.endswith(('.json', '.json.zlib')):
                 self._verified.add(name)
         except BaseException:
-            # In particular, a failed directory fsync can leave a visible but
-            # not durable payload. Do not let deduplication commit it on retry.
             self._poisoned = True
             raise
         return reference
@@ -762,4 +825,8 @@ class Journal:
         self._fds.clear()
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
-        self._close()
+        try:
+            if exc_type is None and not self._poisoned:
+                self._sync_payloads()
+        finally:
+            self._close()

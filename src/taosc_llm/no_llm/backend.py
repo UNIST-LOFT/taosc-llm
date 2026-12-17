@@ -7,7 +7,8 @@ import hashlib
 import time
 
 from .. import evaluation
-from ..dataset import PreparedDataset, canonical, sha256
+from .._report import encode_report
+from ..dataset import PreparedDataset, _case_rows, _copy_json, canonical, sha256
 from ..execution import execution_identity
 from ..family import parse_candidate
 from .model import ATOM_POLICY_VERSION, SearchLimits, SearchStopped
@@ -18,7 +19,7 @@ def session_identity(dataset: PreparedDataset, limits: SearchLimits, *, workers:
     dataset.verify_artifacts()
     sources = Path(__file__).parent
     implementation = sorted(sources.glob("*.py")) + [sources.parent / name for name in (
-        "dataset.py", "evaluation.py", "evidence.py", "family.py", "poc.py", "replay.py",
+        "_report.py", "dataset.py", "evaluation.py", "evidence.py", "family.py", "poc.py", "replay.py",
         "publication.py", "native.py", "collection_metrics.py")]
     return {"schema_version": 1, "engine": "taosc-llm-no-llm",
             "final_admission_policy": "reject-known-predicate-traps-v1",
@@ -174,7 +175,7 @@ class Backend:
     @staticmethod
     def _result_key(result):
         # Never use object identity as authority: callers receive mutable dicts.
-        return hashlib.sha256(canonical(result)).digest()
+        return hashlib.sha256(encode_report(result)).digest()
 
     def _remember_result(self, result, snapshots, reference=None):
         # Journal.load/store already authenticated this exact canonical JSON.
@@ -183,60 +184,61 @@ class Backend:
         if reference is not None:
             self._operation_loads[canonical(reference)] = (result, key)
 
-    def _prediction_snapshots(self, dataset, result):
-        """Collect already-authenticated evaluation states before path preservation."""
-        metadata = evaluation._capture_metadata(dataset)
-        output = {}
-        for item in result["cases"]:
-            self.check_operation()
-            for record in (item, item.get("neutral_baseline", {})):
-                capture = record.get("capture")
-                if capture and capture.get("complete") is True:
-                    states = evaluation._validated_snapshots(dataset, capture, metadata)
-                    if states:
-                        output[item["case_id"]] = states
-                    break
-        return output
-
-    def _preserve(self, result, dataset):
-        # Identity authentication and content storage have different keys. Equal
-        # bytes never excuse a different selector/descriptor/provenance binding.
+    def _preserve(self, result, dataset, *, dependencies=None, snapshots=None):
+        """Relocate the evaluator's capture fields, not the entire report graph."""
         objects = {}
         metadata = evaluation._capture_metadata(dataset)
 
-        def visit(value):
-            self.check_operation()
-            if isinstance(value, dict):
-                if value.get("complete") is True and all(k in value for k in
-                        ("path", "sha256", "descriptor", "artifact_sha256")):
-                    if id(value) in objects:
-                        return objects[id(value)]
-                    digest = value['sha256']
-                    path = self._stored_captures.get(digest)
-                    if path is None:
-                        raw = dataset.capture_bytes(value)
-                        self.check_operation()
-                        reference = self.journal.store_bytes(raw, suffix='.brch')
-                        path = str(self.journal.directory / reference['path'])
-                        self._stored_captures[digest] = path
-                    else:
-                        # A digest does not validate a new selector, sidecar or vector.
-                        evaluation._validated_snapshots(dataset, value, metadata)
-                    preserved = {**value, 'path': path}
-                    objects[id(value)] = preserved
-                    return preserved
-                children = {key: (visit(child) if key not in ("branches", "offline_branches")
-                                  and isinstance(child, (dict, list)) else child)
-                            for key, child in value.items()}
-                return children if any(children[key] is not child for key, child in value.items()) else value
-            if isinstance(value, list):
-                children = [visit(child) if isinstance(child, (dict, list)) else child for child in value]
-                return children if any(a is not b for a, b in zip(children, value)) else value
-            return value
+        def preserve(capture):
+            saved = objects.get(id(capture))
+            if saved is not None:
+                return saved
+            states = evaluation._validated_snapshots(dataset, capture, metadata)
+            digest = capture['sha256']
+            stored = self._stored_captures.get(digest)
+            if stored is None:
+                raw = dataset._capture_payload(capture)
+                self.check_operation()
+                reference = self.journal.store_bytes(raw, suffix='.brch')
+                path = self.journal.directory / reference['path']
+                stored = self._stored_captures[digest] = (str(path), path.name)
+            if dependencies is not None:
+                dependencies.add(stored[1])
+            owned = (_copy_json(capture) if id(capture) in dataset._prepared_states
+                     else capture.copy())
+            owned['path'] = stored[0]
+            objects[id(capture)] = owned, states
+            return owned, states
 
-        preserved = visit(result)
+        cases = []
+        for item in result['cases']:
+            self.check_operation()
+            saved = item.copy()
+            if 'neutral_baseline' in item:
+                saved['neutral_baseline'] = item['neutral_baseline'].copy()
+            selected = None
+            for record in (item, item.get('neutral_baseline', {})):
+                for key in ('capture', 'offline_reference'):
+                    capture = record.get(key)
+                    if not capture or capture.get('complete') is not True:
+                        continue
+                    owned, states = preserve(capture)
+                    evaluation._detach_capture(saved, capture, owned)
+                    if key == 'capture' and selected is None:
+                        selected = states
+            if selected and snapshots is not None:
+                snapshots[item['case_id']] = selected
+            cases.append(saved)
         self.check_operation()
-        return preserved
+        return {**result, 'cases': cases}
+
+    def _store_evaluation(self, result, dataset):
+        snapshots, dependencies = {}, set()
+        preserved = self._preserve(result, dataset, dependencies=dependencies, snapshots=snapshots)
+        reference = self.journal.store_evaluation(preserved, dependencies)
+        self._remember_result(preserved, snapshots, reference)
+        self.check_operation()
+        return preserved, reference
 
     def _validate_result(self, dataset, result, *, snapshots=None):
         """Authenticate every report/vector, optionally collecting prediction states."""
@@ -322,7 +324,7 @@ class Backend:
         from ..evidence import _project_case
         self.check()
         with self.operation() as dataset:
-            cases = {case["id"]: case for case in dataset.cases()}
+            cases = {case["id"]: case for case in _case_rows(dataset)}
             poc = poc_case(dataset)
             if poc is not None:
                 cases.setdefault(poc["id"], poc)
@@ -353,11 +355,7 @@ class Backend:
                     hits = (case.get("observation") or {}).get("patch-hit")
                 if type(hits) is int:
                     item["original_patch_hits"] = hits
-            snapshots = self._prediction_snapshots(dataset, result)
-            result = self._preserve(result, dataset)
-            reference = self.journal.store(result, compress=True)
-            self._remember_result(result, snapshots, reference)
-            self.check_operation()
+            result, reference = self._store_evaluation(result, dataset)
             self.journal.append("baseline", {"result": reference})
             self.baseline_ref = reference
         self.checkpoint_budget()
@@ -381,11 +379,7 @@ class Backend:
                                           cache_dir=self.cache_dir, replay_socket=self.socket,
                                           operation_check=self.check_operation,
                                           execution_failures=self._execution_failures, journaled=True)
-            snapshots = self._prediction_snapshots(dataset, result)
-            result = self._preserve(result, dataset)
-            reference = self.journal.store(result, compress=True)
-            self._remember_result(result, snapshots, reference)
-            self.check_operation()
+            result, reference = self._store_evaluation(result, dataset)
             self.journal.append("evaluation", {"descriptor": candidate.descriptor, "result": reference})
             self.result_refs[candidate.descriptor] = reference
         self.checkpoint_budget()

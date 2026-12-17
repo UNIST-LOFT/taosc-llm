@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import os
 import secrets
 import zlib
 from collections.abc import Mapping
@@ -16,6 +17,7 @@ from weakref import finalize
 
 from binradar.binradar_taosc_predicates import MAX_SOURCE_BYTES
 
+from ._report import EncodedReport
 from .dataset import PreparedDataset
 from .evaluation import _EvaluationSession
 
@@ -49,11 +51,20 @@ def keys(value, required, optional=frozenset()):
     return value
 
 
+@dataclass(frozen=True, slots=True)
+class _Retained:
+    checksum: str
+    size: int
+    fast: bool
+    source: Path | int  # Host-owned round report or offset in the private stream.
+    stored: int = 0
+
+
 class _ResultStore(Mapping[str, dict]):
     """Session-local handles, never model-supplied filenames or retained report graphs."""
 
     def __init__(self):
-        self._index: dict[str, tuple[str, int, int, int]] = {}
+        self._index: dict[str, _Retained] = {}
         self.host_predicates: set[str] = set()
         self._stream = None
         self._lock = Lock()
@@ -69,55 +80,74 @@ class _ResultStore(Mapping[str, dict]):
         return handle in self._index
 
     def checksum(self, handle: str) -> str:
-        return self._index[handle][0]
+        return self._index[handle].checksum
 
-    def retain(self, context: SynthesisContext, evaluation: dict, *, encoded: bytes | None = None,
+    def _append(self, directory, encoded, check):
+        payload = zlib.compress(encoded, level=1)
+        if self._stream is None:
+            # One anonymous, non-inheritable file for tool-only results.
+            self._stream = TemporaryFile(dir=directory)
+            finalize(self, self._stream.close)
+        stream = self._stream
+        offset = stream.seek(0, 2)
+        try:
+            stream.write(payload)
+            stream.flush()
+            if check is not None:
+                check()
+        except BaseException:
+            stream.truncate(offset)
+            raise
+        return offset, len(payload)
+
+    def retain(self, context: SynthesisContext, evaluation: dict, *,
+               encoded: bytes | EncodedReport | None = None, saved: Path | None = None,
                check=None) -> str:
         if encoded is None:
-            encoded = canonical(evaluation)
-        checksum = digest(encoded)
+            encoded = EncodedReport.encode(evaluation)
+        elif isinstance(encoded, bytes):
+            encoded = EncodedReport(encoded)
+        checksum = digest(encoded.data)
         with self._lock:
             existing = context._references.get('r:' + checksum)
             if existing in self._index:
                 if check is not None:
                     check()
                 return existing
-            payload = zlib.compress(encoded, level=1)
-            if self._stream is None:
-                # One anonymous, non-inheritable file for the whole run. Even abrupt
-                # process exit leaves no reusable named evidence behind.
-                self._stream = TemporaryFile(dir=context.run_dir)
-                finalize(self, self._stream.close)  # Standalone tool contexts may be discarded without close().
-            stream = self._stream
-            offset = stream.seek(0, 2)
-            try:
-                stream.write(payload)
-                stream.flush()
+            if saved is None:
+                source, stored = self._append(context.run_dir, encoded.data, check)
+            else:
+                # The host already atomically published these exact bytes.
+                source, stored = saved, 0
                 if check is not None:
                     check()
-            except BaseException:
-                stream.truncate(offset)
-                raise
             handle = context.reference(checksum, kind='r')
-            self._index[handle] = checksum, offset, len(payload), len(encoded)
+            self._index[handle] = _Retained(checksum, len(encoded.data), encoded.fast, source, stored)
             if evaluation.get('evaluation_mode') == 'host' and 'predicate' in evaluation:
                 self.host_predicates.add(evaluation['predicate'])
             return handle
 
     def __getitem__(self, handle: str) -> dict:
         with self._lock:
-            checksum, offset, stored, size = self._index[handle]
-            self._stream.seek(offset)
-            payload = self._stream.read(stored)
-        decoder = zlib.decompressobj()
-        try:
-            encoded = decoder.decompress(payload, size + 1)
-        except zlib.error as error:
-            raise ValueError('corrupt retained result') from error
-        if (len(payload) != stored or not decoder.eof or decoder.unused_data
-                or len(encoded) != size or digest(encoded) != checksum):
+            record = self._index[handle]
+            if isinstance(record.source, int):
+                self._stream.seek(record.source)
+                payload = self._stream.read(record.stored)
+        if isinstance(record.source, Path):
+            fd = os.open(record.source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                encoded = stream.read(record.size + 1)
+        else:
+            decoder = zlib.decompressobj()
+            try:
+                encoded = decoder.decompress(payload, record.size + 1)
+            except zlib.error as error:
+                raise ValueError('corrupt retained result') from error
+            if len(payload) != record.stored or not decoder.eof or decoder.unused_data:
+                raise ValueError('corrupt retained result')
+        if len(encoded) != record.size or digest(encoded) != record.checksum:
             raise ValueError('retained result checksum mismatch')
-        return json.loads(encoded)
+        return EncodedReport(encoded, record.fast).decode()
 
     def close(self):
         with self._lock:
@@ -255,7 +285,7 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
         analysis = analysis_inventory(validated)
         for view in [*analysis.get("windows", []), *analysis.get("references", {}).values()]:
             view.pop("next_offset", None)
-        inventory = validated.cases()
+        inventory = validated._case_rows()
         initial_cases = heapq.nsmallest(DISCOVERY_LIMIT, inventory,
                                        key=lambda case: (case_order(case['id'])[1], case['domain']))
         records = case_records(validated, cases=initial_cases, cache_dir=cache_dir or run_dir / 'cache')

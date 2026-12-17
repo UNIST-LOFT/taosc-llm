@@ -272,8 +272,8 @@ def test_equal_bytes_preserve_distinct_valid_representative_descriptors(prepared
     with Journal(tmp_path / "search", {"case": "distinct-descriptors"}) as journal:
         backend = Backend(prepared, journal, SearchLimits())
         with prepared.validation() as view:
-            preserved = backend._preserve({"captures": [capture, other]}, view)
-        first, second = preserved["captures"]
+            preserved = backend._preserve({'cases': [{'capture': capture, 'offline_reference': other}]}, view)
+        first, second = (preserved['cases'][0][key] for key in ('capture', 'offline_reference'))
         assert first["path"] == second["path"]
         assert first["descriptor"] == "p0"
         assert second["descriptor"] == other["descriptor"] != first["descriptor"]

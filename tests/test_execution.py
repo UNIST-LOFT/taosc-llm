@@ -1,8 +1,13 @@
 """Exercise per-execution ownership without running a target or a provider."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Barrier, local
 from types import SimpleNamespace
+import gc
 import json
+import os
+import shutil
 
 import pytest
 
@@ -132,7 +137,8 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
     assert (tmp_path / 'relative-cache') in seen[0].parents
 
 
-def test_repeated_workers_stage_only_frozen_runtime_files(tmp_path, monkeypatch):
+@pytest.fixture
+def staged_dataset(tmp_path):
     from taosc_llm.preparation import prepare_dataset
     from test_preparation import preparation_inputs
 
@@ -145,6 +151,156 @@ def test_repeated_workers_stage_only_frozen_runtime_files(tmp_path, monkeypatch)
     (work / 'trace/resource').write_bytes(b'original resource')
     dataset = prepare_dataset(config, work, run, None, output=tmp_path / 'dataset',
                               analysis_provider='none')
+    return dataset
+
+
+def test_session_reuses_only_clean_private_artifacts(tmp_path, staged_dataset, monkeypatch):
+    from taosc_llm.dataset import load_dataset
+    from taosc_llm.evaluation import _EvaluationSession
+
+    seen = local()
+    owned = tmp_path / 'owned'
+    dataset = staged_dataset
+
+    class Runner(PrivateQemuRunner):
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            work = Path(self.dir)
+            assert (work / 'fixture.brcached').exists() == capture_cached
+            assert not Path(binary).samefile(dataset.artifact(Path(binary).name))
+            assert base_env['HOME'] == base_env['TMPDIR'] == self.dir
+            assert Path(input_file).read_bytes() == b'case bytes'
+            Path(input_file).write_bytes(b'guest output')
+            seen.last = self, base_env, Path(binary), Path(binary).stat()
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   concrete_oracle='qasan-main-v2'), b'', b''
+
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    barrier = Barrier(2)
+    with closing(_EvaluationSession()) as session:
+        def launch(original=False, root=owned):
+            case = view.case('system:0')
+            if original:
+                execution.execute_original(view, case, root)
+            else:
+                assert execution.execute_capture(view, case, 'p0', root)['complete']
+            assert not (seen.last[2].parent / '.evaluation-input').exists()
+            return seen.last
+
+        def pair():
+            first = launch()
+            # Both threads retain their own tree even when between calls.
+            barrier.wait(timeout=5)
+            second = launch()
+            assert first[0] is not second[0] and first[1] is not second[1]
+            assert first[2] == second[2] and os.path.samestat(first[3], second[3])
+            return first[2].parent
+
+        with session.validation(dataset) as view:
+            pool = session.executor(2)
+            pending = [pool.submit(pair) for _ in range(2)]
+            a, b = [f.result() for f in pending]
+            assert a != b
+            _, _, cached, identity = launch()
+            _, _, original, _ = launch(original=True)
+            assert len({a, b, cached.parent, original.parent}) == 4
+        with session.validation(dataset) as view:
+            assert os.path.samestat(identity, launch()[3])
+            other = launch(root=tmp_path / 'other')[2]
+            assert tmp_path / 'other' in other.parents and not cached.exists()
+        assert all(p.exists() for p in (a, b, original, other))
+        with session.validation(load_dataset(dataset.root)) as view:
+            assert not any(p.exists() for p in (a, b, original, other))
+            assert launch()[2].exists()
+    assert not list(tmp_path.rglob('execution-*'))
+    assert (dataset.root / dataset.case('system:0')['input_path']).read_bytes() == b'case bytes'
+
+
+@pytest.mark.parametrize('change', ['restored-time', 'link', 'scratch', 'nested', 'work-link',
+                                    'missing', 'timeout', 'incomplete'])
+def test_session_discards_stale_or_failed_worker(tmp_path, staged_dataset, monkeypatch, change):
+    from taosc_llm.evaluation import _EvaluationSession
+
+    dataset = staged_dataset
+    owned = tmp_path / 'owned'
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    sentinel = outside / '.evaluation-input'
+    sentinel.write_bytes(b'untouched')
+    seen = []
+
+    class Runner(PrivateQemuRunner):
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            work = Path(self.dir)
+            resource = work / 'trace/resource'
+            assert not resource.is_symlink() and resource.read_bytes() == b'original resource'
+            assert not (work / 'scratch').exists() and not (work / 'trace/extra').exists()
+            assert Path(input_file).read_bytes() == b'case bytes'
+            seen.append(work)
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            raw = b''
+            if len(seen) == 1:
+                if change == 'restored-time':
+                    before = resource.stat()
+                    resource.write_bytes(b'X' * before.st_size)
+                    os.utime(resource, ns=(before.st_atime_ns, before.st_mtime_ns))
+                elif change == 'link':
+                    resource.unlink()
+                    resource.symlink_to(dataset.artifact('trace/resource'))
+                elif change == 'scratch':
+                    (work / 'scratch').write_bytes(b'unexpected')
+                elif change == 'nested':
+                    (work / 'trace/extra').mkdir()
+                elif change == 'work-link':
+                    shutil.rmtree(work)
+                    work.symlink_to(outside)
+                elif change == 'timeout':
+                    self.run_results.timed_out = True
+                elif change == 'incomplete':
+                    raw = None
+            return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   concrete_oracle='qasan-main-v2'), b'', raw
+
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    with closing(_EvaluationSession()) as session, session.validation(dataset) as view:
+        case = view.case('system:0')
+        if change == 'timeout':
+            with pytest.raises(ExecutionUnavailable, match='timeout'):
+                execution.execute_capture(view, case, 'p0', owned)
+        else:
+            first = execution.execute_capture(view, case, 'p0', owned)
+            assert first['complete'] == (change != 'incomplete')
+        if change == 'missing':
+            shutil.rmtree(seen[0].parent)
+        assert execution.execute_capture(view, case, 'p0', owned)['complete']
+        assert seen[0] != seen[1] and not seen[0].parent.exists()
+    assert sentinel.read_bytes() == b'untouched'
+    assert not list(owned.glob('execution-*'))
+
+
+def test_abandoned_session_releases_workspace(tmp_path, staged_dataset, monkeypatch):
+    from taosc_llm.evaluation import _EvaluationSession
+
+    class Runner(PrivateQemuRunner):
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   concrete_oracle='qasan-main-v2'), b'', b''
+
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    session = _EvaluationSession()
+    owned = tmp_path / 'owned'
+    with session.validation(staged_dataset) as view:
+        assert execution.execute_capture(view, view.case('system:0'), 'p0', owned)['complete']
+    assert list(owned.glob('execution-*'))
+    del session
+    gc.collect()
+    assert not list(owned.glob('execution-*'))
+
+
+def test_repeated_workers_stage_only_frozen_runtime_files(tmp_path, monkeypatch, staged_dataset):
+    dataset = staged_dataset
+    patch = (dataset.workdir / 'patch-location').read_text()
     (dataset.workdir / 'unlisted').write_bytes(b'not frozen')
     owned = tmp_path / 'owned'
 
@@ -167,7 +323,6 @@ def test_repeated_workers_stage_only_frozen_runtime_files(tmp_path, monkeypatch)
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
                                    concrete_oracle='qasan-main-v2'), b'', b''
 
-    from contextlib import closing
     from taosc_llm.evaluation import _EvaluationSession
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
     with closing(_EvaluationSession()) as session:

@@ -311,10 +311,10 @@ def test_feedback_follows_final_host_outcome_only(tmp_path, monkeypatch, outcome
     written = []
     write_record = synthesis.write_record
 
-    def record(path, value):
+    def record(path, value, **kwargs):
         if path.name == "run.json":
             written.append((value["status"], len(value["attempts"]), "session_feedback" in value))
-        write_record(path, value)
+        write_record(path, value, **kwargs)
 
     monkeypatch.setattr(synthesis, "write_record", record)
 
@@ -509,6 +509,14 @@ def test_refinement_uses_same_minimal_feedback_as_review(tmp_path, monkeypatch):
         retrieved = current.call_tool("get_candidate_result", {
             "context_id": current.context_id, "result_id": feedback["result_id"]})
         assert retrieved["ok"] and retrieved["missed_target_crashes"]["count"] == 1
+        # A valid, same-size substitute is not the report bound to this handle.
+        path = current.run_dir / 'candidates/1/evaluation.json'
+        saved = path.read_bytes()
+        path.write_bytes(saved.replace(b'function:0', b'function:9'))
+        changed = current.call_tool('get_candidate_result', {
+            'context_id': current.context_id, 'result_id': feedback['result_id']})
+        assert changed['error']['code'] == 'backend_error'
+        path.write_bytes(saved)
         assert feedback["result_id"].startswith("r") and len(feedback["result_id"]) < 10
         public = json.dumps(feedback)
         for forbidden in ("report_summary", "private-summary-digest", "case_results"):
@@ -529,7 +537,10 @@ def test_refinement_uses_same_minimal_feedback_as_review(tmp_path, monkeypatch):
     # The selected evaluation is inline once; the round binds the separate full report.
     import hashlib
     report = (context.run_dir / 'candidates/1/evaluation.json').read_bytes()
-    saved = json.loads((context.run_dir / 'run.json').read_bytes())
+    from taosc_llm.dataset import canonical
+    run = (context.run_dir / 'run.json').read_bytes()
+    assert run == canonical(result)
+    saved = json.loads(run)
     assert saved['evaluation'] == json.loads(report) == evaluated
     assert saved['rounds'][0]['result_id'] == hashlib.sha256(report).hexdigest()
     assert all('evaluation' not in row for row in saved['rounds'])
@@ -568,6 +579,11 @@ def quality_round(*, repaired=(), normals=(), branches=(), misses=(), missing=()
             "evaluation": {"cases": rows, "quality": summarize_quality(row["report"] for row in rows)}}
 
 
+def compare_rounds(previous, candidate):
+    return synthesis.compare_selection(synthesis.selection_case_sets(previous['evaluation']),
+                                       synthesis.selection_case_sets(candidate['evaluation']))
+
+
 @pytest.mark.parametrize('change,accepted,reason', [
     ({'repaired': ('target',), 'normals': ('n1',), 'branches': ('n2',)}, True,
      'branch-regressions-reduced'),
@@ -580,14 +596,14 @@ def quality_round(*, repaired=(), normals=(), branches=(), misses=(), missing=()
 ])
 def test_selection_compares_target_then_shared_branch_outcomes(change, accepted, reason):
     previous = quality_round(repaired=('target',), branches=('n1', 'n2'))
-    selected, comparison = synthesis._select_candidate(previous, quality_round(**change))
+    selected, comparison = compare_rounds(previous, quality_round(**change))
     assert selected is accepted and comparison['reason'] == reason
 
 
 def test_ming_branch_regression_increase_cannot_win_by_losing_other_observations():
     previous = quality_round(repaired=('target',), normals=('n1', 'n2'), others=('f1', 'f2'))
     candidate = quality_round(repaired=('target',), branches=('n1', 'n2'), missing=('f1', 'f2'))
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is False and comparison['reason'] == 'branch-regressions-increased'
     assert comparison['comparison'] == {
         'shared_known': 3, 'shared_branch_comparable': 2,
@@ -598,7 +614,7 @@ def test_ming_branch_regression_increase_cannot_win_by_losing_other_observations
 def test_true_target_repair_outranks_extra_branch_differences_and_other_crashes():
     previous = quality_round(misses=('target',), normals=('n1', 'n2'), repaired=('other',))
     candidate = quality_round(others=('target', 'other'), branches=('n1', 'n2'))
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is True and comparison['reason'] == 'target-crashes-reduced'
     objective = synthesis.selection_objective(candidate['evaluation'])
     assert synthesis._objective_outcome(objective) == 'not_rejected'
@@ -609,14 +625,14 @@ def test_true_target_repair_outranks_extra_branch_differences_and_other_crashes(
 def test_gap_or_other_only_changes_do_not_win(remaining):
     previous = quality_round(branches=('n1',), others=('other',))
     candidate = quality_round(**{remaining: ('n1', 'other')})
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is False and comparison['reason'] == 'no-objective-improvement'
 
 
 def test_real_branch_improvement_with_unrelated_gaps_and_other_crash_is_not_vetoed():
     previous = quality_round(branches=('n1',), normals=('n2',), repaired=('target',))
     candidate = quality_round(normals=('n1',), missing=('n2',), others=('target',))
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is True and comparison['reason'] == 'branch-regressions-reduced'
     assert comparison['comparison']['shared_branch_comparable'] == 1
 
@@ -624,7 +640,7 @@ def test_real_branch_improvement_with_unrelated_gaps_and_other_crash_is_not_veto
 def test_shared_target_repair_is_not_vetoed_by_an_unrelated_observation_gap():
     previous = quality_round(misses=('target',), normals=('unrelated',))
     candidate = quality_round(others=('target',), missing=('unrelated',))
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is True and comparison['reason'] == 'target-crashes-reduced'
     assert comparison['comparison']['shared_known'] == 1
     assert comparison['comparison']['candidate_target_crashes'] == 0
@@ -633,7 +649,7 @@ def test_shared_target_repair_is_not_vetoed_by_an_unrelated_observation_gap():
 def test_target_crash_can_move_between_cases_when_shared_target_count_improves():
     previous = quality_round(misses=('t1', 't2'), repaired=('t3',))
     candidate = quality_round(repaired=('t1', 't2'), misses=('t3',))
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is True and comparison['reason'] == 'target-crashes-reduced'
 
 
@@ -646,7 +662,7 @@ def test_provider_selects_other_crashes_by_normal_control_branch_evidence(before
     previous = quality_round(**{'branches' if before_diff else 'normals': ('n1',)})
     candidate = quality_round(**{'branches' if after_diff else 'normals': ('n1',)})
     candidate['evaluation']['cases'][0]['report']['candidate']['outcome'] = 'other_crash'
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is accepted and comparison['reason'] == reason
     assert comparison['comparison']['shared_branch_comparable'] == 1
 
@@ -654,7 +670,7 @@ def test_provider_selects_other_crashes_by_normal_control_branch_evidence(before
 def test_target_count_drop_from_observation_loss_is_not_improvement():
     previous = quality_round(misses=('target',), branches=('n1',))
     candidate = quality_round(missing=('target', 'n1'))
-    selected, comparison = synthesis._select_candidate(previous, candidate)
+    selected, comparison = compare_rounds(previous, candidate)
     assert selected is False and comparison['reason'] == 'no-objective-improvement'
 
 
@@ -874,7 +890,7 @@ def test_real_failure_after_repair_is_not_masked_by_retained_incumbent(tmp_path,
     result = json.loads((context.run_dir / "run.json").read_text())
     assert result["status"] == "infrastructure_error" and result["error_type"] == "RuntimeError"
     assert len(calls) == 2 and result["selected_round"] == 1
-    assert calls[0]._results._stream.closed
+    assert not calls[0]._results
     assert all('evaluation' not in row for row in result['rounds'])
     assert result["quality"]["status"] == "improved_with_regressions"
     assert result["evaluation"] == evaluated and result["proposal"]["predicate"] == "rax < 0"
@@ -940,10 +956,10 @@ def test_round_limit_does_not_construct_next_round_feedback(tmp_path, monkeypatc
     written = []
     write_record = synthesis.write_record
 
-    def record(path, value):
+    def record(path, value, **kwargs):
         if path.name == "run.json":
             written.append(value["status"])
-        write_record(path, value)
+        write_record(path, value, **kwargs)
 
     async def model(current, *args):
         return terminal(current, proposal(current), ["rax < 0"])

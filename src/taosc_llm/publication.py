@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import hashlib
 
+from ._report import encode_report
 from .collection_metrics import candidate_admission
-from .dataset import PreparedDataset, canonical
+from .dataset import PreparedDataset, _case_rows
 from .family import parse_candidate
 
 
@@ -28,7 +29,7 @@ def _candidate_record(dataset, predicate, evaluation):
     if admission['status'] != 'eligible':
         raise ValueError('publication rejected: predicate-trap')
     from .poc import poc_case
-    expected = {case['id'] for case in dataset.cases()}
+    expected = {case['id'] for case in _case_rows(dataset)}
     poc = poc_case(dataset)
     if poc is not None:
         expected.add(poc['id'])
@@ -44,7 +45,7 @@ def _candidate_record(dataset, predicate, evaluation):
                              if 'observation-plan.json' in dataset.manifest['artifacts'] else None),
         'runtime_sources': {source: dict(dataset.manifest['artifacts'][source])
                             for source in ('brobs_plan.inc', 'br-observation.h')},
-        'evaluation_sha256': hashlib.sha256(canonical(evaluation)).hexdigest(),
+        'evaluation_sha256': hashlib.sha256(encode_report(evaluation)).hexdigest(),
         'status': 'published',
         'kind': 'cached-predicate',
         'dataset_id': dataset.dataset_id,

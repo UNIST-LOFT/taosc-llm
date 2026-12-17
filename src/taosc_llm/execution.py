@@ -1,12 +1,14 @@
 """Private concrete execution using BinRadar's QASAN protocol inside the caller's container."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import hashlib
 import os
 from pathlib import Path
 import shutil
 import tempfile
+from threading import Lock, current_thread
 
 from binradar import paths, observation_plan, native_exec
 from binradar import binradar_verifier as verifier
@@ -69,7 +71,7 @@ def _worker_files(dataset, original: bool, test_cmd: str):
     return sorted(directories), files
 
 
-def _stage_workdir(dataset, work: Path, original: bool, test_cmd: str) -> None:
+def _stage_workdir(dataset, work: Path, original: bool, test_cmd: str):
     def inventory():
         return _worker_files(dataset, original, test_cmd)
 
@@ -87,6 +89,113 @@ def _stage_workdir(dataset, work: Path, original: bool, test_cmd: str) -> None:
     # Restore directory modes only after populating read-only resource trees.
     for relative in reversed(directories):
         shutil.copystat(dataset.workdir / relative, work / relative)
+    return directories, files
+
+
+class _Workspace:
+    def __init__(self, directory):
+        # TemporaryDirectory also retires an abandoned session's private files.
+        self.temporary = tempfile.TemporaryDirectory(prefix='execution-', dir=directory)
+        self.scratch = Path(self.temporary.name)
+        self.work = self.scratch / 'work'
+
+    def close(self):
+        if self.scratch.is_symlink() or not self.scratch.is_dir():
+            self.scratch.unlink(missing_ok=True)
+        self.temporary.cleanup()
+
+    def remember(self, directories, files):
+        # Parents precede children. Check every expected name without following
+        # links, plus directory counts to exclude any additional scratch files.
+        self.directories = [(self.scratch, self.scratch.lstat(), 1)]
+        for relative in directories:
+            path = self.work / relative
+            self.directories.append((path, path.lstat(), len(os.listdir(path))))
+        self.files = []
+        for _, relative, digest in files:
+            path = self.work / relative
+            self.files.append((path, path.lstat(), digest))
+
+    def clean(self):
+        try:
+            for path, before, count in self.directories:
+                after = path.lstat()
+                # mode (including file type), inode, device, links, uid, gid.
+                # Creating/removing the input changes work's size and times.
+                if (after[:6] != before[:6] or len(os.listdir(path)) != count
+                        or (path != self.work and after.st_ctime_ns != before.st_ctime_ns)):
+                    return False
+            for path, before, digest in self.files:
+                after = path.lstat()
+                if (after[:7] != before[:7] or after.st_mtime_ns != before.st_mtime_ns
+                        or after.st_ctime_ns != before.st_ctime_ns):
+                    return False
+                # The guest cannot restore ctime. If staging and input creation
+                # shared a filesystem clock tick, a first write could share it
+                # too. Authenticate that ambiguous file before trusting it again.
+                if after.st_ctime_ns >= self.input_ctime and sha256(path) != digest:
+                    return False
+            return True
+        except OSError:
+            return False
+
+    def remove_input(self):
+        try:
+            # Never unlink through a replaced parent after returning from native code.
+            for path, before, _ in self.directories[:2]:
+                if not os.path.samestat(path.lstat(), before):
+                    return False
+            (self.work / '.evaluation-input').unlink()
+            return True
+        except OSError:
+            return False
+
+
+class _Workspaces:
+    """One idle private tree per execution thread and mode, never a live runner."""
+
+    def __init__(self):
+        self._idle = {}
+        self._lock = Lock()
+
+    def close(self):
+        # Session ownership guarantees all workers have drained.
+        for workspace in self._idle.values():
+            workspace.close()
+        self._idle.clear()
+
+    def take(self, directory, original):
+        with self._lock:
+            workspace = self._idle.pop((current_thread(), original), None)
+        if workspace and (workspace.scratch.parent != directory or not workspace.clean()):
+            workspace.close()
+            return None
+        return workspace
+
+    def put(self, original, workspace):
+        with self._lock:
+            self._idle[current_thread(), original] = workspace
+
+
+@contextmanager
+def _workspace(dataset, directory, original, test_cmd):
+    pool = (dataset._evaluation_session.workspaces
+            if getattr(dataset, '_inventory', None) is not None else None)
+    workspace = pool.take(directory, original) if pool else None
+    try:
+        if workspace is None:
+            workspace = _Workspace(directory)
+            inventory = _stage_workdir(dataset, workspace.work, original, test_cmd)
+            if pool:
+                workspace.remember(*inventory)
+        workspace.complete = True
+        yield workspace
+        if pool and workspace.complete and workspace.remove_input():
+            pool.put(original, workspace)
+            workspace = None
+    finally:
+        if workspace is not None:
+            workspace.close()
 
 
 def _runtime_environment(dataset, runner, binary: Path, original: Path) -> dict:
@@ -101,8 +210,8 @@ def _runtime_environment(dataset, runner, binary: Path, original: Path) -> dict:
     if binary == original or not isinstance(dataset, _ValidatedDataset):
         return load()
 
-    # Every worker has just authenticated its own ELF pair, map, sidecar and
-    # plan. Share only their read-only derivatives, never a runner or its paths.
+    # The frozen ELF pair, map, sidecar and plan have the same identity in
+    # every clean tree. Share their derivatives, never a runner or its paths.
     def parse():
         return (load(), runner._instruction_maps[key], runner._instruction_native_ranges[key],
                 runner._instruction_entrypoints[key])
@@ -124,11 +233,9 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
     # Commands and copied inputs must remain valid after Popen changes cwd
     # into the worker, even when the caller supplied a relative cache path.
     directory = directory.resolve()
-    with tempfile.TemporaryDirectory(prefix='execution-', dir=directory) as temporary:
-        scratch = Path(temporary)
-        work = scratch / 'work'
-        settings = dataset.execution_environment()
-        _stage_workdir(dataset, work, original, settings['TEST_CMD'])
+    settings = dataset.execution_environment()
+    with _workspace(dataset, directory, original, settings['TEST_CMD']) as workspace:
+        work = workspace.work
         original_binary = work / (dataset.binary + '.orig')
         binary = original_binary if original else work / (dataset.binary + '.brcached')
         if not binary.is_file() or not original_binary.is_file():
@@ -150,6 +257,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
             # guest writes; neither source nor copy needs another digest pass.
             source = dataset._verify({'path': case['input_path'], 'sha256': case['input_sha256']})
             _copy_artifact(source, input_file, preserve_mode=False)
+            workspace.input_ctime = input_file.stat().st_ctime_ns
         else:
             source = (dataset.root / case['input_path']).resolve(strict=True)
             if sha256(source) != case['input_sha256']:
@@ -205,6 +313,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                             or len(s.stack) != runner.brcache_stack_size
                             for s in snapshots):
             complete, error = False, 'capture-family-or-stack-mismatch'
+        workspace.complete = complete
         raw = raw or b''
         digest = hashlib.sha256(raw).hexdigest()
         suffix, stored = encode_capture_bytes(raw) if complete else ('.brch', None)

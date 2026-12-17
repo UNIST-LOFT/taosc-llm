@@ -572,6 +572,25 @@ def test_vector_cache_never_reuses_mutated_caller_state_lists(dataset):
         assert evaluation._vector(descriptor, states, dataset=view) == []
 
 
+def test_borrowed_inventory_never_escapes_in_evaluation_reports(dataset, tmp_path):
+    from contextlib import closing
+    from taosc_llm import evaluation
+
+    with closing(evaluation._EvaluationSession()) as session:
+        with session.validation(dataset) as view:
+            result = evaluation.evaluate_dataset(view, '0', case_ids=['function:2'], include_poc=False,
+                                                 execute=False, cache_dir=tmp_path / 'cache')
+        row = result['cases'][0]
+        row['capture']['sidecar']['sha256'] = 'bad'
+        row['neutral_baseline']['branches'].clear()
+        row['offline_reference']['outcome'].clear()
+        with session.validation(dataset, read_only=True) as view:
+            assert not view._full
+            assert view.case('function:2') == dataset.case('function:2')
+        with session.validation(dataset) as view:
+            assert view.case('function:2') == dataset.case('function:2')
+
+
 def test_session_workers_are_bounded_and_drain_before_close(dataset, tmp_path, monkeypatch):
     from contextlib import closing
     from taosc_llm import evaluation

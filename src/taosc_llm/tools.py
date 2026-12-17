@@ -195,9 +195,10 @@ def _case_examples(context, dataset, args, *, check=None):
     # Restrict the authenticated inventory before copying rows or opening case
     # payloads. An integrity failure here is not a model argument error.
     if evaluation is None:
-        entries = [row['id'] for row in dataset._case_rows()
-                   if (domain == 'all' or domain == row['domain'])
-                   and ('mutation' not in filters or row['domain'] == 'function')]
+        entries = dataset._memo('case-list-ids', (domain, 'mutation' in filters), lambda: tuple(
+            row['id'] for row in dataset._case_rows()
+            if (domain == 'all' or domain == row['domain'])
+            and ('mutation' not in filters or row['domain'] == 'function')))
     else:
         entries = [item for item in evaluation['cases']
                    if domain == 'all' or item['case_id'].startswith(domain + ':')]
@@ -485,9 +486,8 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             # Reject malformed predicates before any dataset I/O. Both offline
             # and host evaluation still authenticate the complete population.
             _model_candidate(context, args["predicate"])
-            scope = context._evaluations.validation(context.dataset, check=operation_check)
-        else:
-            scope = context.dataset.read_validation(check=operation_check)
+        scope = context._evaluations.validation(context.dataset, check=operation_check,
+                                                read_only=not evaluating)
         with scope as dataset:
             if dataset.dataset_id != context._audit['dataset_id']:
                 raise ValueError('context dataset identity mismatch')
@@ -513,7 +513,8 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 candidate = _candidate(dataset, args["predicate"],
                                        observation_count=dataset.observation_binding()["count"])
                 repeated = name == 'test_candidate' and candidate.expression in context._results.host_predicates
-                evaluation = evaluate_dataset(dataset, candidate.expression, workers=context.workers,
+                encoded = []
+                evaluation = evaluate_dataset(dataset, candidate.expression, workers=context.workers, _encoded=encoded.append,
                     execute=name == "test_candidate", cache_dir=context.cache_dir or context.run_dir / "cache",
                     replay_socket=context.replay_socket if name == "test_candidate" else None,
                     operation_check=operation_check)
@@ -529,7 +530,8 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             operation_check()
         if evaluating:
             # A deadline during projection, scope exit or storage must not issue a handle.
-            result['result_id'] = context._results.retain(context, evaluation, check=operation_check)
+            result['result_id'] = context._results.retain(
+                context, evaluation, encoded=encoded[0] if encoded else None, check=operation_check)
         return {**base, "ok": True, **result}
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}

@@ -180,7 +180,11 @@ def candidate_admission(evaluation: dict | None) -> dict:
     """Reject known complete-predicate traps, without claiming universal safety."""
     if evaluation is None:
         return {'status': 'not_evaluated', 'predicate_traps': None, 'trap_cases': []}
-    traps = sorted(selection_case_sets(evaluation)['predicate_traps'])
+    return _admission(selection_case_sets(evaluation))
+
+
+def _admission(case_sets):
+    traps = sorted(case_sets['predicate_traps'])
     return {'status': 'rejected-predicate-trap' if traps else 'eligible',
             'predicate_traps': len(traps), 'trap_cases': traps}
 
@@ -254,14 +258,31 @@ def _summarize(reports: list[tuple[str, dict]] | None, candidate_present: bool) 
     return result
 
 
+def _objective(evaluation, case_sets):
+    """Project validated support without re-reading all diagnostic facets."""
+    def counts(total, known, targets, comparable, regressions):
+        return {'target_status': 'target_present' if targets else 'target_absent' if known else 'not_observed',
+                'candidate_known': known, 'candidate_unknown': total - known if total is not None else None,
+                'candidate_target_crashes': targets, 'branch_comparable': comparable,
+                'branch_regressions': regressions}
+
+    if evaluation is None:
+        total = system = function = (None,) * 5
+    else:
+        cases = evaluation['cases']
+        groups = [case_sets[key] for key in ('known', 'target_crashes', 'branch_comparable', 'branch_regressions')]
+        total = (len(cases), *(len(group) for group in groups))
+        system = (sum((row.get('case_id') or row['report']['case_id']).startswith('system:') for row in cases),
+                  *(sum(key.startswith('system:') for key in group) for group in groups))
+        function = tuple(n - s for n, s in zip(total, system))
+    return {**counts(*total), 'domains': {'system': counts(*system), 'function': counts(*function)}}
+
+
 def selection_objective(evaluation: dict | None) -> dict:
     """Public observed-outcome objective; counts never imply universal repair."""
-    metrics = collect_metrics(evaluation, candidate_present=True)
-    fields = ('target_status', 'candidate_known', 'candidate_unknown',
-              'candidate_target_crashes', 'branch_comparable', 'branch_regressions')
-    return {**{field: metrics[field] for field in fields},
-            'domains': {domain: {field: metrics[domain + '_' + field] for field in fields}
-                        for domain in ('system', 'function')}}
+    if evaluation is not None and not isinstance(evaluation, dict):
+        raise ValueError('evaluation must be an object or null')
+    return _objective(evaluation, selection_case_sets(evaluation))
 
 
 def collect_metrics(evaluation: dict | None, *, candidate_present: bool) -> dict:
