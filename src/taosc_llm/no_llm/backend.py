@@ -51,10 +51,12 @@ class Backend:
         self.population = None
         self._restoring = False
         self._operation_dataset = None
+        self._session = evaluation._EvaluationSession()
         self._operation_results = {}
         self._operation_loads = {}
+        # This writer never replaces journal payloads. Retain paths, not bytes.
+        self._stored_captures = {}
         # Negative observations belong to this host search invocation only.
-        # Every evaluation still authenticates its current full identity.
         self._execution_failures = evaluation._ExecutionFailures()
         self._bound_socket = None
         unsettled_since = None
@@ -122,6 +124,8 @@ class Backend:
         """
         previous = self._restoring
         self._restoring = self.baseline_ref is not None
+        if self._restoring and self._operation_dataset is None:
+            self._session.close()
         try:
             yield
         finally:
@@ -146,14 +150,19 @@ class Backend:
         self.evaluations += 1
         self.checkpoint_budget()
 
+    def close(self):
+        self._session.close()
+
     @contextmanager
     def operation(self):
-        """Share authentication only for one host-owned scheduling operation."""
+        """Isolate mutable evidence and results by scheduling operation."""
         self.check_operation()
         if self._operation_dataset is not None:
             yield self._operation_dataset
             return
-        with self.dataset.validation(check=self.check_operation) as dataset:
+        scope = (self.dataset.validation(check=self.check_operation) if self._restoring
+                 else self._session.validation(self.dataset, check=self.check_operation))
+        with scope as dataset:
             self._operation_dataset = dataset
             try:
                 yield dataset
@@ -168,7 +177,8 @@ class Backend:
         return hashlib.sha256(canonical(result)).digest()
 
     def _remember_result(self, result, snapshots, reference=None):
-        key = self._result_key(result)
+        # Journal.load/store already authenticated this exact canonical JSON.
+        key = bytes.fromhex(reference['sha256']) if reference is not None else self._result_key(result)
         self._operation_results[key] = snapshots
         if reference is not None:
             self._operation_loads[canonical(reference)] = (result, key)
@@ -191,7 +201,8 @@ class Backend:
     def _preserve(self, result, dataset):
         # Identity authentication and content storage have different keys. Equal
         # bytes never excuse a different selector/descriptor/provenance binding.
-        captures, objects, stored = {}, {}, {}
+        objects = {}
+        metadata = evaluation._capture_metadata(dataset)
 
         def visit(value):
             self.check_operation()
@@ -200,15 +211,18 @@ class Backend:
                         ("path", "sha256", "descriptor", "artifact_sha256")):
                     if id(value) in objects:
                         return objects[id(value)]
-                    key = canonical(value)
-                    if key not in captures:
+                    digest = value['sha256']
+                    path = self._stored_captures.get(digest)
+                    if path is None:
                         raw = dataset.capture_bytes(value)
                         self.check_operation()
-                        digest = value["sha256"]
-                        if digest not in stored:
-                            stored[digest] = self.journal.store_bytes(raw, suffix=".brch")
-                        captures[key] = str(self.journal.directory / stored[digest]["path"])
-                    preserved = {**value, "path": captures[key]}
+                        reference = self.journal.store_bytes(raw, suffix='.brch')
+                        path = str(self.journal.directory / reference['path'])
+                        self._stored_captures[digest] = path
+                    else:
+                        # A digest does not validate a new selector, sidecar or vector.
+                        evaluation._validated_snapshots(dataset, value, metadata)
+                    preserved = {**value, 'path': path}
                     objects[id(value)] = preserved
                     return preserved
                 children = {key: (visit(child) if key not in ("branches", "offline_branches")
@@ -325,7 +339,7 @@ class Backend:
             result = evaluation._evaluate(dataset, None, "p0", case_ids=None, workers=self.workers,
                                           execute=True, cache_dir=self.cache_dir,
                                           operation_check=self.check_operation,
-                                          execution_failures=self._execution_failures)
+                                          execution_failures=self._execution_failures, journaled=True)
             for item in result["cases"]:
                 self.check_operation()
                 case = cases[item["case_id"]]
@@ -366,7 +380,7 @@ class Backend:
                                           case_ids=None, workers=self.workers, execute=True,
                                           cache_dir=self.cache_dir, replay_socket=self.socket,
                                           operation_check=self.check_operation,
-                                          execution_failures=self._execution_failures)
+                                          execution_failures=self._execution_failures, journaled=True)
             snapshots = self._prediction_snapshots(dataset, result)
             result = self._preserve(result, dataset)
             reference = self.journal.store(result, compress=True)
@@ -380,7 +394,18 @@ class Backend:
     def load_snapshots(self, reference):
         """Load and authenticate a saved result, returning only prediction states."""
         with self.operation():
-            return self.snapshots(self.load(reference))
+            # Caller-visible report dicts may change; the state's immutable
+            # tuples were captured before the canonical journal write.
+            key = canonical(reference)
+            if key not in self._operation_loads:
+                self.load(reference)
+            _, digest = self._operation_loads[key]
+            return self._active_snapshots(self._operation_results[digest])
+
+    def _active_snapshots(self, output):
+        active = self.population.active if self.population is not None else None
+        return {identifier: states for identifier, states in output.items()
+                if active is None or identifier in active}
 
     def snapshots(self, result):
         with self.operation() as dataset:
@@ -390,6 +415,4 @@ class Backend:
                 output = {}
                 self._validate_result(dataset, result, snapshots=output)
                 self._remember_result(result, output)
-            active = self.population.active if self.population is not None else None
-            return {identifier: states for identifier, states in output.items()
-                    if active is None or identifier in active}
+            return self._active_snapshots(output)

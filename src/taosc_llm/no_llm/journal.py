@@ -17,6 +17,7 @@ import stat
 import uuid
 import zlib
 from pathlib import Path
+from threading import get_native_id
 
 from ..dataset import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes, encode_capture_bytes
 
@@ -178,9 +179,9 @@ class Journal:
         self._poisoned = False
         self._seq = 0
         self._chain = ""
-        # Names are content addresses, not filesystem generations. Reuse only
-        # the extracted graph; every traversal still opens and hashes all bytes.
-        # No report objects or caller-owned mutable values are retained here.
+        # Private, append-only payloads cannot change during this writer's
+        # lifetime. Loads, terminal references and resume read from disk.
+        self._verified: set[str] = set()
         self._dependency_graph: dict[str, tuple[str, ...]] = {}
         # References always name the original bytes. Once that binding has
         # been proved, warm graph walks can stream-hash the stored form.
@@ -331,6 +332,7 @@ class Journal:
             os.fsync(self._segment)
             os.fsync(self._segments)
             self._chain = segment_header["sha256"]
+            self._writer = get_native_id()
             self._active = True
             self._check_storage()
             self._created.clear()
@@ -509,6 +511,9 @@ class Journal:
     def _require_active(self) -> None:
         if not self._active or self._poisoned:
             raise RuntimeError("journal is not an active healthy writer")
+        # Never let an inherited writer share a partially committed transaction.
+        if get_native_id() != self._writer:
+            raise RuntimeError("journal must be used by its original writer thread")
         try:
             self._check_storage()
         except BaseException:
@@ -522,7 +527,7 @@ class Journal:
             raise TypeError("journal events require a nonempty kind and dict data")
         record = _signed({"seq": self._seq + 1, "kind": kind,
                           "data": _decode(_canonical(data)), "prev": self._chain})
-        self._references(record["data"])
+        self._references(record['data'], incremental=kind in ('baseline', 'evaluation', 'checkpoint', 'commit'))
         try:
             _write_all(self._segment, _canonical(record) + b"\n")
             os.fsync(self._segment)
@@ -559,12 +564,15 @@ class Journal:
             raise JournalError("payload checksum mismatch")
         return data
 
-    def _references(self, value: dict, *, recovered: _RecoveryFiles | None = None) -> None:
-        # Reuse only inside this traversal or the enclosing replay. A full
-        # basename (including suffix) identifies one physical dependency.
+    def _references(self, value: dict, *, recovered: _RecoveryFiles | None = None,
+                    incremental: bool = False) -> None:
+        owned_prefix = str(self.directory / 'payloads') + '/'
+        names = self._dependencies(value, owned_prefix)
         seen = set() if recovered is None else recovered
-        owned_prefix = str(self.directory / "payloads") + "/"
-        self._visit_references(value, seen, owned_prefix)
+        self._visit_references(names, seen, owned_prefix, incremental=incremental)
+        # Do not cache a partially visited subtree on error.
+        if incremental:
+            self._verified.update(seen)
 
     def _dependencies(self, node: dict | list, owned_prefix: str) -> tuple[str, ...]:
         names = {}
@@ -584,7 +592,7 @@ class Journal:
                 children = node.values()
             else:
                 children = node
-            pending.extend(child for child in children if isinstance(child, (dict, list)))
+            pending.extend(child for child in children if isinstance(child, (dict, list, tuple)))
         return tuple(names)
 
     def _verify_payload(self, name: str, digest: str, *, recovered: _RecoveryFiles | None = None) -> None:
@@ -623,12 +631,12 @@ class Journal:
         self._verify_payload(name, self._encoded_digests.get(name, digest), recovered=recovered)
         return self._dependency_graph.get(name, ())
 
-    def _visit_references(self, node: dict | list, seen: set[str] | _RecoveryFiles,
-                          owned_prefix: str) -> None:
-        pending = list(self._dependencies(node, owned_prefix))
+    def _visit_references(self, names: tuple[str, ...], seen: set[str] | _RecoveryFiles,
+                          owned_prefix: str, *, incremental=False) -> None:
+        pending = list(names)
         while pending:
             name = pending.pop()
-            if name in seen:
+            if name in seen or (incremental and name in self._verified):
                 continue
             if isinstance(seen, set):
                 seen.add(name)
@@ -641,13 +649,23 @@ class Journal:
     def store(self, value: dict, *, compress: bool = False) -> dict:
         if not isinstance(value, dict):
             raise TypeError("journal JSON payload must be a dict")
+        self._require_active()
         data = _canonical(value)
+        digest = _digest(data)
+        suffix = '.json'
         if compress and _MIN_JSON_COMPRESSION <= len(data) <= _MAX_JSON_COMPRESSION:
-            self._require_active()
             encoded = zlib.compress(data, level=1)
             if len(encoded) < len(data):
-                return self._store(encoded, ".json.zlib", _digest(data))
-        return self.store_bytes(data, suffix=".json")
+                data, suffix = encoded, '.json.zlib'
+        reference = self._store(data, suffix, digest)
+        # We own the canonical encoder and the bytes just committed. Do not
+        # reopen, inflate and decode the same report to rediscover its edges.
+        name = digest + suffix
+        dependencies = self._dependencies(value, str(self.directory / 'payloads') + '/')
+        self._dependency_graph[name] = dependencies
+        if all(child in self._verified for child in dependencies):
+            self._verified.add(name)
+        return reference
 
     def public_json(self, reference: dict) -> dict:
         """Keep the selected evaluation readable by plain-JSON result consumers."""
@@ -668,6 +686,9 @@ class Journal:
             raise JournalError("unsafe payload suffix")
         digest = _digest(data)
         if suffix == ".brch":
+            for extension in ('.brch.zlib', '.brch'):
+                if digest + extension in self._verified:
+                    return {'path': 'payloads/' + digest + extension, 'sha256': digest}
             name = digest + ".brch.zlib"
             if name in self._encoded_digests:
                 self._verify_payload(name, self._encoded_digests[name])
@@ -714,11 +735,9 @@ class Journal:
             if winner is not None:
                 self._check_recovered_files(self._payloads, winner)
             elif suffix in _COMPRESSED:
-                encoded_digest = _digest(data)
-                self._verify_payload(name, encoded_digest)
-                self._encoded_digests[name] = encoded_digest
-            else:
-                self._verify_payload(name, digest)
+                self._encoded_digests[name] = _digest(data)
+            if not name.endswith(('.json', '.json.zlib')):
+                self._verified.add(name)
         except BaseException:
             # In particular, a failed directory fsync can leave a visible but
             # not durable payload. Do not let deduplication commit it on retry.

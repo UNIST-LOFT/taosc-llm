@@ -109,9 +109,7 @@ def query(context, name, **args):
 
 
 def record_result(context, evaluation):
-    result_id = context.reference(digest(canonical(evaluation)), kind='r')
-    context._results[result_id] = evaluation
-    return result_id
+    return context._results.retain(context, evaluation)
 
 
 def proposal(context, **changes):
@@ -236,8 +234,8 @@ def test_parallel_tool_evaluation_does_not_share_validation_scope(context, monke
     entered, release = threading.Event(), threading.Event()
 
     @contextmanager
-    def pause_validated_operation(dataset):
-        with validation(dataset) as validated:
+    def pause_validated_operation(dataset, **options):
+        with validation(dataset, **options) as validated:
             entered.set()
             if not release.wait(10):
                 raise RuntimeError('test operation was not released')
@@ -353,9 +351,58 @@ def test_static_queries_recheck_manifest_inventory_and_plan(context, path):
         context.verify_artifacts()
 
 
+def test_old_result_ids_retrieve_independent_reports_without_retaining_objects(context):
+    import os
+    import weakref
+
+    class Evaluation(dict):
+        pass
+
+    first = query(context, 'evaluate_predicate', predicate='0')
+    oldest = first['result_id']
+    # A tool handle must not keep the original case graph alive.
+    from taosc_llm.evaluation import evaluate_dataset
+    report = Evaluation(evaluate_dataset(context.dataset, '1', execute=False, cache_dir=context.run_dir / 'cache'))
+    released = weakref.ref(report)
+    record_result(context, report)
+    del report
+    assert released() is None
+    for operand in range(2, 10):
+        assert query(context, 'evaluate_predicate', predicate=str(operand))['ok']
+    assert query(context, 'get_candidate_result', result_id=oldest) == first
+    assert query(context, 'get_case', result_id=oldest, case_id='function:0')['ok']
+    assert query(context, 'list_cases', result_id=oldest)['search']['total'] == 2
+    assert query(context, 'get_candidate_result', result_id='../run.json')['error']['code'] == 'out_of_scope'
+    stream = context._results._stream
+    assert os.fstat(stream.fileno()).st_nlink == 0
+    assert not os.get_inheritable(stream.fileno())
+    context.close()
+    assert stream.closed
+
+
+def test_expired_result_write_keeps_only_previously_issued_handles(context):
+    first = query(context, 'evaluate_predicate', predicate='0')
+    before = context._results._stream.tell()
+    references = dict(context._references)
+
+    def deadline():
+        if context._results._stream.tell() > before:
+            raise TimeoutError('expired during storage')
+
+    result = context.call_tool('evaluate_predicate', {'context_id': context.context_id, 'predicate': '1'},
+                               operation_check=deadline)
+    assert not result['ok'] and context._references == references
+    assert list(context._results) == [first['result_id']]
+    assert query(context, 'get_candidate_result', result_id=first['result_id']) == first
+
+
 def test_result_queries_reject_changed_private_evaluation(context):
     result_id = query(context, 'evaluate_predicate', predicate='0')['result_id']
-    context._results[result_id]['cases'][0]['report']['candidate']['outcome'] = 'target_crash'
+    # Damage the backing evidence itself, not a decoded copy returned to a caller.
+    stream = context._results._stream
+    stream.seek(0)
+    stream.write(b'!')
+    stream.flush()
     for name, args in [('get_candidate_result', {}), ('list_cases', {}), ('get_case', {'case_id': 'function:0'})]:
         assert query(context, name, result_id=result_id, **args)['error']['code'] == 'backend_error'
 
@@ -660,6 +707,9 @@ def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_p
     assert query(context, 'get_case', case_id='function:65')['error']['code'] == 'backend_error'
     similar = query(context, 'list_cases', same_as={'case_id': 'function:65', 'features': ['domain']})
     assert similar['error']['code'] == 'backend_error'
+    # Full evaluation sessions pin their inputs. Reopening must reject the
+    # changed revision even if the first lookup requested unrelated cases.
+    context._evaluations.close()
     for name in ('evaluate_predicate', 'test_candidate'):
         assert query(context, name, predicate='0')['error']['code'] == 'backend_error'
     (dataset.root / 'obs-0.brch').write_bytes(b'changed witness')

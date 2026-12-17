@@ -169,7 +169,7 @@ def _known_result(context, result_id):
     result = context._results[result_id]
     # Host evaluations and refinement incumbents use the same content-bound
     # handle. Authenticate the retained report before selecting any witnesses.
-    if (context._references.get('r:' + digest(canonical(result))) != result_id
+    if (context._references.get('r:' + context._results.checksum(result_id)) != result_id
             or result.get('dataset_id', context.dataset.dataset_id) != context.dataset.dataset_id
             or ('observation' in result and result['observation'] != context.dataset.manifest['observation'])):
         raise ValueError('result identity mismatch')
@@ -485,10 +485,9 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
             # Reject malformed predicates before any dataset I/O. Both offline
             # and host evaluation still authenticate the complete population.
             _model_candidate(context, args["predicate"])
-            validate = context.dataset.validation
+            scope = context._evaluations.validation(context.dataset, check=operation_check)
         else:
-            validate = context.dataset.read_validation
-        scope = validate() if operation_check is None else validate(check=operation_check)
+            scope = context.dataset.read_validation(check=operation_check)
         with scope as dataset:
             if dataset.dataset_id != context._audit['dataset_id']:
                 raise ValueError('context dataset identity mismatch')
@@ -513,16 +512,13 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 from .evaluation import evaluate_dataset
                 candidate = _candidate(dataset, args["predicate"],
                                        observation_count=dataset.observation_binding()["count"])
-                repeated = name == 'test_candidate' and any(
-                    item.get('predicate') == candidate.expression and item.get('evaluation_mode') == 'host'
-                    for item in context._results.values())
+                repeated = name == 'test_candidate' and candidate.expression in context._results.host_predicates
                 evaluation = evaluate_dataset(dataset, candidate.expression, workers=context.workers,
                     execute=name == "test_candidate", cache_dir=context.cache_dir or context.run_dir / "cache",
                     replay_socket=context.replay_socket if name == "test_candidate" else None,
                     operation_check=operation_check)
                 if operation_check is not None:
                     operation_check()
-                result_digest = digest(canonical(evaluation))
                 result = _result(dataset, evaluation, check=operation_check)
                 if repeated:
                     result['warning'] = ('This predicate was already evaluated. Use get_candidate_result with its '
@@ -532,10 +528,8 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
         if operation_check is not None:
             operation_check()
         if evaluating:
-            # A deadline during projection or scope exit must not issue a handle.
-            result_id = context.reference(result_digest, kind='r')
-            context._results[result_id] = evaluation
-            result['result_id'] = result_id
+            # A deadline during projection, scope exit or storage must not issue a handle.
+            result['result_id'] = context._results.retain(context, evaluation, check=operation_check)
         return {**base, "ok": True, **result}
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}
@@ -584,7 +578,7 @@ def validate_proposal(context: SynthesisContext, value):
 
     if proposal["decision"] == "candidate":
         _model_candidate(context, proposal["predicate"])
-        with context.dataset.validation() as dataset:
+        with context._evaluations.validation(context.dataset) as dataset:
             _candidate(dataset, proposal['predicate'], observation_count=dataset.observation_binding()['count'])
             check_citations(dataset)
     elif proposal["decision"] == "abstain" and proposal["predicate"] is None:

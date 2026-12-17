@@ -5,14 +5,19 @@ import hashlib
 import heapq
 import json
 import secrets
+import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryFile, mkdtemp
+from threading import Lock
+from weakref import finalize
 
 from binradar.binradar_taosc_predicates import MAX_SOURCE_BYTES
 
 from .dataset import PreparedDataset
+from .evaluation import _EvaluationSession
 
 MAX_EXPRESSION = MAX_SOURCE_BYTES
 
@@ -44,6 +49,84 @@ def keys(value, required, optional=frozenset()):
     return value
 
 
+class _ResultStore(Mapping[str, dict]):
+    """Session-local handles, never model-supplied filenames or retained report graphs."""
+
+    def __init__(self):
+        self._index: dict[str, tuple[str, int, int, int]] = {}
+        self.host_predicates: set[str] = set()
+        self._stream = None
+        self._lock = Lock()
+
+    def __len__(self):
+        return len(self._index)
+
+    def __iter__(self):
+        return iter(self._index)
+
+    def __contains__(self, handle):
+        # Citation checks must not materialize reports.
+        return handle in self._index
+
+    def checksum(self, handle: str) -> str:
+        return self._index[handle][0]
+
+    def retain(self, context: SynthesisContext, evaluation: dict, *, encoded: bytes | None = None,
+               check=None) -> str:
+        if encoded is None:
+            encoded = canonical(evaluation)
+        checksum = digest(encoded)
+        with self._lock:
+            existing = context._references.get('r:' + checksum)
+            if existing in self._index:
+                if check is not None:
+                    check()
+                return existing
+            payload = zlib.compress(encoded, level=1)
+            if self._stream is None:
+                # One anonymous, non-inheritable file for the whole run. Even abrupt
+                # process exit leaves no reusable named evidence behind.
+                self._stream = TemporaryFile(dir=context.run_dir)
+                finalize(self, self._stream.close)  # Standalone tool contexts may be discarded without close().
+            stream = self._stream
+            offset = stream.seek(0, 2)
+            try:
+                stream.write(payload)
+                stream.flush()
+                if check is not None:
+                    check()
+            except BaseException:
+                stream.truncate(offset)
+                raise
+            handle = context.reference(checksum, kind='r')
+            self._index[handle] = checksum, offset, len(payload), len(encoded)
+            if evaluation.get('evaluation_mode') == 'host' and 'predicate' in evaluation:
+                self.host_predicates.add(evaluation['predicate'])
+            return handle
+
+    def __getitem__(self, handle: str) -> dict:
+        with self._lock:
+            checksum, offset, stored, size = self._index[handle]
+            self._stream.seek(offset)
+            payload = self._stream.read(stored)
+        decoder = zlib.decompressobj()
+        try:
+            encoded = decoder.decompress(payload, size + 1)
+        except zlib.error as error:
+            raise ValueError('corrupt retained result') from error
+        if (len(payload) != stored or not decoder.eof or decoder.unused_data
+                or len(encoded) != size or digest(encoded) != checksum):
+            raise ValueError('retained result checksum mismatch')
+        return json.loads(encoded)
+
+    def close(self):
+        with self._lock:
+            self._index.clear()
+            self.host_predicates.clear()
+            if self._stream is not None:
+                self._stream.close()
+
+
 @dataclass(frozen=True)
 class SynthesisContext:
     dataset: PreparedDataset
@@ -55,12 +138,20 @@ class SynthesisContext:
     # Trusted host options.  Never part of the model projection or tool schemas.
     replay_socket: Path | None = field(default=None, repr=False, compare=False)
     cache_dir: Path | None = field(default=None, repr=False, compare=False)
-    _results: dict = field(default_factory=dict, repr=False, compare=False)
+    _results: _ResultStore = field(default_factory=_ResultStore, repr=False, compare=False)
+    _evaluations: _EvaluationSession = field(default_factory=_EvaluationSession, repr=False, compare=False)
     _evidence_ids: set[str] = field(default_factory=set, repr=False, compare=False)
     _references: dict[str, str] = field(default_factory=dict, repr=False, compare=False)
     _cursors: dict = field(default_factory=dict, repr=False, compare=False)
     _poc: dict | None = field(default=None, repr=False, compare=False)
     _audit: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def close(self):
+        """Release private result storage and workers after the last tool request."""
+        try:
+            self._evaluations.close()
+        finally:
+            self._results.close()
 
     def reference(self, private_id: str, *, kind: str = "e") -> str:
         if kind not in ("e", "r"):
@@ -138,7 +229,9 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                     feedback: list[dict] | None = None,
                     replay_socket: Path | None = None,
                     cache_dir: Path | None = None, poc: dict | None = None,
-                    references: dict[str, str] | None = None) -> SynthesisContext:
+                    references: dict[str, str] | None = None,
+                    results: _ResultStore | None = None,
+                    evaluation_session: _EvaluationSession | None = None) -> SynthesisContext:
     from .dataset import PreparedDataset, load_dataset
     from .family import grammar_contract
     from .analysis import analysis_inventory
@@ -155,7 +248,8 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
     run_dir = Path(run_dir or mkdtemp(prefix="taosc-llm-context-")).resolve()
     run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     identity = "ctx-" + secrets.token_urlsafe(9)
-    with dataset.validation() as validated:
+    scope = dataset.validation() if evaluation_session is None else evaluation_session.validation(dataset)
+    with scope as validated:
         if poc is None:
             poc = poc_observation(validated, cache_dir=cache_dir or run_dir / "cache", execute=False)
         analysis = analysis_inventory(validated)
@@ -209,6 +303,8 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                       "no_llm/observation_atoms.py", "bridge.py", "pi/adapter.mjs", "synthesis.py")}}
     context = SynthesisContext(dataset, identity, run_dir, workers, canonical(projection),
                                canonical(feedback or []), replay_socket, cache_dir,
+                               _results=results if results is not None else _ResultStore(),
+                               _evaluations=evaluation_session if evaluation_session is not None else _EvaluationSession(),
                                _references=dict(references or {}), _poc=poc, _audit=audit)
     context._evidence_ids.update(value for value in context._references.values() if value.startswith("e"))
     object.__setattr__(context, "_projection", canonical(context.expose_evidence(projection)))

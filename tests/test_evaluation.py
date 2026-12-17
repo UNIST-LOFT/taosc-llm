@@ -637,6 +637,54 @@ def test_durable_nonneutral_representative_reuses_different_descriptor(dataset, 
     assert executions == [candidates[0].descriptor, candidates[2].descriptor]
 
 
+def test_screening_preserves_traps_hits_and_last_valid_divergence(dataset, tmp_path, monkeypatch):
+    from contextlib import closing
+    from taosc_llm.family import parse_candidate
+
+    cache = tmp_path / 'cache'
+    dataset.rows[0]['capture'] = capture(dataset, values=(0, 1, 2), branches=(0, 0, 0))
+    predicates = ['rax == 0', 'rax == 1', 'rax == 2']
+    descriptors = [parse_candidate(dataset.patch_format, text).descriptor for text in predicates]
+
+    def execute(ds, case, descriptor, directory):
+        position = descriptors.index(descriptor)
+        return capture(ds, descriptor=descriptor, normal=True,
+                       values=(0, 3, 2) if position == 0 else (0, 1, 2),
+                       branches=tuple(int(i == position) for i in range(3)))
+
+    def offline(expression):
+        return evaluation.evaluate_dataset(dataset, expression, execute=False, cache_dir=cache)['cases'][0]
+
+    monkeypatch.setattr(evaluation, 'execute_capture', execute)
+    with closing(evaluation._EvaluationSession()) as session:
+        dataset._evaluation_session = session
+        stored = [evaluation.evaluate_dataset(dataset, text, cache_dir=cache)['cases'][0]['capture']
+                  for text in predicates]
+        # The last divergence witness still comes from the actual capture,
+        # but none of this session's own descriptor JSON needs reopening.
+        assert offline('1')['offline_reference'] == stored[-1]
+        reads = []
+        read = evaluation._cache_record
+        def counted(path, key):
+            reads.append(key['descriptor'])
+            return read(path, key)
+        monkeypatch.setattr(evaluation, '_cache_record', counted)
+        assert offline('rax >= 0')['offline_reference'] == stored[-1]
+        assert not set(descriptors).intersection(reads)
+        hit = offline('rax < 1')
+        assert hit['capture'] == stored[0]
+        hit['capture']['branches'].clear()
+        assert offline('rax < 1')['capture'] == stored[0]
+        # The neutral disagrees before hit 1, but A actually reaches the trap.
+        assert offline('3 / (3 - rax)')['status'] == 'reject_predicate_trap'
+        Path(stored[-1]['path']).write_bytes(b'damaged tail')
+        fallback = offline('1')
+        assert fallback['offline_reference'] == stored[-2]
+        assert fallback['branches'] is None and fallback['reason'] == 'capture-hash-mismatch'
+        Path(stored[0]['path']).write_bytes(b'damaged matching record')
+        assert offline('rax < 1')['status'] == 'unavailable'
+
+
 @pytest.mark.parametrize('cwe', [False, True])
 def test_parallel_equivalent_descriptors_share_real_representative(dataset, tmp_path, monkeypatch, cwe):
     expressions, candidates, values = representative_scenario(dataset, cwe)

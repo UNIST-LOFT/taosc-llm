@@ -380,7 +380,7 @@ class SearchEngine:
             # latest traces or the stable union, or reopen exhausted work.
             snapshots = None
             if result["descriptor"] not in self.state["processed_evaluations"]:
-                snapshots = self.backend.snapshots(result)
+                snapshots = self.backend.load_snapshots(reference)
                 revision = self.space.revision
                 self.space.update(snapshots)
                 if self.space.revision != revision:

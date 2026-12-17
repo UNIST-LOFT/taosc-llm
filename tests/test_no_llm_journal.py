@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import stat
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -267,6 +268,19 @@ def test_single_writer_lock_rejects_process_and_same_process_contenders(tmp_path
         pass
 
 
+def test_shared_writer_cannot_append_from_another_thread(tmp_path):
+    with Journal(tmp_path / "search", IDENTITY) as journal:
+        capture = journal.store_bytes(b"vector", suffix=".brch")
+        journal.append("checkpoint", {"capture": capture})
+        replace_bytes(journal.directory / capture["path"], b"tamper")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with pytest.raises(RuntimeError, match="writer thread"):
+                pool.submit(journal.append, "checkpoint", {}).result()
+        with pytest.raises(JournalError, match="checksum"):
+            journal.append("result", {"capture": capture})
+        assert len(journal.events) == 1
+
+
 def test_binary_payload_is_durable_content_addressed_and_immutable(tmp_path):
     directory = tmp_path / "search"
     data = b"\x00\xffBRCH\n\x80"
@@ -326,7 +340,7 @@ def test_compressed_journal_rejects_damaged_dependency_even_with_valid_zlib(
                    "different": zlib.compress(b"{}" if target == "report" else b"vector2" * 2048)}
         replace_bytes(path, changed[damage])
         with pytest.raises(JournalError, match="checksum"):
-            journal.append("commit", {"state": state})
+            journal.append("publication", {"state": state})
         with pytest.raises(JournalError, match="checksum"):
             journal.load(state)
     old = snapshot(directory)
@@ -450,7 +464,7 @@ def test_publication_race_keeps_and_authenticates_winning_encoding(tmp_path, mon
         # Once authenticated, even a valid re-encoding breaks the physical binding.
         replace_bytes(path, zlib.compress(raw, level=1))
         with pytest.raises(JournalError, match="checksum"):
-            journal.append("commit", {"result": ref})
+            journal.append("result", {"result": ref})
 
 
 @pytest.mark.parametrize("damage", ["wrong-content", "trailing", "after-sync"])
@@ -873,36 +887,78 @@ def test_resume_rejects_changes_after_dependency_sync(tmp_path, monkeypatch, dam
     assert len(segments(directory)) == 1
 
 
-def test_checkpoint_graph_reuses_only_decoding_and_keeps_all_dependency_hashes(tmp_path, monkeypatch):
+def test_changing_checkpoints_skip_unchanged_reports_but_load_and_result_reopen(tmp_path, monkeypatch):
     directory = tmp_path / "search"
     with Journal(directory, IDENTITY) as journal:
-        capture = journal.store_bytes(b"ordered-vector", suffix=".brch")
+        raw = b"ordered-vector" * 2048
+        capture = journal.store_bytes(raw, suffix=".brch")
         report = {"cases": [{"capture": capture, "branches": [0, 1, 0],
-                              "outcome": "normal"}]}
-        result = journal.store(report)
-        state = journal.store({"pending": [{"evaluation": result}] * 3,
-                               "clauses": [{"introduction": result}], "best_result": result})
-        decoded, authenticated = [], []
-        decode, dependencies = module._decode, journal._payload_dependencies
+                             "outcome": "normal"}], "diagnostic": "x" * 65536}
+        result = journal.store(report, compress=True)
+        state = {"pending": [{"evaluation": result}] * 3,
+                 "clauses": [{"introduction": result}], "best_result": result}
+        journal.append("checkpoint", {"state": journal.store(state)})
+        tracked = {(directory / ref["path"]).name for ref in (result, capture)}
+        opened = []
+        real_open = os.open
 
-        def track_decode(raw):
-            decoded.append(raw)
-            return decode(raw)
+        def track_open(name, *args, **kwargs):
+            if name in tracked:
+                opened.append(name)
+            return real_open(name, *args, **kwargs)
 
-        def track_dependency(name, **kwargs):
-            authenticated.append(name)
-            return dependencies(name, **kwargs)
-
-        monkeypatch.setattr(module, "_decode", track_decode)
-        monkeypatch.setattr(journal, "_payload_dependencies", track_dependency)
-        for _ in range(3):
-            authenticated.clear()
-            journal.append("checkpoint", {"state": state})
-            assert set(authenticated) == {ref["path"].split("/")[-1]
-                                           for ref in (state, result, capture)}
-            assert len(authenticated) == 3
-        assert decoded.count(canonical(report)) == 1
+        monkeypatch.setattr(module.os, "open", track_open)
+        assert journal.store_bytes(raw, suffix=".brch") == capture
+        journal.append('baseline', {'result': result})
+        journal.append('evaluation', {'result': result})
+        for index in range(3):
+            next_state = journal.store({**state, "revision": index})
+            journal.append("checkpoint", {"state": next_state})
+        assert not opened
         assert journal.load(result) == report
+        assert set(opened) == tracked
+        opened.clear()
+        journal.append("result", {"evaluation": result})
+        assert set(opened) == tracked
+
+
+def test_failed_incremental_walk_never_certifies_a_missing_child(tmp_path):
+    with Journal(tmp_path / 'search', IDENTITY) as journal:
+        leaf = journal.store_bytes(b'vector', suffix='.brch')
+        report = journal.store({'capture': leaf})
+        journal.append('checkpoint', {'result': report})
+        missing = {'sha256': 'a' * 64, 'path': 'payloads/' + 'a' * 64 + '.brch'}
+        new = journal.store({'nested': (report, missing)}, compress=True)
+        for kind in ('evaluation', 'commit'):
+            with pytest.raises(JournalError, match='missing'):
+                journal.append(kind, {'result': new})
+        assert len(journal.events) == 1
+
+
+def test_terminal_walk_rejects_hardlink_outside_payloads(tmp_path):
+    with Journal(tmp_path / "search", IDENTITY) as journal:
+        raw = b"ordered-vector" * 2048
+        capture = journal.store_bytes(raw, suffix=".brch")
+        state = journal.store({"capture": capture})
+        journal.append("checkpoint", {"state": state})
+        os.link(journal.directory / capture["path"], tmp_path / "link")
+        with pytest.raises(JournalError, match="linked"):
+            journal.load(state)
+        with pytest.raises(JournalError, match="linked"):
+            journal.append("result", {"state": state})
+
+
+def test_incremental_append_authenticates_nonowned_payloads_on_first_use(tmp_path):
+    output = tmp_path / 'search'
+    with Journal(output, IDENTITY) as journal:
+        capture = journal.store_bytes(b'vector', suffix='.brch')
+    # A durable orphan is not a current writer's output or recovered evidence.
+    replace_bytes(output / capture['path'], b'tamper')
+    with Journal(output, IDENTITY, resume=True) as journal:
+        report = journal.store({'capture': capture})
+        with pytest.raises(JournalError, match='checksum'):
+            journal.append('evaluation', {'report': report})
+        assert journal.events == []
 
 
 @pytest.mark.parametrize("target", ["report", "manifest", "capture"])
@@ -928,7 +984,7 @@ def test_warm_graph_rejects_same_size_same_mtime_transitive_edits(tmp_path, targ
             events = list(journal.events)
             with pytest.raises(JournalError, match="checksum"):
                 if operation == "append":
-                    journal.append("commit", {"state": state})
+                    journal.append("result", {"state": state})
                 else:
                     journal.load(state)
             assert journal.events == events
@@ -974,7 +1030,7 @@ def test_load_and_append_reject_dangling_nested_evidence(tmp_path):
         with pytest.raises(JournalError, match="missing"):
             journal.load(state)
         with pytest.raises(JournalError, match="missing"):
-            journal.append("commit", {"state": state})
+            journal.append("publication", {"state": state})
         assert journal.events == []
 
 

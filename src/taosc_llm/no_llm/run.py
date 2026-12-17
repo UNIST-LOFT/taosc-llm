@@ -80,6 +80,8 @@ def synthesize(dataset, *, output: Path, limits: SearchLimits | None = None,
             except (OSError, ValueError, RuntimeError) as journal_error:
                 raise error from journal_error
             raise
+        finally:
+            backend.close()
         backend.checkpoint_budget()
         result["budgets"] = {"elapsed": backend.elapsed, "evaluations": backend.evaluations}
         result["limits"] = limits.to_dict()

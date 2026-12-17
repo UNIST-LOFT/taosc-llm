@@ -132,11 +132,70 @@ def test_relative_cache_directory_resolves_before_launch(tmp_path, monkeypatch):
     assert (tmp_path / 'relative-cache') in seen[0].parents
 
 
+def test_repeated_workers_stage_only_frozen_runtime_files(tmp_path, monkeypatch):
+    from taosc_llm.preparation import prepare_dataset
+    from test_preparation import preparation_inputs
+
+    config, work, run = preparation_inputs(tmp_path)
+    patch = (work / 'patch-location').read_text()
+    with config.open('a') as stream:
+        stream.write(f'PATCH_LOC={patch}\nBRCACHED_E9_EXCLUDE_RANGES=0x700000000000-0x700000001000\n')
+    (work / 'fixture.brcached').chmod(0o751)
+    (work / 'trace').mkdir()
+    (work / 'trace/resource').write_bytes(b'original resource')
+    dataset = prepare_dataset(config, work, run, None, output=tmp_path / 'dataset',
+                              analysis_provider='none')
+    (dataset.workdir / 'unlisted').write_bytes(b'not frozen')
+    owned = tmp_path / 'owned'
+
+    class Runner(PrivateQemuRunner):
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            cwd = Path(self.dir)
+            assert not (cwd / 'fixture.brcached.json').exists()
+            assert not (cwd / 'unlisted').exists()
+            assert not (cwd / 'leftover').exists()
+            assert Path(input_file).read_bytes() == b'case bytes'
+            Path(input_file).write_bytes(b'guest output')
+            assert Path(binary).stat().st_mode & 0o777 == 0o751
+            assert not Path(binary).samefile(dataset.artifact('fixture.brcached'))
+            assert (cwd / 'trace/resource').read_bytes() == b'original resource'
+            assert self.concrete_fault_identity(int(patch, 16), binary) == (int(patch, 16), 'native')
+            (cwd / 'trace/resource').write_bytes(b'dirty')
+            Path(binary).write_bytes(b'dirty')
+            (cwd / 'leftover').symlink_to(dataset.workdir)
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   concrete_oracle='qasan-main-v2'), b'', b''
+
+    from contextlib import closing
+    from taosc_llm.evaluation import _EvaluationSession
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    with closing(_EvaluationSession()) as session:
+        for _ in range(2):
+            with session.validation(dataset) as validated:
+                case = validated.case('system:0')
+                assert execution.execute_capture(validated, case, 'p0', owned)['complete']
+        with session.validation(dataset) as validated, monkeypatch.context() as patcher:
+            patcher.setattr(execution.os, 'copy_file_range', lambda *args: 0)
+            with pytest.raises(ExecutionUnavailable, match='copied-artifact-mismatch'):
+                execution.execute_capture(validated, case, 'p0', owned)
+    with dataset.validation() as validated:
+        case = validated.case('system:0')
+        for _ in range(2):
+            assert execution.execute_capture(validated, case, 'p0', owned)['complete']
+        # Even after a successful map load, each copied dependency must authenticate.
+        dataset.artifact('fixture.brcached.e9map.json').write_bytes(b'changed')
+        with pytest.raises(ExecutionUnavailable, match='copied-artifact-mismatch'):
+            execution.execute_capture(validated, case, 'p0', owned)
+    assert not list(owned.glob('execution-*'))
+    assert dataset.artifact('trace/resource').read_bytes() == b'original resource'
+
+
 @pytest.mark.parametrize('changed', ['fixture.orig', 'fixture.brcached', '.evaluation-input'])
 def test_changed_private_copy_never_reaches_runner(tmp_path, monkeypatch, changed):
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
-    copy = execution.shutil.copyfile
+    copy = execution.shutil.copyfile if changed == '.evaluation-input' else execution._copy_artifact
 
     def change_copy(source, destination, *args, **kwargs):
         result = copy(source, destination, *args, **kwargs)
@@ -147,7 +206,10 @@ def test_changed_private_copy_never_reaches_runner(tmp_path, monkeypatch, change
     def forbidden_runner(*args, **kwargs):
         pytest.fail('changed copied bytes must fail before constructing a runner')
 
-    monkeypatch.setattr(execution.shutil, 'copyfile', change_copy)
+    if changed == '.evaluation-input':
+        monkeypatch.setattr(execution.shutil, 'copyfile', change_copy)
+    else:
+        monkeypatch.setattr(execution, '_copy_artifact', change_copy)
     monkeypatch.setattr(execution.verifier.BinRadarQemuRunner, 'from_env', forbidden_runner)
     reason = 'copied-input-mismatch' if changed == '.evaluation-input' else 'copied-artifact-mismatch'
     with pytest.raises(ExecutionUnavailable, match=reason):

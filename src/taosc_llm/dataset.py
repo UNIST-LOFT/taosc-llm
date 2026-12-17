@@ -448,6 +448,22 @@ class _ValidatedDataset(PreparedDataset):
         object.__setattr__(self, "_captures", {})
         object.__setattr__(self, "_operation_cache", {})
         object.__setattr__(self, "_environment", None)
+        object.__setattr__(self, '_inventory', None)
+
+    @contextmanager
+    def _operation(self, session):
+        """Borrow an immutable inventory, never its mutable operation results."""
+        view = _ValidatedDataset(self, full=self._full)
+        object.__setattr__(view, '_evaluation_session', session)
+        object.__setattr__(view, '_inventory', self)
+        object.__setattr__(view, '_rows', self._rows)
+        object.__setattr__(view, '_environment', self._environment)
+        try:
+            yield view
+        finally:
+            view._expire()
+            object.__setattr__(view, '_inventory', None)
+            object.__setattr__(view, '_evaluation_session', None)
 
     def __getattribute__(self, name):
         if not name.startswith("_"):
@@ -484,10 +500,20 @@ class _ValidatedDataset(PreparedDataset):
             check()
         yield self
 
+    _SESSION_KEYS = frozenset({
+        'execution-context', 'execution-digest', 'capture-metadata', 'worker-files',
+        'worker-runtime', 'producer-metadata', 'producer-descriptor', 'mutation-provenance',
+    })
+
     def _memo(self, namespace, key, factory):
-        """Share immutable derived values only within this authenticated operation."""
         with self._lock:
             self._ensure_active()
+            if self._inventory is not None:
+                if namespace in self._SESSION_KEYS:
+                    return self._inventory._memo(namespace, key, factory)
+                prepared = self._inventory._operation_cache.get(namespace)
+                if prepared is not None and key in prepared:
+                    return prepared[key]
             cache = self._operation_cache.setdefault(namespace, {})
             if key not in cache:
                 cache[key] = factory()
@@ -508,10 +534,18 @@ class _ValidatedDataset(PreparedDataset):
             absolute = path.is_absolute()
             if not absolute:
                 path = self._path(record["path"])
+            owned = (absolute and brch and path.parent == getattr(self, '_state_directory', None)
+                     and path.name in (record['sha256'] + '.brch', record['sha256'] + '.brch.zlib'))
+            if owned:
+                cached = self._evaluation_session.index.get(('brch', key))
+                if cached is not None:
+                    return cached
             raw = read_capture_bytes(path) if encoded or (absolute and brch) else path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ValueError("capture-hash-mismatch" if absolute
                                  else f"dataset hash mismatch: {record['path']}")
+            if owned:
+                self._evaluation_session.index._put(('brch', key), raw, len(raw) + 512)
             if not absolute and not encoded:
                 self._verified[key] = path
             return raw
@@ -523,6 +557,8 @@ class _ValidatedDataset(PreparedDataset):
         self._ensure_active()
         if not isinstance(relative, str) or Path(relative).is_absolute() or ".." in Path(relative).parts:
             raise ValueError("dataset path must be root-relative")
+        if self._inventory is not None and relative in self._inventory._paths:
+            return self._inventory._paths[relative]
         if relative not in self._paths:
             path = self.root / relative
             # Let the kernel resolve current ancestry for every unseen path.
@@ -563,6 +599,8 @@ class _ValidatedDataset(PreparedDataset):
         with self._lock:
             self._ensure_active()
             key = (record["path"], record["sha256"])
+            if self._inventory is not None and key in self._inventory._verified:
+                return self._inventory._verified[key]
             if key not in self._verified:
                 path = self._path(record["path"])
                 if not path.is_file() or sha256(path) != record["sha256"]:
@@ -592,7 +630,8 @@ class _ValidatedDataset(PreparedDataset):
             if self._rows is None:
                 self._case_rows()
             try:
-                row = self._case_index[case_id]
+                index = self if self._inventory is None else self._inventory
+                row = index._case_index[case_id]
             except KeyError as exc:
                 raise _UnknownCase(f"unknown dataset case: {case_id}") from exc
             if not self._full:
@@ -604,6 +643,8 @@ class _ValidatedDataset(PreparedDataset):
             # Bind every field, not just the byte digest: descriptors, branch
             # vectors, sidecars and selectors are independent trust assertions.
             key = canonical(capture)
+            if self._inventory is not None and key in self._inventory._captures:
+                return list(self._inventory._captures[key])
             if key not in self._captures:
                 self._captures[key] = tuple(super().snapshots(capture))
             # CachedSnapshot is frozen and contains only tuples/bytes/scalars.

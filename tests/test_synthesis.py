@@ -111,7 +111,7 @@ def test_settled_decorated_final_still_requires_a_checked_guard_and_host_evaluat
     result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
     first, last = result['rounds']
     assert first['status'] == 'parse_rejected' and 'address-like' in first['reason']
-    assert 'evaluation' not in first and 'evaluation' in last
+    assert 'result_id' not in first and last['result_id'] == result['candidate']['evaluation_sha256']
     assert result['selected_round'] == 2 and result['candidate']['predicate'] == '(rax < 0)'
     assert result['verified'] is False and result['binradar_verification'] == 'not_run'
     assert 'assumptions_note' not in last['proposal'] and 'evidence_summary' not in last['proposal']
@@ -149,7 +149,8 @@ def test_parser_feedback_does_not_mask_real_build_failure(tmp_path, monkeypatch)
     assert result["rounds"][-1]["proposal"]["predicate"] == "rax < 0"
     assert result["status"] == "infrastructure_error" and result["verified"] is False
     assert result["binradar_verification"] == "not_run"
-    assert result["evaluation"] == result["rounds"][-1]["evaluation"]
+    assert 'evaluation' not in result['rounds'][-1]
+    assert result['evaluation'] == json.loads((context.run_dir / 'candidates/2/evaluation.json').read_bytes())
     assert result["selected_round"] == 2
     assert "candidate" not in result and "publication_status" not in result
     assert not (context.run_dir / "candidate.json").exists()
@@ -525,8 +526,14 @@ def test_refinement_uses_same_minimal_feedback_as_review(tmp_path, monkeypatch):
     assert result["status"] == "reject_same_crash" and len(calls) == 2
     assert result["termination"] == "abstained" and result["selected_round"] == 1
     assert result["evaluation"] == evaluated
-    # Full evaluator evidence remains in the private run, not the next model prompt.
-    assert result["rounds"][0]["evaluation"] == evaluated
+    # The selected evaluation is inline once; the round binds the separate full report.
+    import hashlib
+    report = (context.run_dir / 'candidates/1/evaluation.json').read_bytes()
+    saved = json.loads((context.run_dir / 'run.json').read_bytes())
+    assert saved['evaluation'] == json.loads(report) == evaluated
+    assert saved['rounds'][0]['result_id'] == hashlib.sha256(report).hexdigest()
+    assert all('evaluation' not in row for row in saved['rounds'])
+    assert not calls[0]._results
 
 
 def quality_round(*, repaired=(), normals=(), branches=(), misses=(), missing=(), others=(), gaps=(),
@@ -683,7 +690,8 @@ def test_duplicate_requires_fresh_exact_check_and_does_not_replay_unknowns(tmp_p
     result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2, session_feedback=True))
     assert calls == [("rax < 0", True)]
     assert result["status"] == "unavailable" and result["objective"]["candidate_unknown"] == 2
-    assert result["selected_round"] == 1 and result["evaluation"] == result["rounds"][0]["evaluation"]
+    assert result['selected_round'] == 1
+    assert result['evaluation'] == json.loads((context.run_dir / 'candidates/1/evaluation.json').read_bytes())
     assert result["termination"] == ("repeated_proposal" if checked else "round_limit")
     final = result["rounds"][-1]
     assert final["status"] == ("repeated_proposal" if checked else "parse_rejected")
@@ -866,6 +874,8 @@ def test_real_failure_after_repair_is_not_masked_by_retained_incumbent(tmp_path,
     result = json.loads((context.run_dir / "run.json").read_text())
     assert result["status"] == "infrastructure_error" and result["error_type"] == "RuntimeError"
     assert len(calls) == 2 and result["selected_round"] == 1
+    assert calls[0]._results._stream.closed
+    assert all('evaluation' not in row for row in result['rounds'])
     assert result["quality"]["status"] == "improved_with_regressions"
     assert result["evaluation"] == evaluated and result["proposal"]["predicate"] == "rax < 0"
     assert "candidate" not in result and "publication_status" not in result
@@ -1011,11 +1021,18 @@ def test_provider_rejects_real_division_trap_then_publishes_guarded_complete_pre
     unsafe = "rax / rbx != 0"
     guarded = "rbx != 0 && (rax / rbx != 0)"
     calls = []
+    checked = []
 
     async def model(current, *args):
         assert not (context.run_dir / "candidate.json").exists()
         calls.append(current)
-        if len(calls) == 2:
+        if len(calls) == 1:
+            checked.append(current.call_tool('evaluate_predicate', {
+                'context_id': current.context_id, 'predicate': '0'}))
+        else:
+            earlier = current.call_tool('get_candidate_result', {
+                'context_id': current.context_id, 'result_id': checked[0]['result_id']})
+            assert earlier == {**checked[0], 'context_id': current.context_id}
             update = json.loads(current._feedback)[-1]
             assert update["admission"]["status"] == "rejected-predicate-trap"
             assert update["admission"]["predicate_traps"] == 2

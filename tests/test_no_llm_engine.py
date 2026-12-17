@@ -5,6 +5,7 @@ one patch visit with two disjoint crash intervals and a shared repair handler.
 """
 from contextlib import contextmanager
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1889,17 +1890,19 @@ def test_nonrevision_evaluations_do_not_grow_referenced_checkpoint_work(
             references.append(engine._run(((f"rax == {100 + index}",),)).reference)
             reads.clear()
             engine._save()
-            # The baseline and independent best archive remain authenticated;
-            # nonselected evaluations must not become checkpoint dependencies.
-            checkpoint_name = journal.events[-1]["data"]["state"]["path"].split("/")[-1]
-            dependencies = [name for name in reads if name != checkpoint_name]
-            if index == 0:
-                expected_reads = set(dependencies)
-            assert set(dependencies) == expected_reads
-            assert len(dependencies) == len(set(dependencies))
+            # Nonselected evaluations must not enter the dependency closure;
+            # the writer-owned baseline and archive need no further traversal.
+            checkpoint = journal.events[-1]["data"]["state"]
+            if index:
+                assert not [name for name in reads if name != Path(checkpoint['path']).name]
         assert engine.state["prediction_history"] == []
         assert engine.state["prediction_revision"] == 0
         assert len(engine.state["processed_evaluations"]) == evaluations
+        reads.clear()
+        saved = journal.load(checkpoint)
+        assert saved['best_result']['evaluation'] == references[0]
+        assert Path(backend.baseline_ref['path']).name in reads
+        assert len(reads) == len(set(reads))
         result_names = {reference["path"].split("/")[-1] for reference in references}
         assert result_names.intersection(reads) == {references[0]["path"].split("/")[-1]}
         expected = engine.space.predict((("rax < 0",),))

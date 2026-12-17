@@ -165,7 +165,8 @@ def test_compressed_warm_capture_reuses_normal_vector_and_survives_publication(t
     stack = bytes(range(256)) * 96
     config, work, concrete = preparation_inputs(tmp_path, stack_size=len(stack))
     with config.open("a") as stream:
-        stream.write(f"PATCH_LOC={(work / 'patch-location').read_text()}\n")
+        stream.write(f"PATCH_LOC={(work / 'patch-location').read_text()}\n"
+                     "BRCACHED_E9_EXCLUDE_RANGES=0x700000000000-0x700000001000\n")
     dataset = prepare_dataset(config, work, concrete, None, output=tmp_path / "dataset",
                               analysis_provider="none")
     monkeypatch.setattr(poc, "poc_case", lambda _: None)
@@ -177,11 +178,8 @@ def test_compressed_warm_capture_reuses_normal_vector_and_survives_publication(t
     digest = hashlib.sha256(raw).hexdigest()
 
     class NormalFixture(execution.PrivateQemuRunner):
-        def load_instruction_map(self, binary):
-            assert Path(binary).name == "fixture.brcached"
-            return {}
-
         def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            assert Path(binary).name == "fixture.brcached"
             assert capture_cached and base_env["TAOSC_PRED"] == "p0"
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             probe = SimpleNamespace(exit_info="ok", patch_hit_cnt=2, concrete_fault_addr=None,
@@ -561,6 +559,9 @@ def test_run_authenticates_selected_evaluation_before_publication_or_reuse(tmp_p
                 publication = journal.store({"candidate": {"status": "published"}})
                 journal.append("publication", {"predicate": parsed.expression, "record": publication})
 
+        def close(self):
+            self.journal = None
+
         def restoration(self):
             return nullcontext()
 
@@ -718,6 +719,7 @@ def test_operation_cache_does_not_trust_mutated_caller_results(prepared, tmp_pat
                 result["cases"][0]["report"]["branch_comparison"]["status"] = "different"
             with pytest.raises(ValueError):
                 backend.snapshots(result)
+            assert backend.load_snapshots(reference)['function:2'][0].branch == 0
             restored = backend.load(reference)
             assert restored is not result
             assert restored["cases"][0]["branches"] == [0]

@@ -357,7 +357,7 @@ def test_real_cached_zero_runs_through_execution_worker(tmp_path):
     manifest = {'patch': {'location': location, 'destination': 0}, 'artifacts': {
         name: {'sha256': sha256(workdir / name)} for name in (
             'fixture.orig', 'fixture.brcached', 'fixture.brcached.json',
-            'fixture.brcached.e9map.json')}}
+            'fixture.brcached.e9map.json', 'fixture.brcached.brobs.json')}}
     dataset = SimpleNamespace(root=tmp_path, workdir=workdir, binary='fixture',
                               patch_format='ERM generic', manifest=manifest,
                               artifact=lambda name: workdir / name,

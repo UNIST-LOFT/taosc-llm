@@ -74,6 +74,64 @@ def test_new_scope_authenticates_same_size_changes_even_with_restored_mtime(data
         assert restored.case("system:0")["domain"] == "system"
 
 
+@pytest.mark.parametrize('kind', ['input', 'capture', 'sidecar', 'artifact', 'analysis', 'env', 'cases'])
+def test_evaluation_session_reuses_inventory_and_reauthenticates_on_reopen(dataset, monkeypatch, kind):
+    from contextlib import closing
+    from taosc_llm.evaluation import _EvaluationSession
+
+    path = owned_path(dataset, kind)
+    original, before = path.read_bytes(), path.stat()
+    calls = []
+    validate = storage.PreparedDataset._validate_inventory
+
+    def counted(self, **kwargs):
+        calls.append(self.dataset_id)
+        return validate(self, **kwargs)
+
+    monkeypatch.setattr(storage.PreparedDataset, '_validate_inventory', counted)
+    with closing(_EvaluationSession()) as session:
+        with session.validation(dataset) as first:
+            first.case('function:2')['capture']['branches'].clear()
+        with session.validation(dataset) as second:
+            assert second.case('function:2')['capture']['branches'] == [0]
+            with pytest.raises(ValueError, match='expired'):
+                first.cases()
+        assert calls == [dataset.dataset_id]
+        session.close()
+        path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(ValueError, match='hash mismatch|invalid-compressed-capture'):
+            with session.validation(dataset):
+                pytest.fail('stale evidence admitted in a new session')
+        path.write_bytes(original)
+        with session.validation(dataset) as restored:
+            assert restored.case('system:0')['domain'] == 'system'
+
+
+def test_evaluation_session_rechecks_aliases_on_dataset_switch(dataset, tmp_path):
+    from contextlib import closing
+    from taosc_llm.evaluation import _EvaluationSession
+
+    path = owned_path(dataset, 'input')
+    with closing(_EvaluationSession()) as session:
+        with session.validation(dataset) as view:
+            assert view.case('system:0')['input_sha256'] == sha256(path)
+        other = tmp_path / 'outside'
+        path.rename(other)
+        path.symlink_to(other)
+        with pytest.raises(ValueError, match='immutable root'):
+            with session.validation(replace(dataset)):
+                pytest.fail('replaced input admitted')
+        path.unlink()
+        other.rename(path)
+        with session.validation(dataset) as view:
+            assert view.case('system:0')['input_sha256'] == sha256(path)
+        path.write_bytes(b'changed')
+        with pytest.raises(ValueError, match='hash mismatch'):
+            with session.validation(replace(dataset)):
+                pytest.fail('stale evidence admitted after source switch')
+
+
 @pytest.mark.parametrize('kind', ['input', 'capture', 'sidecar'])
 def test_read_scope_authenticates_selected_payloads_only(dataset, kind):
     selected, other = ('system:0', 'function:2') if kind == 'input' else ('function:2', 'system:0')
@@ -512,6 +570,27 @@ def test_vector_cache_never_reuses_mutated_caller_state_lists(dataset):
         assert evaluation._vector(descriptor, states, dataset=view) == [1]
         states.clear()
         assert evaluation._vector(descriptor, states, dataset=view) == []
+
+
+def test_session_workers_are_bounded_and_drain_before_close(dataset, tmp_path, monkeypatch):
+    from contextlib import closing
+    from taosc_llm import evaluation
+
+    threads = set()
+    case_result = evaluation._case_result
+    def observe(*args, **kwargs):
+        threads.add(threading.current_thread())
+        return case_result(*args, **kwargs)
+    monkeypatch.setattr(evaluation, '_case_result', observe)
+    with closing(evaluation._EvaluationSession()) as session:
+        for predicate in ('0', '1', 'rax == 0', 'rax == 1'):
+            with session.validation(dataset) as view:
+                report = evaluation.evaluate_dataset(view, predicate, execute=False, workers=2,
+                                                     cache_dir=tmp_path / 'cache', include_poc=False)
+                assert [row['case_id'] for row in report['cases']] == [row['id'] for row in dataset.cases()]
+        assert 1 <= len(threads) <= 2
+        assert all(thread.is_alive() for thread in threads)
+    assert not any(thread.is_alive() for thread in threads)
 
 
 def test_cooperative_validation_interrupts_and_does_not_retain_trust(dataset):

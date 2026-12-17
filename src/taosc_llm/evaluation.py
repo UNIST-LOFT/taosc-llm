@@ -7,8 +7,9 @@ branch equivalence nor a normal process exit is a claim of repair verification.
 from __future__ import annotations
 
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -31,7 +32,7 @@ from binradar.binradar_verifier import CONCRETE_ORACLE
 
 from binradar.native_exec import ExecutionUnavailable, sha256
 
-from .dataset import load_dataset, read_capture_bytes
+from .dataset import PreparedDataset, load_dataset, read_capture_bytes
 from .execution import execute_capture, execution_identity
 from .family import parse_candidate
 
@@ -346,10 +347,128 @@ def _cache_record(path, key):
         return None
 
 
-def _pool_descriptors(path, identity):
+class _RepresentativeIndex:
+    """Bounded session-owned records and routing hints, never verdicts."""
+
+    def __init__(self):
+        self._entries = OrderedDict()
+        self._bytes = 0
+        self._lock = Lock()
+
+    def _put(self, path, value, size):
+        with self._lock:
+            previous = self._entries.pop(path, None)
+            if previous:
+                self._bytes -= previous[1]
+            self._entries[path] = value, size
+            self._bytes += size
+            while self._bytes > 64 * 1024 * 1024:
+                self._bytes -= self._entries.popitem(last=False)[1][1]
+
+    def get(self, key):
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return entry[0]
+        return None
+
+    def record(self, path, identity):
+        found = self.get(path)
+        if found is not None:
+            # Caller-visible reports must never alias a later cache hit.
+            return deepcopy(found)
+        capture = _cache_record(path, identity)
+        if capture is not None:
+            self.remember_record(path, capture)
+        return capture
+
+    def remember_record(self, path, capture):
+        with self._lock:
+            previous = self._entries.pop(('prefix', path), None)
+            if previous is not None:
+                self._bytes -= previous[1]
+        branches = capture.get('branches')
+        size = 3072 + (8 * len(branches) if isinstance(branches, list) else 0) + len(str(capture.get('descriptor', '')))
+        self._put(path, deepcopy(capture), size)
+
+    def remember_pool(self, path, descriptors):
+        self._put(path, descriptors, 512 + sum(64 + len(d) for d in descriptors))
+
+    def remember_prefix(self, path, states):
+        # Bound retained stack/clamp/observation payload as well as entry count.
+        prefix = states[:8]
+        if not prefix or any(state.branch == 2 for state in prefix):
+            return
+        size = 512 + sum(1024 + len(s.stack) + 144 * len(s.clamps)
+                         + 80 * len(s.observation_values) for s in prefix)
+        self._put(('prefix', path), prefix, size)
+
+
+class _EvaluationSession:
+    """One search or tool session; mutable evidence stays operation-local."""
+
+    def __init__(self):
+        self._scope = ExitStack()
+        self._source = self._inventory = None
+        self._lease = Lock()
+        self._pool = None
+        self._workers = None
+        self.index = _RepresentativeIndex()
+
+    @contextmanager
+    def validation(self, dataset, *, check=None):
+        if type(dataset) is not PreparedDataset:
+            with dataset.validation(check=check) as view:
+                yield view
+            return
+        # One operation owns the writable index. Await its workers before
+        # admitting another request, without ignoring a waiting tool's deadline.
+        if check is None:
+            self._lease.acquire()
+        else:
+            while not self._lease.acquire(timeout=0.05):
+                check()
+        try:
+            if check is not None:
+                check()
+            if self._source is not dataset:
+                self._scope.close()
+                self._source = self._inventory = None
+                self.index = _RepresentativeIndex()
+                self._inventory = self._scope.enter_context(dataset.validation(check=check))
+                self._source = dataset
+            with self._inventory._operation(self) as view:
+                yield view
+        finally:
+            self._lease.release()
+
+    def executor(self, workers):
+        if self._workers != workers:
+            if self._pool is not None:
+                self._pool.shutdown()
+            self._pool = ThreadPoolExecutor(max_workers=workers)
+            self._workers = workers
+        return self._pool
+
+    def close(self):
+        with self._lease:
+            if self._pool is not None:
+                self._pool.shutdown()
+                self._pool = self._workers = None
+            self._scope.close()
+            self._source = self._inventory = None
+            self.index = _RepresentativeIndex()
+
+
+def _pool_descriptors(path, identity, index=None):
     """The durable index holds record references, never reusable verdicts."""
     try:
-        value = json.loads(path.read_text())
+        if index is not None:
+            cached = index.get(path)
+            if cached is not None:
+                return cached
+        value = json.loads(path.read_bytes())
         if (not isinstance(value, dict) or value.get('schema_version') != 1
                 or value.get('identity') != identity):
             return []
@@ -358,6 +477,8 @@ def _pool_descriptors(path, identity):
                 or any(not isinstance(item, str) or not item for item in descriptors)
                 or len(set(descriptors)) != len(descriptors)):
             return []
+        if index is not None:
+            index.remember_pool(path, descriptors)
         return descriptors
     except (OSError, ValueError, TypeError):
         return []
@@ -396,49 +517,84 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             'offline_reference': None}
     if candidate is not None and candidate.required_stack_bytes > metadata.stack_bytes:
         return {**base, 'reason': 'candidate-stack-unavailable'}
-    pool_identity = {**base_identity, 'input': case.get('input_sha256'), 'case': case['id'],
-                     'case_observation': case.get('observation'), 'source': case.get('source')}
-    identity = {**pool_identity, 'descriptor': descriptor}
-    key = _digest(identity)
-    record_path = root / (key + '.json')
-    pool_key = _digest(pool_identity)
-    pool_path = root / (pool_key + '.representatives.json')
-    # Writers serialize read/modify/publish. Readers consume atomic JSON snapshots
-    # and authenticate every used capture's full bytes/vector; a concurrent
-    # replacement can yield a miss, never a partially published trusted result.
+    concrete = case['domain'] == 'system'
+    session = getattr(dataset, '_evaluation_session', None)
+    index = session.index if session is not None else None
+    if concrete:
+        # Bind the complete host identity once, rather than serializing the
+        # artifact inventory and environment for every descriptor lookup.
+        context = _memo(dataset, 'execution-digest', None, lambda: _digest(base_identity))
+        pool_identity = {'context': context, 'input': case.get('input_sha256'), 'case': case['id'],
+                         'case_observation': case.get('observation'), 'source': case.get('source')}
+        identity = {**pool_identity, 'descriptor': descriptor}
+        record_path = root / (_digest(identity) + '.json')
+        pool_key = _digest(pool_identity)
+        pool_path = root / (pool_key + '.representatives.json')
     # Read-only callers must not create a directory or lock, even on a cold cache.
-    lock = _lock(root / (pool_key + '.lock'), operation_check=operation_check) if execute else nullcontext()
+    # A leased session owns its cache and schedules each case exactly once.
+    # Independent public evaluations still serialize competing cache writers.
+    lock = (_lock(root / (pool_key + '.lock'), operation_check=operation_check)
+            if execute and concrete and session is None else nullcontext())
+    read_record = index.record if index is not None else _cache_record
     with lock:
         if operation_check is not None:
             operation_check()
         representatives: list[str]
+        routing = None
+        deferred = False
 
-        def captures():
-            # Only exhaust the durable index on a miss. Its locked snapshot
-            # then also serves the fresh-execution append below.
-            nonlocal representatives
-            own = _cache_record(record_path, identity)
-            if own:
-                yield own, 'cache'
-            if case.get('capture'):
-                yield case['capture'], 'offline' if case['domain'] == 'function' else 'cache'
-            for capture in _external_captures(dataset, case, producer, metadata):
-                yield capture, 'cache'
-            if descriptor != 'p0':
-                neutral_identity = {**pool_identity, 'descriptor': 'p0'}
-                neutral = _cache_record(root / (_digest(neutral_identity) + '.json'), neutral_identity)
-                if neutral:
-                    yield neutral, 'cache'
-            representatives = _pool_descriptors(pool_path, pool_identity)
+        def pooled(screen):
+            nonlocal routing, deferred
+            predictions = {}
             for representative in representatives:
                 if operation_check is not None:
                     operation_check()
                 if representative in (descriptor, 'p0'):
                     continue
                 key = {**pool_identity, 'descriptor': representative}
-                capture = _cache_record(root / (_digest(key) + '.json'), key)
+                path = root / (_digest(key) + '.json')
+                routing = None
+                if index is not None and descriptor != 'p0':
+                    prefix = index.get(('prefix', path))
+                    if prefix is None:
+                        routing = path
+                    elif screen and representative != representatives[-1]:
+                        if prefix not in predictions:
+                            predicted = evaluate_cached_predicate(_descriptor(dataset, descriptor), prefix)
+                            first = next((b for b, state in zip(predicted, prefix) if b != state.branch), None)
+                            predictions[prefix] = first in (0, 1)
+                        if predictions[prefix]:
+                            deferred = True
+                            continue
+                capture = read_record(path, key)
                 if capture is not None:
                     yield capture, 'cache'
+
+        def captures():
+            # Function cases have no concrete worker or durable concrete pool.
+            nonlocal representatives
+            if not concrete:
+                if case.get('capture'):
+                    yield case['capture'], 'offline'
+                return
+            own = read_record(record_path, identity)
+            if own:
+                yield own, 'cache'
+            if case.get('capture'):
+                yield case['capture'], 'cache'
+            for capture in _external_captures(dataset, case, producer, metadata):
+                yield capture, 'cache'
+            if descriptor != 'p0':
+                neutral_identity = {**pool_identity, 'descriptor': 'p0'}
+                neutral = read_record(root / (_digest(neutral_identity) + '.json'), neutral_identity)
+                if neutral:
+                    yield neutral, 'cache'
+            representatives = _pool_descriptors(pool_path, pool_identity, index)
+            yield from pooled(screen=True)
+            if deferred:
+                # No later valid witness superseded the skipped divergences
+                # (e.g. corrupt tail). Recover the original ordered diagnostics.
+                yield from pooled(screen=False)
 
         for capture, source in captures():
             if operation_check is not None:
@@ -450,7 +606,10 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 actual = capture['branches']
                 if _vector(capture['descriptor'], snapshots, dataset=dataset) != actual:
                     raise ValueError('representative-evaluator-mismatch')
+                if routing is not None:
+                    index.remember_prefix(routing, snapshots)
                 branches = _vector(descriptor, snapshots, dataset=dataset)
+                deferred = False
                 base['offline_branches'] = branches
                 base['offline_reference'] = capture
                 divergence = next((i for i, (a, b) in enumerate(zip(branches, actual)) if a != b), None)
@@ -489,6 +648,8 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             # are diagnostic only and never become reusable branch evidence.
             _atomic(record_path, {'identity': identity, 'capture': capture,
                                   'capture_digest': _digest(capture)})
+            if index is not None:
+                index.remember_record(record_path, capture)
             base.update(source='executed', reuse='fresh', branches=capture.get('branches'),
                         outcome=capture.get('outcome'), capture=capture)
             snapshots = _validated_snapshots(dataset, capture, metadata)
@@ -500,9 +661,12 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 return {**base, 'reason': 'predicate-trap'}
             same = _same_crash(dataset, case, capture)
             if same is not None and descriptor not in representatives:
-                representatives.append(descriptor)
+                updated = [*representatives, descriptor]
                 _atomic(pool_path, {'schema_version': 1, 'identity': pool_identity,
-                                    'descriptors': representatives})
+                                    'descriptors': updated})
+                if index is not None:
+                    index.remember_pool(pool_path, updated)
+                    index.remember_prefix(record_path, snapshots)
             return {**base, 'source': 'executed', 'branches': capture['branches'],
                     'status': 'reject_same_crash' if same is True else ('not_rejected' if same is False else 'unavailable'),
                     'reason': 'same-crash' if same is True else ('observed-not-same-crash' if same is False else 'oracle-unavailable'),
@@ -547,7 +711,7 @@ def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_che
 
 def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cache_dir,
               replay_socket=None, include_poc=True, operation_check=None,
-              execution_failures=None):
+              execution_failures=None, journaled=False):
     """Evaluate one candidate inside the caller's active validation scope.
 
     ``replay_socket`` selects the trusted live host bridge for **function**
@@ -605,6 +769,8 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     root = cache_base / 'evaluation-v3' / _digest(dataset.dataset_id)
     if execute:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if getattr(dataset, '_inventory', None) is not None:
+        object.__setattr__(dataset, '_state_directory', root.resolve() / 'states')
     base_identity = _execution_context(dataset)
     if execution_failures is None:
         execution_failures = _memo(dataset, 'execution-failures', None, _ExecutionFailures)
@@ -637,21 +803,32 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
                                          socket_path=replay_socket,
                                          operation_check=operation_check)
         live = {item['case_id']: item for item in replay_result['cases']}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(evaluate, case) for case in cases]
-        try:
-            evaluated = {}
-            for future in futures:
-                item = future.result()
-                evaluated[item['case_id']] = item
-        except BaseException:
-            for future in futures:
-                future.cancel()
-            # The executor drains already-running native children under their
-            # existing caps; queued work cannot admit any further execution.
-            raise
+    if workers == 1:
+        results = [evaluate(case) for case in cases]
+    else:
+        session = getattr(dataset, '_evaluation_session', None)
+        executor = (nullcontext(session.executor(workers)) if session is not None
+                    else ThreadPoolExecutor(max_workers=workers))
+        with executor as pool:
+            # A slow native case must not idle the other workers. Bound queued
+            # work, preserve input order and drain before the view expires.
+            pending = {}
+            results = [None] * len(cases)
+            position = 0
+            try:
+                while pending or position < len(cases):
+                    while position < len(cases) and len(pending) < 2 * workers:
+                        pending[pool.submit(evaluate, cases[position])] = position
+                        position += 1
+                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        results[pending.pop(future)] = future.result()
+            except BaseException:
+                for future in pending:
+                    future.cancel()
+                wait(pending)
+                raise
     from .evidence import _project_case, summarize_quality, summarize_reports
-    results = [evaluated[case['id']] for case in cases]
     for case, item in zip(cases, results):
         if operation_check is not None:
             operation_check()
@@ -686,9 +863,12 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         result['candidate_id'] = _digest({'base': base_identity,
                                           'descriptor': descriptor,
                                           'replay': replay_result['replay']})
+    if journaled:
+        # The journal hashes the definitive report after capture relocation.
+        return result
     result_id = _digest(result)
     result['result_id'] = result_id
-    if execute:
+    if execute and getattr(dataset, '_inventory', None) is None:
         _atomic(root / (result_id + '.result.json'), result)
     return result
 
@@ -721,7 +901,7 @@ def warm_dataset(dataset, *, workers: int = 1, cache_dir: Path | None = None) ->
     """Collect neutral p0 concrete observations, including empty manifests."""
     if isinstance(dataset, (str, Path)):
         dataset = load_dataset(Path(dataset))
-    with dataset.validation() as validated:
+    with closing(_EvaluationSession()) as session, session.validation(dataset) as validated:
         return _evaluate(validated, None, 'p0',
                          case_ids=[c['id'] for c in validated.cases('system')],
                          workers=workers, execute=True, cache_dir=cache_dir)
