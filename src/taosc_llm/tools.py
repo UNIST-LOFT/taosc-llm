@@ -116,22 +116,19 @@ def _cursor(context, scope, offset):
     return token
 
 
-def _offset(context, scope, cursor):
+def _offset(context, scope, cursor, *, start=0):
     if cursor is None:
-        return 0
+        return start
     record = context._cursors.get(cursor)
     if record is None:
         raise ToolError("invalid_cursor", "cursor was not issued in this context")
-    if record[0] != canonical(scope):
-        raise ToolError("invalid_cursor", "cursor belongs to another query; repeat all query arguments unchanged "
-                        "(case_id, result_id, state_id, include_all_obs, hit_index, tail, clamp_index, stack_offset for get_case; "
-                        "domain, result_id, filters, same_as for list_cases; "
-                        "procedure_id, view, site, window, facet, address for analysis), or omit cursor to start a new query")
-    return record[1]
+    # A changed query starts its own page instead of spending a model turn on
+    # a stale continuation. Unknown/context-foreign handles still reject.
+    return record[1] if record[0] == canonical(scope) else start
 
 
 def _page(context, scope, records, cursor, *, start=0, size=STATE_PAGE_SIZE):
-    offset = _offset(context, scope, cursor) if cursor is not None else start
+    offset = _offset(context, scope, cursor, start=start)
     if offset >= len(records) and offset:
         raise ToolError("invalid_cursor", "cursor outside result")
     end = min(offset + size, len(records))
@@ -335,7 +332,8 @@ def _case_detail(context, dataset, args, *, check=None):
             raise ToolError("out_of_scope", "state is not captured for this observation")
         if args.get("cursor") is not None:
             _offset(context, state_scope, args["cursor"])
-            raise ToolError("invalid_cursor", "no state continuation")
+            if context._cursors[args["cursor"]][0] == canonical(state_scope):
+                raise ToolError("invalid_cursor", "no state continuation")
         result["note"] = ("No authenticated captured registers for this observation. Without result_id, retrieval "
                           "requires a complete neutral p0 capture in the prepared evidence or current warm cache; "
                           "original outcomes are not register captures. Read-only retrieval does not execute.")
@@ -424,7 +422,7 @@ def _case_detail(context, dataset, args, *, check=None):
     if stack_offset is not None and stack_offset >= len(stack):
         raise ToolError('invalid_arguments', 'stack_offset is outside the captured CWE-805 stack')
     stack_scope = {'kind': 'stack', **query_scope}
-    offset = _offset(context, stack_scope, args['cursor']) if 'cursor' in args else stack_offset or 0
+    offset = _offset(context, stack_scope, args.get('cursor'), start=stack_offset or 0)
     if offset >= len(stack) and offset:
         raise ToolError("invalid_cursor", "cursor outside captured stack")
     end = min(offset + _STACK_PAGE_BYTES, len(stack))

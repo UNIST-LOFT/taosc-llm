@@ -1878,13 +1878,15 @@ def test_nonrevision_evaluations_do_not_grow_referenced_checkpoint_work(
     with Journal(output, identity) as journal:
         backend = PayloadExecution(journal, limits)
         engine = SearchEngine(backend)
-        reads, payload_dependencies = [], journal._payload_dependencies
+        reads, open_file = [], Path.open
 
-        def counted_load(name, *, recovered, owned_prefix):
-            reads.append(name)
-            return payload_dependencies(name, recovered=recovered, owned_prefix=owned_prefix)
+        def counted_open(path, *args, **kwargs):
+            mode = args[0] if args else kwargs.get('mode', 'r')
+            if path.parent == output / 'payloads' and 'r' in mode:
+                reads.append(path.name)
+            return open_file(path, *args, **kwargs)
 
-        monkeypatch.setattr(journal, "_payload_dependencies", counted_load)
+        monkeypatch.setattr(Path, 'open', counted_open)
         references = []
         for index in range(evaluations):
             references.append(engine._run(((f"rax == {100 + index}",),)).reference)

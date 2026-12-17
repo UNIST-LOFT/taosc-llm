@@ -53,6 +53,7 @@ def test_defaults_capture_invocation_directory(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     args = parse_args([])
     assert args.mode == "no-llm"
+    assert not args.mount_namespace
     assert args.cwd == args.subject == tmp_path
     assert args.workdir == tmp_path / "workdir-0.1.24"
     assert output_base(args) == args.workdir / "out"

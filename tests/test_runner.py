@@ -858,7 +858,7 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
         # the real replay client, including the useful-case inventory check.
         args = next(args for name, args in reversed(contract["calls"]) if name == "setup_main")
         second = "--rea" in args
-        identity = 9 if second and contract["defect"] == "changed-corpus" else 1
+        identity = 9 if second and contract["defect"] == "changed-corpus" else 2
         case = {"domain": "function", "id": f"function:{identity}",
                 "capture": {"timeout_excluded": True, "outcome": {"outcome": "normal"}}}
         path = root / "cases.jsonl"
@@ -889,18 +889,19 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
         if module == "binradar.cli":
             assert "--generate-binradar" in args and "--replay-server" in args
             return [sys.executable, "-c", '''
-import sys
+import json, sys
 from binradar.binradar_replay import ReplayServer
 server = ReplayServer(sys.argv[1], sys.argv[2])
 try:
     server.start()
-    server.update_generation(state="ready", retained_mutations=int(sys.argv[3]))
+    server._mutation_ids = json.loads(sys.argv[3])
+    server.update_generation(state="ready", retained_mutations=len(server._mutation_ids))
     if not server.shutdown_requested.wait(20):
         raise SystemExit(1)
 finally:
     server.close()
 ''', args[args.index("--output") + 1], predicates.PredicateFamily.GENERIC_ERM.value,
-                    "0" if contract["defect"] == "count" else "1"]
+                    json.dumps(contract.get("live_ids", [2]))]
         if module == "taosc_llm.replay":
             return contract["python"](module, *args)
         assert module in ("taosc_llm.no_llm", "taosc_llm")
@@ -915,7 +916,7 @@ import os, sys, signal, time
 from pathlib import Path
 from taosc_llm import replay
 endpoint = Path(sys.argv[1])
-assert replay.status(endpoint)["retained_mutations"] == 1
+assert replay.status(endpoint)["state"] == "ready"
 Path(sys.argv[2]).mkdir()
 if sys.argv[3] == sys.argv[4]:
     raise SystemExit(1)
@@ -1107,10 +1108,13 @@ def test_selected_erm_readers_coexist_but_exclude_writers_and_lock_their_own_out
     assert main(["--workdir", str(work), "--output", str(output), "--stop-after", "observations"]) == 0
 
 
-def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, capsys, paired_contract):
+@pytest.mark.parametrize("live_ids,coverage", [([2], 1), ([2, 3], 1), ([3], 0), ([], 0)])
+def test_paired_runner_shares_live_producer_not_search_or_model_state(
+        tmp_path, capsys, paired_contract, live_ids, coverage):
     from taosc_llm.collect_results import collect_run, discover_runs
 
     c = paired_contract
+    c["live_ids"] = live_ids
     assert main(c["arguments"] + ["--run-prefix", "post-patch-paired",
                                   "--objective-stall-evaluations", "2"]) == 0
     pair = json.loads(capsys.readouterr().out)
@@ -1120,7 +1124,7 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, 
                      "taosc_llm", "taosc_llm.replay"]
     assert c["authentications"] == 2 and pair["sources"]["owns_binradar"]
     assert not Path(pair["replay_socket"]).exists() and pair["verified"] is False
-    assert pair["paired_evidence"]["retained_mutations"] == 1
+    assert pair["paired_evidence"]["retained_mutations"] == coverage
     inventory = tmp_path / "subjects.list"
     inventory.write_text(c["subject"].name + "\n")
     for mode, start in (("no-llm", 4), ("llm", 7)):
@@ -1160,7 +1164,7 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(tmp_path, 
 
 @pytest.mark.parametrize("defect,code,first,second", [
     ("no-llm", 1, "failed", "not_run"), ("llm", 1, "finished", "failed"),
-    ("changed-corpus", 1, "finished", "failed"), ("count", 1, "failed", "not_run"),
+    ("changed-corpus", 1, "finished", "failed"),
     ("lost", 1, "failed", "not_run"), ("interrupt", 143, "interrupted", "not_run"),
 ])
 def test_paired_failure_stops_without_restart_or_offline_fallback(

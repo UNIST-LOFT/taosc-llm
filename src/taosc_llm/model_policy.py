@@ -38,7 +38,7 @@ def check_model_constants(candidate, projection):
     def check(operand, value):
         if operand.startswith('o') and _numeric_slot(slots[int(operand[1:])]) and operand not in pointers:
             return
-        if _address_literal(value) or (operand in pointers and value > 4096):
+        if _address_literal(value):
             raise ValueError(f'Nonportable address-like constant for {operand or "expression"}; '
                              'use a NULL test, a supported relation or object bounds, not a layout cutoff')
 

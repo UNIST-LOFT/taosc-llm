@@ -160,7 +160,7 @@ def _resolve(payload: dict, digest: str, address: int, provider: str) -> tuple[i
 
 def prepare_analysis(root: Path, binary: Path, addresses: dict[str, int], *,
                      rea: str | None, provider: str, timeout: int = 900,
-                     query_timeout: int = 120) -> list[dict]:
+                     query_timeout: int = 120, artifact_hash: str | None = None) -> list[dict]:
     if provider not in ("ghidra", "none"):
         raise ValueError("static preparation supports ghidra or explicit none")
     if any(type(value) is not int or not 1 <= value <= 2147483 for value in (timeout, query_timeout)):
@@ -183,7 +183,8 @@ def prepare_analysis(root: Path, binary: Path, addresses: dict[str, int], *,
                         "REA_GHIDRA_STARTUP_TIMEOUT_MS": str(timeout * 1000),
                         # Leave transport/dossier time after the native decompiler's own deadline.
                         "REA_GHIDRA_DECOMPILE_TIMEOUT_SECONDS": str(max(1, query_timeout * 3 // 4))})
-    artifact_hash = sha256(binary)
+    if artifact_hash is None:
+        artifact_hash = sha256(binary)
     records: list[dict] = []
     resolutions: dict[str, tuple[dict, int | None, dict, str | None]] = {}
     observations: dict[tuple[str, int], tuple[dict, str]] = {}

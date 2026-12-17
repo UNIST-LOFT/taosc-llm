@@ -1,6 +1,7 @@
 """Settled Pi rounds, cached predicate publication and actual host evaluation feedback."""
 import asyncio
 import os
+import shutil
 import uuid
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -32,10 +33,24 @@ def write_record(path: Path, value: object, *, _evaluation: EncodedReport | None
                    memoryview(after)[1:])
 
 
-def _check_output(output: Path | None) -> None:
+def _check_output(output: Path | None, *, overwrite=False, inputs=()) -> None:
     if output is None:
+        if overwrite:
+            raise ValueError("--overwrite requires an explicit output directory")
         return
     run_dir = Path(output).resolve()
+    if overwrite:
+        for source in inputs:
+            if source is None:
+                continue
+            source = Path(getattr(source, "root", source)).resolve()
+            if source == run_dir or run_dir in source.parents:
+                raise ValueError("synthesis output must not contain its inputs")
+        if Path(output).is_symlink() or run_dir == Path(run_dir.anchor):
+            raise ValueError("cannot overwrite a symlink or filesystem root")
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+        return
     if not run_dir.exists():
         return
     # Context preparation may already have populated its private evidence cache.
@@ -387,9 +402,10 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
 
 
 def generate_manual(dataset: Path, predicate: str, *, execution_workers=1, output: Path | None = None,
-                    replay_socket: Path | None = None, cache_dir: Path | None = None) -> dict:
+                    replay_socket: Path | None = None, cache_dir: Path | None = None,
+                    overwrite: bool = False) -> dict:
     """Evaluate a host predicate, publishing only after complete trap admission."""
-    _check_output(output)
+    _check_output(output, overwrite=overwrite, inputs=(dataset, replay_socket))
     context = prepare_context(dataset, run_dir=output, workers=execution_workers,
                               replay_socket=replay_socket, cache_dir=cache_dir)
     parsed = parse_candidate(context.dataset.patch_format, predicate)
@@ -438,8 +454,9 @@ def generate_with_pi(dataset: Path, provider_file: Path, *, sdk_root=None, base_
                      model=None, execution_workers=1,
                      max_rounds=4, output: Path | None = None,
                      replay_socket: Path | None = None,
-                     cache_dir: Path | None = None, session_feedback: bool = False) -> dict:
-    _check_output(output)
+                     cache_dir: Path | None = None, session_feedback: bool = False,
+                     overwrite: bool = False) -> dict:
+    _check_output(output, overwrite=overwrite, inputs=(dataset, provider_file, sdk_root, replay_socket))
     provider = load_provider(provider_file, base_url=base_url, model=model)
     context = prepare_context(dataset, run_dir=output, workers=execution_workers,
                               replay_socket=replay_socket, cache_dir=cache_dir)

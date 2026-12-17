@@ -33,8 +33,11 @@ from binradar.native_exec import ExecutionUnavailable, sha256
 
 from ._report import finalize_report
 from .dataset import PreparedDataset, _case_rows, _copy_json, load_dataset, read_capture_bytes
-from .execution import _Workspaces, execute_capture, execution_identity
+from .execution import _Workspaces, _is_pie, _versioned_runtime, execute_capture, execution_identity
 from .family import parse_candidate
+
+
+EVALUATOR_VERSION = 1
 
 
 def _reason(error) -> str:
@@ -124,20 +127,25 @@ def _execution_context(dataset):
                 'observation': dataset.observation_binding(), 'environment': environment,
                 'family': dataset.patch_format, 'patch': dataset.manifest['patch'],
                 'oracles': dataset.manifest.get('oracles'), 'runtime': execution_identity(),
-                'evaluator': sha256(Path(__file__)),
+                'evaluator': EVALUATOR_VERSION,
                 'timeout': binradar_utils.parse_positive_timeout(
                     'BINRADAR_QEMU_EXEC_TIMEOUT', environment.get(
                         'BINRADAR_QEMU_EXEC_TIMEOUT', binradar_utils.QEMU_EXEC_TIMEOUT_DEFAULT))}
     return _memo(dataset, 'execution-context', None, read)
 
 
+def _legacy_context(base, saved):
+    """Use a matched journal's original fields to reproduce opaque v1 digests."""
+    if (saved is None or base['evaluator'] != 1
+            or _versioned_runtime(saved['runtime']) != base['runtime']):
+        return None
+    return {**base, 'runtime': saved['runtime'], 'evaluator': saved['implementation']['evaluation.py']}
+
+
 def _read_capture_metadata(dataset):
-    with dataset.artifact(dataset.binary + '.brcached').open('rb') as stream:
-        header = stream.read(20)
     return _CaptureMetadata(
         dataset.manifest['artifacts'][dataset.binary + '.brcached']['sha256'],
-        len(header) >= 18 and header[:4] == b'\x7fELF'
-        and int.from_bytes(header[16:18], 'little' if header[5] == 1 else 'big') == 3,
+        _is_pie(dataset.artifact(dataset.binary + '.brcached')),
         dataset.patch_format == 'ERM CWE-805',
         int(dataset.execution_environment().get('BRCACHE_STACK_SIZE', '0'), 0))
 
@@ -150,13 +158,17 @@ def _snapshots(dataset, capture):
 
 
 def _validated_snapshots(dataset, capture, metadata):
+    # Mutation captures use the resident tracer's separate, normalized oracle.
+    # Never infer concrete PIE capability from a neutral or legacy observation.
+    if (metadata.pie and capture.get('descriptor') != 'p0'
+            and 'outcome' in capture and 'same_crash' not in capture
+            and (type(capture.get('load_bias')) is not int or not 0 <= capture['load_bias'] < 2**64)):
+        raise ValueError('pie-load-bias-unavailable')
     # Private inventory rows have already passed the exact metadata checks.
     prepared = getattr(dataset, '_prepared_states', None)
     if prepared:
         states = prepared.get(id(capture))
         if states is not None:
-            if metadata.pie and 1 in capture['branches']:
-                raise ValueError('pie-descriptor-relocation-capability-unavailable')
             return states
     # Caller-owned captures can change: bind all their metadata, not just bytes.
     from .dataset import canonical
@@ -180,8 +192,6 @@ def _read_validated_snapshots(dataset, capture, metadata):
         raise ValueError('capture-descriptor-family-mismatch')
     if capture.get('artifact_sha256') != metadata.artifact_sha256:
         raise ValueError('capture-artifact-mismatch')
-    if 1 in capture.get('branches', []) and metadata.pie:
-        raise ValueError('pie-descriptor-relocation-capability-unavailable')
     path = Path(capture['path'])
     if not path.is_absolute():
         snapshots = dataset.snapshots(capture)
@@ -482,7 +492,8 @@ class _RepresentativeIndex:
 class _EvaluationSession:
     """One search or tool session; mutable evidence stays operation-local."""
 
-    def __init__(self):
+    def __init__(self, legacy_identity=None):
+        self.legacy_identity = legacy_identity
         self._scope = ExitStack()
         self.workspaces = _Workspaces()
         self._source = self._inventory = None
@@ -648,6 +659,21 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             own = read_record(record_path, identity)
             if own:
                 yield own, 'cache'
+            # Only a matched v1 journal can reconstruct the opaque old context
+            # digest. Do not guess a binding for orphaned cache files.
+            if session is not None and session.legacy_identity is not None:
+                def legacy_digest():
+                    old = _legacy_context(base_identity, session.legacy_identity)
+                    return _digest(old) if old is not None else None
+                old_context = _memo(dataset, 'legacy-execution-digest', None, legacy_digest)
+                if old_context is not None:
+                    old_pool = {**pool_identity, 'context': old_context}
+                    old_path = root / (_digest(old_pool) + '.representatives.json')
+                    for text in dict.fromkeys((descriptor, 'p0', *_pool_descriptors(old_path, old_pool))):
+                        key = {**old_pool, 'descriptor': text}
+                        saved = read_record(root / (_digest(key) + '.json'), key)
+                        if saved:
+                            yield saved, 'cache'
             if case.get('capture'):
                 yield case['capture'], 'cache'
             for capture in _external_captures(dataset, case, producer, metadata):

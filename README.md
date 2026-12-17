@@ -72,6 +72,14 @@ Add `--rea /path/to/rea` to include static analysis, or `--provider-env /abs/pro
 
 ---
 
+## Local research defaults
+
+- Source `.py` edits do not invalidate running searches or prepared builds; explicit compatibility versions and actual artifacts govern reuse.
+- Dataset loads check structure/required files. Audit all hashes with `taosc-llm-evaluate --dataset DATASET --verify`; use `--strict-verify` alongside evaluation for an admission audit.
+- Selector, `taosc-llm-setup`, `taosc-llm` and `taosc-llm-no-llm` accept `--overwrite` for explicit output replacement. No-LLM overwrite and `--resume` are mutually exclusive; active journals stay protected.
+- Planning uses one seed-85 pass. Direct `binradar-plan-observations --require-stability` requests paired stability checks.
+- Resident external-state audit is off unless `BINRADAR_REPLAY_STRICT_AUDIT=1`; file writes/time/randomness are not rolled back or claimed deterministic. Host FD/process protection remains.
+
 ## Experiment runner
 
 `taosc-llm-run` (`python -m taosc_llm.runner`) is the main entry point for running
@@ -127,7 +135,7 @@ uv run --project utils/taosc-llm taosc-llm-run \
 Preparation validates `observation-analysis/observation-plan.json`, then runs
 `binradar-setup --generate-binradar`. Only a completed `run.json` and matching
 `prepared/manifest.json` authorize reuse. Consumers authenticate the selection,
-exact plan (including K=0), setup/runtime sources and private copies of the
+exact plan (including K=0), setup compatibility version/runtime sources and private copies of the
 listed artifacts before generation. They never rebuild on a missing or stale
 handoff. A diagnostic-only plan or setup failure fails preparation but retains
 analysis and logs. Retry with fresh output. Do not edit a published run.

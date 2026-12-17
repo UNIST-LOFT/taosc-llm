@@ -5,7 +5,6 @@ import hashlib
 import os
 from pathlib import Path
 import re
-import shutil
 import tempfile
 
 import sbsv
@@ -16,44 +15,17 @@ from binradar import binradar_taosc_predicates as predicates
 from .analysis import prepare_analysis
 from .dataset import (PreparedDataset, _load_runtime_manifest, canonical, encode_capture_bytes,
                       load_dataset, read_json, sha256)
+from .execution import _copy_artifact
 
 
 def _copy(source: Path, root: Path, relative: str) -> dict:
-    """Copy a stable snapshot, rejecting concurrent replacement or modification."""
-    if source.is_symlink() or not source.is_file():
+    """Use a private inode (CoW where supported) and hash the frozen bytes once."""
+    if not source.is_file():
         raise ValueError(f"required regular input unavailable: {source}")
-    before = source.stat()
     destination = root / relative
     destination.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, destination)
-    shutil.copymode(source, destination)
-    after = source.stat()
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-        raise ValueError(f"input changed during preparation: {source}")
-    digest = sha256(destination)
-    if sha256(source) != digest:
-        raise ValueError(f"input changed during preparation: {source}")
-    return {"path": relative, "sha256": digest}
-
-
-def _read_capture(source: Path) -> bytes:
-    """Freeze a producer's immutable regular file without staging a raw copy."""
-    import stat
-
-    before = source.lstat()
-    if not stat.S_ISREG(before.st_mode):
-        raise ValueError(f"required regular input unavailable: {source}")
-    with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-        opened = os.fstat(stream.fileno())
-        if not os.path.samestat(before, opened):
-            raise ValueError(f"input changed during preparation: {source}")
-        raw = stream.read(before.st_size + 1)
-    after = source.lstat()
-    if (not os.path.samestat(before, after) or len(raw) != before.st_size
-            or after.st_size != before.st_size or after.st_ctime_ns != before.st_ctime_ns
-            or after.st_mtime_ns != before.st_mtime_ns):
-        raise ValueError(f"input changed during preparation: {source}")
-    return raw
+    _copy_artifact(source, destination)
+    return {"path": relative, "sha256": sha256(destination)}
 
 
 def _address(path: Path, *, allow_zero: bool = False) -> int:
@@ -66,11 +38,14 @@ def _address(path: Path, *, allow_zero: bool = False) -> int:
     return number
 
 
-def _check_map(workdir: Path, binary: str) -> None:
+def _check_map(workdir: Path, binary: str, *, artifacts: dict | None = None) -> None:
+    def digest(name: str) -> str:
+        return artifacts[name]["sha256"] if artifacts is not None else sha256(workdir / name)
+
     data = read_json(workdir / f"{binary}.brcached.e9map.json")
     if (not isinstance(data, dict) or data.get("version") != 1
-            or data.get("artifact-sha256") != sha256(workdir / f"{binary}.brcached")
-            or data.get("original-sha256") != sha256(workdir / f"{binary}.orig")):
+            or data.get("artifact-sha256") != digest(f"{binary}.brcached")
+            or data.get("original-sha256") != digest(f"{binary}.orig")):
         raise ValueError("exact E9 map artifact/original identity mismatch")
     entries = data.get("instructions")
     if not isinstance(entries, list):
@@ -132,7 +107,7 @@ def _original_cases(root: Path, run: Path, location: int) -> list[dict]:
 
 
 def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts: dict,
-                    observation: dict) -> tuple[list[dict], dict | None, int]:
+                    observation: dict, *, cwe805: bool, stack_size: int) -> tuple[list[dict], dict | None, int]:
     context_path = run / "feedback-capture" / "mutation.json"
     if not context_path.is_file():
         raise ValueError("mutation run lacks artifact-bound capture context")
@@ -155,71 +130,56 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
     artifacts["mutation-evidence.br"] = evidence_record
     evidence = root / evidence_record["path"]
     frames = list(binradar_evidence.read_binradar(evidence))
-    if not frames or any(not frame.timeout_excluded for frame in frames):
-        raise ValueError(
-            "mutation evidence lacks authenticated timeout exclusion; regenerate "
-            "the BinRadar mutation run with the current tracer and prepare a new dataset")
-    reference = binradar_baseline.read_mutation_reference(evidence)
+    if not frames:
+        raise ValueError("mutation evidence lacks a committed baseline")
+    reference = binradar_baseline.reference_from_baseline(frames[0])
     request = binradar_feedback.FeedbackExportRequest(str(workdir), str(run), binary, "", "", 0,
               lambda _: None, (), poc_memcheck_policy=binradar_verifier.MEMCHECK_POLICY)
-    pairs = binradar_feedback._committed_mutation_pairs(request, reference)
-    parser = sbsv.parser()
-    parser.add_schema(binradar_feedback._FEEDBACK_SCHEMA)
-    parser.add_schema(binradar_feedback._MUTATION_SCHEMA)
-    committed = {(frame.iteration, group.representative): group
-                 for frame in frames if not frame.external_unsupported for group in frame.groups}
+    pairs = binradar_feedback._validated_mutations(request, reference, evidence_path=evidence, frames=frames)
     cases = []
-    for snapshot, sidecar in pairs:
-        source = Path(snapshot)
-        stem = source.stem
-        metadata = _copy(Path(sidecar), root, f"captures/{stem}.sbsv")
-        with (root / metadata["path"]).open() as stream:
-            row = parser.parse_line_detached(stream.readline())
-        data = dict(row.data)
+    for (snapshot, sidecar), frame, group, data, raw, states in pairs:
         if data["patch"] != 0:
             raise ValueError("generation mutation evidence must be raw patch0")
-        iteration = data["iteration"]
-        group = committed.get((iteration, 0))
-        if group is None:
-            raise ValueError("mutation pair lost committed evidence")
         if group.branches is None:
-            (root / metadata["path"]).unlink()
             continue  # Unknown is not a complete zero-hit capture.
-        # Validate the exact bytes being frozen, not a second read of a
-        # producer path. The sidecar still names the unencoded wire file.
-        raw = _read_capture(source)
-        binradar_feedback._validate_mutation_pair(reference,
-            (snapshot, str(root / metadata["path"])), iteration, group, parser,
-            observation, capture=raw)
+        if any(state.is_CWE805 != cwe805 or len(state.stack) != stack_size for state in states):
+            raise ValueError("capture family/stack mismatch")
+        iteration = frame.iteration
+        stem = Path(snapshot).stem
+        metadata = _copy(Path(sidecar), root, f"captures/{stem}.sbsv")
         suffix, stored = encode_capture_bytes(raw)
         brch = {"path": f"captures/{stem}{suffix}", "sha256": hashlib.sha256(raw).hexdigest()}
         if suffix == ".brch.zlib":
             brch["encoding"] = "zlib"
         (root / brch["path"]).write_bytes(stored)
-        del raw, stored
-        branches = [] if data["branches"] == "none" else [int(value) for value in data["branches"].split(",")]
+        del raw, stored, states
+        branches = group.branches
         outcome = {"outcome": data["outcome"], "fault_valid": data["fault-valid"],
                    "fault_addr": data["fault-addr"], "fault_source": data["fault-source"],
                    "fault_image": data["fault-image"], "fault_offset": data["fault-image-offset"]}
         same_crash = bool(data["same-fault"]) if reference is not None else None
         capture = {**brch, "artifact_sha256": checks["artifact"], "branches": branches,
-                   "outcome": outcome, "same_crash": same_crash, "timeout_excluded": True,
+                   "outcome": outcome, "same_crash": same_crash, "timeout_excluded": frame.timeout_excluded,
                    "complete": True, "descriptor": "p0",
                    "observation": observation,
                    "sidecar": metadata, "oracle": "selected-artifact-attempt1", "patch_id": 0}
+        if frame.external_unsupported:
+            capture["external_unsupported"] = True
         cases.append({"id": f"function:{iteration}", "domain": "function", "input_path": None,
                       "input_sha256": None, "source": {"kind": "committed-mutation", "run": str(run),
                       "iteration": iteration, "patch_id": 0, "sidecar": metadata},
                       "observation": outcome, "capture": capture})
     oracle = ({"address": reference.address, "source": reference.source,
                "image": reference.image_id, "offset": reference.image_offset} if reference is not None else None)
-    return cases, oracle, sum(frame.external_unsupported for frame in frames)
+    excluded = (sum(frame.external_unsupported for frame in frames)
+                if os.environ.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1" else 0)
+    return cases, oracle, excluded
 
 
 def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_run: Path | None, *,
                     output: Path | None = None, rea: str | None = None,
                     analysis_provider: str = "ghidra", analysis_timeout: int = 900,
-                    analysis_query_timeout: int = 120) -> PreparedDataset:
+                    analysis_query_timeout: int = 120, overwrite: bool = False) -> PreparedDataset:
     if any(type(value) is not int or not 1 <= value <= 2147483
            for value in (analysis_timeout, analysis_query_timeout)):
         raise ValueError("static analysis timeouts must be 1..2147483 integer seconds")
@@ -239,9 +199,20 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
                          "regenerate the cached runtime before preparing a dataset")
     location = _address(workdir / "patch-location")
     destination = _address(workdir / "patch-destination", allow_zero=True)
-    parent = Path(output).absolute().parent if output is not None else workdir / "taosc-llm-datasets"
+    if output is not None:
+        output = Path(output).absolute()
+        destination_path = output.resolve()
+        sources = (config, workdir, concrete_run, binradar_run, workdir / "trace")
+        if (output.is_symlink() or any(source is not None and source.is_relative_to(destination_path)
+                                       for source in sources)):
+            raise ValueError("dataset output may not replace an input or its parent")
+        if output.exists() and not output.is_dir():
+            raise ValueError("dataset output must be a directory")
+        if overwrite and output.is_dir() and not (output / "manifest.json").is_file() and any(output.iterdir()):
+            raise ValueError("refusing to overwrite a non-dataset directory")
+    parent = output.parent if output is not None else workdir / "taosc-llm-datasets"
     parent.mkdir(parents=True, exist_ok=True)
-    if output is not None and Path(output).exists():
+    if output is not None and Path(output).exists() and not overwrite:
         raise FileExistsError("prepared dataset destinations are immutable; select a new revision")
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=parent) as temporary:
         root = Path(temporary)
@@ -255,10 +226,12 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         optional = ["binradar.env", "generate-binradar.env", "stack-size", "predicates", "observation-plan.json"]
         for name in required + [name for name in optional if name not in required and (workdir / name).is_file()]:
             artifacts[name] = _copy(workdir / name, root, f"workdir/{name}")
+        stack_text = env.get("BRCACHE_STACK_SIZE", "0")
         for name in ("binradar.env", "generate-concrete.env", "generate-binradar.env"):
             if name not in artifacts:
                 continue
             generation = binradar_setup.load_env(root / artifacts[name]["path"])
+            stack_text = generation.get("BRCACHE_STACK_SIZE", stack_text)
             if any(key in generation and generation[key] != env.get(key) for key in ("BINARY", "TEST_CMD", "POC_INPUT")):
                 raise ValueError(f"{name} invocation disagrees with explicit configuration")
             if "PATCH_LOC" in generation and int(generation["PATCH_LOC"], 16) != location:
@@ -271,11 +244,13 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         poc = binradar_setup.resolve_poc(config.parent, workdir, poc_input) if poc_input else None
         if poc is None:
             raise ValueError("explicit configuration must resolve a POC input")
+        if output is not None and Path(poc).resolve().is_relative_to(output.resolve()):
+            raise ValueError("dataset output may not replace the POC input")
         poc_relative = poc_input if not Path(poc_input).is_absolute() and ".." not in Path(poc_input).parts else "poc"
         if poc_relative in artifacts:
             raise ValueError("POC path collides with a required artifact")
         artifacts["poc"] = _copy(poc, root, f"workdir/{poc_relative}")
-        _check_map(root / "workdir", binary)
+        _check_map(root / "workdir", binary, artifacts=artifacts)
         with (root / "workdir" / f"{binary}.orig").open("rb") as stream:
             elf = ELFFile(stream)
             if elf.elfclass != 64 or not elf.little_endian or elf["e_machine"] != "EM_X86_64":
@@ -299,28 +274,35 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
         if patch_format == "ERM CWE-805":
             if "stack-size" not in artifacts or predicates.parse_allocator_trace(root / "workdir/trace") is None:
                 raise ValueError("CWE-805 requires complete allocator traces and stack-size")
-            stack = int((root / "workdir/stack-size").read_text().strip(), 0)
+            stack_text = (root / "workdir/stack-size").read_text().strip()
+            stack = int(stack_text, 0)
             if not 0 <= stack <= 0x100000:
                 raise ValueError("invalid CWE-805 stack-size")
         cases = _original_cases(root, concrete_run, location)
         oracle = None
         unsupported = 0
         if binradar_run is not None:
-            mutations, oracle, unsupported = _mutation_cases(root, workdir, binradar_run, binary, artifacts, observation)
+            mutations, oracle, unsupported = _mutation_cases(
+                root, root / "workdir", binradar_run, binary, artifacts, observation,
+                cwe805=patch_format == "ERM CWE-805", stack_size=int(stack_text, 0))
             cases.extend(mutations)
         case_path = root / "cases.jsonl"
+        case_digest = hashlib.sha256()
         with case_path.open("wb") as stream:
             for case in cases:
-                stream.write(canonical(case) + b"\n")
+                line = canonical(case) + b"\n"
+                stream.write(line)
+                case_digest.update(line)
         analysis = prepare_analysis(root, root / "workdir" / f"{binary}.orig",
                                     {"patch": location, "destination": destination}, rea=rea, provider=analysis_provider,
-                                    timeout=analysis_timeout, query_timeout=analysis_query_timeout)
+                                    timeout=analysis_timeout, query_timeout=analysis_query_timeout,
+                                    artifact_hash=artifacts[f"{binary}.orig"]["sha256"])
         manifest = {"schema_version": 3, "binary": binary, "patch_format": patch_format,
                     "observation": observation,
                     "patch": {"location": location, "destination": destination, "address_domain": "elf-va"},
                     "artifacts": artifacts, "sources": {"concrete_run": str(concrete_run),
                     "binradar_run": str(binradar_run) if binradar_run else None}, "analysis": analysis,
-                    "cases": {"path": "cases.jsonl", "sha256": sha256(case_path)},
+                    "cases": {"path": "cases.jsonl", "sha256": case_digest.hexdigest()},
                     "oracles": {"mutation_reference": oracle,
                                 "concrete": binradar_verifier.CONCRETE_ORACLE,
                                 "concrete_reference": concrete_reference}}
@@ -328,13 +310,25 @@ def prepare_dataset(config: Path, workdir: Path, concrete_run: Path, binradar_ru
             manifest["generation_exclusions"] = {"unsupported-external-state": unsupported}
         manifest["dataset_id"] = hashlib.sha256(canonical(manifest)).hexdigest()
         (root / "manifest.json").write_bytes(canonical(manifest) + b"\n")
-        dataset = PreparedDataset(root, manifest)
-        dataset.verify_artifacts()
+        # Validate before touching an old revision. The imported pairs already
+        # passed BRCH, family, observation and vector checks as they were read.
+        load_dataset(root)
         destination_root = Path(output).absolute() if output is not None else parent / manifest["dataset_id"]
         if destination_root.exists():
             if output is None:
                 return load_dataset(destination_root)
-            raise FileExistsError(destination_root)
-        # rename publishes the whole revision; source producer files are never changed.
-        os.rename(root, destination_root)
-    return load_dataset(destination_root)
+            if not overwrite:
+                raise FileExistsError(destination_root)
+            with tempfile.TemporaryDirectory(prefix=".previous-", dir=parent) as backup:
+                previous = Path(backup) / "dataset"
+                destination_root.rename(previous)
+                try:
+                    root.rename(destination_root)
+                except OSError:
+                    previous.rename(destination_root)
+                    raise
+        else:
+            root.rename(destination_root)
+    dataset = PreparedDataset(destination_root.resolve(), manifest)
+    object.__setattr__(dataset, "_manifest_name", "manifest.json")
+    return dataset

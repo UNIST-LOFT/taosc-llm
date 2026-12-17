@@ -208,9 +208,7 @@ def rewrite_cases(dataset, rows):
 
 
 @pytest.mark.parametrize("proof", [None, False])
-def test_old_prepared_function_evidence_rejected_before_cached_or_live_reuse(
-        dataset, run_dir, monkeypatch, proof):
-    monkeypatch.setattr(replay, "status", lambda *a, **k: pytest.fail("unproven socket access"))
+def test_old_prepared_function_evidence_preserves_timeout_provenance(dataset, proof):
     cases = dataset.cases("function")
     capture = {**cases[0]["capture"], "same_crash": True,
                "outcome": {"outcome": "crash"}}
@@ -219,8 +217,9 @@ def test_old_prepared_function_evidence_rejected_before_cached_or_live_reuse(
     else:
         capture["timeout_excluded"] = proof
     cases[0] = {**cases[0], "capture": capture}
-    with pytest.raises(ValueError, match="authenticated timeout exclusion; regenerate"):
-        rewrite_cases(dataset, cases)
+    restored = rewrite_cases(dataset, cases)
+    assert [row["id"] for row in replay.retained_cases(restored)] == ["function:2", "function:3"]
+    assert restored.case("function:2")["capture"] == capture
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "cancelled"])
@@ -228,7 +227,7 @@ def test_explicit_timeout_cannot_become_successful_function_evidence(dataset, ou
     cases = dataset.cases("function")
     cases[0] = {**cases[0], "capture": {**cases[0]["capture"],
                 "outcome": {"outcome": outcome}, "same_crash": True}}
-    with pytest.raises(ValueError, match="authenticated timeout exclusion; regenerate"):
+    with pytest.raises(ValueError, match="timeout or cancelled"):
         rewrite_cases(dataset, cases)
 
 
@@ -256,11 +255,11 @@ def test_socket_must_be_the_datasets_own_run(run_dir):
         replay.validate_dataset(dataset, other / replay.SOCKET_NAME)
 
 
-def test_retained_mutations_must_match_frozen_cases(run_dir, dataset):
+def test_legacy_retained_count_is_not_an_id_inventory(run_dir, dataset):
     server = serve(run_dir, [], mutations=1)
     try:
-        with pytest.raises(replay.ReplayError, match="retains 1 mutations"):
-            replay.validate_dataset(dataset, run_dir / replay.SOCKET_NAME)
+        _, cases, info = replay.validate_dataset(dataset, run_dir / replay.SOCKET_NAME)
+        assert info["retained_mutations"] == 1 and len(cases) == 2
     finally:
         server.close()
 
@@ -860,14 +859,39 @@ def test_zero_retained_keeps_offline_cases_and_empty_live_coverage(dataset, run_
     assert all(case["source"] == "offline" for case in result["cases"])
 
 
-@pytest.mark.parametrize("mutations", [(2, 2), (2, 4), (2,), (2, 3, 4)])
-def test_replay_requires_exact_retained_ids(dataset, run_dir, mutations):
-    server = serve(run_dir, [rows(mutations) + [done(len(mutations))]])
+def test_replay_rejects_duplicate_native_observations(dataset, run_dir):
+    server = serve(run_dir, [rows((2, 2)) + [done()]])
     try:
-        with pytest.raises(replay.ReplayError, match="mutation set"):
+        with pytest.raises(replay.ReplayError, match="duplicate mutation"):
             replay.evaluate_replay(dataset, parse_candidate("ERM generic", "1"))
     finally:
         server.close()
+
+
+@pytest.mark.parametrize("advertise", [True, False])
+@pytest.mark.parametrize("ids", [(2, 4), (2,), (2, 3, 4), (4,), ()])
+def test_live_replay_uses_only_intersection_and_keeps_missing_ids_offline(
+        dataset, run_dir, tmp_path, advertise, ids):
+    common = [item for item in ids if item in (2, 3)]
+    sent = common if advertise else ids
+    status = {"state": "ready", "generation_stop": "exhausted", "remaining_plans": 0,
+              "retained_mutations": len(ids)}
+    if advertise:
+        status["mutation_ids"] = list(ids)
+    server = serve(run_dir, [rows(sent) + [done(len(sent))]], status_value=status)
+    try:
+        result = evaluation.evaluate_dataset(dataset, "0", cache_dir=tmp_path / "cache",
+                                             replay_socket=run_dir / replay.SOCKET_NAME)
+    finally:
+        server.close()
+    assert [(case["case_id"], case["source"]) for case in result["cases"]] == [
+        (f"function:{item}", "executed" if item in common else "offline") for item in (2, 3)]
+    assert result["replay"]["mutations"] == len(common)
+    assert result["replay"]["coverage"] == ("complete" if len(common) == 2 else "partial" if common else "empty")
+    if advertise and common:
+        assert evaluate_requests(server)[0]["mutation_ids"] == common
+    elif not sent:
+        assert not evaluate_requests(server)
 
 
 def capture_row(dataset, run_dir, *, branches=(1, 1), selector=1,
@@ -958,7 +982,7 @@ def test_vector_reuse_keeps_neutral_descriptor_and_original_selector(tmp_path, r
         assert [state.patch_id for state in backend.snapshots(restored)["function:2"]] == [0, 0]
 
 
-@pytest.mark.parametrize("failure", ["mutation", "selector", "hash", "path", "symlink", "descriptor", "trap", "candidate"])
+@pytest.mark.parametrize("failure", ["mutation", "selector", "malformed-hash", "truncated", "path", "symlink", "descriptor", "trap", "candidate"])
 def test_replay_capture_identity_failures_cannot_become_success(dataset, run_dir, tmp_path, failure):
     candidate = parse_candidate("ERM generic", "rax < 0")
     row = capture_row(dataset, run_dir,
@@ -967,8 +991,11 @@ def test_replay_capture_identity_failures_cannot_become_success(dataset, run_dir
         row["capture"]["mutation"] = 3
     elif failure == "selector":
         row["capture"]["patch_id"] = 0
-    elif failure == "hash":
-        row["capture"]["sha256"] = "0" * 64
+    elif failure == "malformed-hash":
+        row["capture"]["sha256"] = "invalid"
+    elif failure == "truncated":
+        path = Path(row["capture"]["path"])
+        path.write_bytes(path.read_bytes()[:-1])
     elif failure == "path":
         outside = tmp_path / "outside.brch"
         outside.write_bytes(Path(row["capture"]["path"]).read_bytes())
@@ -984,6 +1011,22 @@ def test_replay_capture_identity_failures_cannot_become_success(dataset, run_dir
         candidate = parse_candidate("ERM generic", "rax > 0")
     with pytest.raises(replay.ReplayError):
         replay._case_result(dataset, row, candidate)
+
+
+def test_replay_uses_native_digest_but_each_file_requires_valid_framing(dataset, run_dir):
+    candidate = parse_candidate("ERM generic", "rax < 0")
+    first = capture_row(dataset, run_dir, mutation=2)
+    second = capture_row(dataset, run_dir, mutation=3)
+    for item in (first, second):
+        item["capture"]["sha256"] = "f" * 64
+    path = Path(second["capture"]["path"])
+    path.write_bytes(path.read_bytes()[:-1])
+    with dataset.validation() as view:
+        result = replay._case_result(view, first, candidate)
+        assert result["capture"]["sha256"] == "f" * 64
+        assert result["branches"] == [1, 1]
+        with pytest.raises(replay.ReplayError, match="capture authentication"):
+            replay._case_result(view, second, candidate)
 
 
 def test_replay_authenticates_frozen_artifact_before_contact(dataset, monkeypatch):

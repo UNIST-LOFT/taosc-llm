@@ -290,8 +290,13 @@ def test_owned_cache_reused_offline_and_environment_invalidates(dataset, tmp_pat
         return capture(ds, descriptor=descriptor)
     monkeypatch.setattr(evaluation, 'execute_capture', run)
     root = tmp_path / 'cache'
+    source = tmp_path / 'evaluation.py'
+    source.write_text('# before')
+    monkeypatch.setattr(evaluation, '__file__', str(source))
     first = evaluation.evaluate_dataset(dataset, 'rax != 0', cache_dir=root)
+    source.write_text('# unrelated edit')
     second = evaluation.evaluate_dataset(dataset, 'rax != 0', cache_dir=root, execute=False)
+    assert first['candidate_id'] == second['candidate_id']
     assert first['status'] == second['status'] == 'reject_same_crash'
     assert second['cases'][0]['source'] == 'cache'
     dataset.execution_environment = lambda: {'BINARY': 'harmless', 'TEST_CMD': 'different'}
@@ -732,9 +737,7 @@ def test_representative_pool_retains_every_non_descriptor_identity(dataset, tmp_
     elif change == 'runtime':
         monkeypatch.setattr(evaluation, 'execution_identity', lambda: {'qemu': 'other', 'oracle': 'qasan-main-v2'})
     else:
-        original_sha256 = evaluation.sha256
-        monkeypatch.setattr(evaluation, 'sha256', lambda path:
-                            'e' * 64 if Path(path) == Path(evaluation.__file__) else original_sha256(path))
+        monkeypatch.setattr(evaluation, 'EVALUATOR_VERSION', evaluation.EVALUATOR_VERSION + 1)
     second = evaluation.evaluate_dataset(dataset, expressions[1], execute=False, cache_dir=cache)
     assert second['status'] == 'not_rejected'
     assert second['cases'][0]['status'] == 'unavailable'
@@ -1037,3 +1040,78 @@ def test_unsupported_execution_is_not_a_timeout_memo(dataset, tmp_path, monkeypa
     assert row['reason'] == 'unsupported-external-state'
     assert row['ignored'] is True
     assert not row.get('timeout_memoized')
+
+
+@pytest.mark.parametrize('bias', [None, 0x7300000000])
+def test_pie_reuse_requires_normalized_branch_evidence(dataset, tmp_path, bias):
+    from taosc_llm.family import parse_candidate
+    binary = dataset.artifact('harmless.brcached')
+    binary.write_bytes(b'\x7fELF\x02\x01' + bytes(10) + b'\x03\x00')
+    dataset.manifest['artifacts'][binary.name]['sha256'] = sha256(binary)
+    descriptor = parse_candidate(dataset.patch_format, '1').descriptor
+    witness = capture(dataset, branches=(1,), descriptor=descriptor)
+    if bias is not None:
+        witness['load_bias'] = bias
+    dataset.rows[0]['capture'] = witness
+    row = evaluation.evaluate_dataset(dataset, '1', execute=False, cache_dir=tmp_path / 'cache')['cases'][0]
+    if bias is None:
+        assert row['status'] == 'unavailable'
+        assert row['reason'] == 'pie-load-bias-unavailable'
+    else:
+        assert row['status'] == 'reject_same_crash'
+        assert row['branches'] == [1]
+
+
+@pytest.mark.parametrize('legacy', [True, False])
+def test_prepared_reuse_ignores_python_edits_but_preserves_binary_hashes(tmp_path, monkeypatch, legacy):
+    from taosc_llm import prepared_run
+    from taosc_llm.dataset import canonical
+    from test_preparation import preparation_inputs
+
+    _, work, _ = preparation_inputs(tmp_path)
+    cached = work / 'fixture.brcached'
+    cached.chmod(0o755)
+    location = (work / 'patch-location').read_text()
+    selection = {'binary': 'fixture', 'patch_location': location, 'patch_format': 'ERM generic',
+                 'artifacts': {'orig': {'path': 'fixture.orig', 'sha256': sha256(work / 'fixture.orig')}}}
+    with (work / 'generate-binradar.env').open('a') as stream:
+        stream.write(f'PATCH_LOC={location}\nBINRADAR_GENERATE_BINRADAR=1\n'
+                     'TOTAL_PATCHES=0\nBINRADAR_PATCH_KIND=generic-erm\n')
+    plan = tmp_path / 'plan.json'
+    plan.write_bytes(canonical({'schema_version': 1, 'analysis_status': 'no_additional_separating_slot',
+                                'artifact_orig_sha256': sha256(work / 'fixture.orig'),
+                                'patch_location': location, 'slots': []}))
+    (work / 'observation-plan.json').write_bytes(plan.read_bytes())
+    binding = predicates.empty_runtime_observation()
+    source = tmp_path / 'binradar_setup.py'
+    source.write_text('# before')
+    monkeypatch.setattr(prepared_run.binradar_setup, '__file__', str(source))
+    build = prepared_run.build_identity()
+    source.write_text('# during setup')
+    root = tmp_path / 'run'
+    root.mkdir()
+    digest = prepared_run.publish(root, work, selection,
+                                  {'binding': binding, 'file_sha256': sha256(plan)}, build)
+    if legacy:
+        manifest = root / 'prepared' / 'manifest.json'
+        data = json.loads(manifest.read_text())
+        del data['build']['prepared_version']
+        data['build'].update({name + '.py': '1' * 64 for name in (
+            'binradar_setup', 'binradar_config', 'binradar_utils', 'binradar_taosc_predicates',
+            'observation_plan', 'paths')})
+        manifest.write_bytes(canonical(data) + b'\n')
+        digest = sha256(manifest)
+    (root / 'run.json').write_text(json.dumps({'engine': 'taosc-llm-run', 'status': 'finished',
+        'exit_code': 0, 'options': {'stop_after': 'preparation'}, 'patch_selection': selection,
+        'prepared_manifest_sha256': digest}))
+    source.write_text('# before resume')
+    files, actual = prepared_run.load(root, selection, plan, binding)
+    assert actual == digest
+    prepared_run.restore(root, tmp_path / 'restored', files, selection, binding)
+    with monkeypatch.context() as changed:
+        changed.setattr(prepared_run, 'PREPARED_VERSION', prepared_run.PREPARED_VERSION + 1)
+        with pytest.raises(ValueError, match='build implementation changed'):
+            prepared_run.load(root, selection, plan, binding)
+    (root / 'prepared' / cached.name).write_bytes(b'different ELF')
+    with pytest.raises(ValueError, match='checksum mismatch: fixture.brcached'):
+        prepared_run.restore(root, tmp_path / 'changed', files, selection, binding)

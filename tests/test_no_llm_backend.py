@@ -183,6 +183,7 @@ def test_compressed_warm_capture_reuses_normal_vector_and_survives_publication(t
             assert capture_cached and base_env["TAOSC_PRED"] == "p0"
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             probe = SimpleNamespace(exit_info="ok", patch_hit_cnt=2, concrete_fault_addr=None,
+                                    load_bias=0, patch_loc=int(self.patch_loc, 16),
                                     concrete_oracle=execution.verifier.CONCRETE_ORACLE)
             return probe, b"[patch] [id 0] [br 0]\n" * 2, raw
 
@@ -521,14 +522,60 @@ def test_search_cli_binds_stall_on_resume(prepared, tmp_path, monkeypatch, capfd
     assert result["limits"] == limits.to_dict()
 
 
-def test_stratified_identity_binds_atom_version_and_implementation(prepared, monkeypatch):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_source_edits_preserve_session_and_saved_evaluation(prepared, tmp_path, monkeypatch, legacy):
+    runtime = {'cache_version': execution.CACHE_VERSION, 'qemu': 'fixture', 'qasan_library': 'lib'}
+    monkeypatch.setattr(module, 'execution_identity', lambda: dict(runtime))
+    monkeypatch.setattr(evaluation, 'execution_identity', lambda: dict(runtime))
+    source = tmp_path / 'evaluation.py'
+    source.write_text('# old')
+    monkeypatch.setattr(evaluation, '__file__', str(source))
+    limits = SearchLimits(search_policy='stratified-v2')
+    directory = tmp_path / 'search'
+    def identity():
+        return module.session_identity(prepared, limits, workers=1, replay_socket=None)
+    initial = identity()
+    result = offline_result(prepared, tmp_path / 'cache')
+    if legacy:
+        for key in ('session_version', 'collector', 'evaluator'):
+            del initial[key]
+        initial['implementation'] = {'evaluation.py': '1' * 64, 'no_llm/observation_atoms.py': '2' * 64}
+        initial['atom_policy_implementation'] = '2' * 64
+        old = initial['runtime']
+        del old['cache_version']
+        old.update({name: '3' * 64 for name in ('execution', 'verifier', 'native', 'predicates')})
+        with prepared.validation() as view:
+            context = {**evaluation._execution_context(view), 'runtime': old, 'evaluator': '1' * 64}
+        result['candidate_id'] = evaluation._digest({'base': context, 'descriptor': result['descriptor']})
+    with Journal(directory, initial) as journal:
+        backend = Backend(prepared, journal, limits)
+        with prepared.validation() as view:
+            reference = journal.store(backend._preserve(result, view))
+        journal.append('baseline', {'result': reference})
+        source.write_text('# unrelated edit')
+        if not legacy:
+            assert backend.load(reference)['cases'][0]['case_id'] == 'function:2'
+    header = (directory / 'identity.json').read_bytes()
+    with Journal(directory, identity(), resume=True) as journal:
+        backend = Backend(prepared, journal, limits)
+        assert backend.baseline()['candidate_id'] == result['candidate_id']
+        assert backend.evaluations == 0
+        with pytest.raises(ValueError, match='evaluation identity mismatch'):
+            backend.load(journal.store({**result, 'candidate_id': '9' * 64}))
+    assert (directory / 'identity.json').read_bytes() == header
+    runtime['qemu'] = 'other'
+    with pytest.raises(ValueError, match='journal identity mismatch'):
+        with Journal(directory, identity(), resume=True):
+            pytest.fail('changed QASAN binary admitted')
+
+
+def test_stratified_identity_binds_atom_version(prepared, monkeypatch):
     from taosc_llm.no_llm.model import ATOM_POLICY_VERSION
 
     monkeypatch.setattr(module, "execution_identity", lambda: {"qemu": "fixture"})
     identity = module.session_identity(prepared, SearchLimits(search_policy="stratified-v2"),
                                        workers=1, replay_socket=None)
     assert identity["atom_policy_version"] == ATOM_POLICY_VERSION
-    assert identity["atom_policy_implementation"] == identity["implementation"]["no_llm/observation_atoms.py"]
     balanced = module.session_identity(prepared, SearchLimits(), workers=1, replay_socket=None)
     assert "atom_policy_version" not in balanced and "atom_policy_implementation" not in balanced
 

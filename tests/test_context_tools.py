@@ -203,7 +203,7 @@ def test_invalid_predicate_fails_before_dataset_io_but_valid_predicate_authentic
     assert set(context._evidence_ids) == before_evidence
 
 
-def test_sampled_pointer_discourages_low_address_split_without_changing_captures(tmp_path):
+def test_sampled_pointer_allows_scalar_threshold_without_changing_captures(tmp_path):
     dataset = make_dataset(tmp_path / 'dataset', concrete_run=None)
     capture = dataset.root / 'state.brch'
     raw = bytearray(capture.read_bytes())
@@ -225,7 +225,7 @@ def test_sampled_pointer_discourages_low_address_split_without_changing_captures
     example = context.projection['examples']['non_crash'][0]
     assert example['registers']['hits'][0]['registers']['rdi'] == '8835212096'
     assert 'rdi' in context.projection['address_like_operands']
-    assert query(context, 'evaluate_predicate', predicate='rdi < 4194304')['error']['code'] == 'invalid_predicate'
+    assert query(context, 'evaluate_predicate', predicate='rdi < 4194304')['ok']
     assert query(context, 'evaluate_predicate', predicate='rdi == 0')['ok']
 
 
@@ -332,7 +332,8 @@ def test_unavailable_result_capture_rejects_state_and_cursor(context):
     assert query(context, "get_case", **args, state_id=state_id)["error"]["code"] == "out_of_scope"
     assert query(context, "get_case", **args, cursor="malformed")["error"]["code"] == "invalid_cursor"
     analysis = query(context, "get_function_analysis", procedure_id="procedure:0x1000", view="decompilation")
-    assert query(context, "get_case", **args, cursor=analysis["next_cursor"])["error"]["code"] == "invalid_cursor"
+    restarted = query(context, "get_case", **args, cursor=analysis["next_cursor"])
+    assert restarted["ok"] and "states" not in restarted and "note" in restarted
 
 
 @pytest.mark.parametrize('path', ['manifest.json', 'cases.jsonl', 'patch-instructions.json',
@@ -346,11 +347,17 @@ def test_static_queries_recheck_manifest_inventory_and_plan(context, path):
     context._evaluations.close()
     artifact.write_bytes(original[:-1] + b'!')
     os.utime(artifact, ns=(before.st_atime_ns, before.st_mtime_ns))
-    for name, args in [('get_patch_context', {}), ('get_function_analysis', {
-            'procedure_id': 'procedure:0x1000', 'view': 'instructions'})]:
-        assert query(context, name, **args)['error']['code'] == 'backend_error'
+    projection = query(context, 'get_patch_context')
+    analysis = query(context, 'get_function_analysis', procedure_id='procedure:0x1000', view='instructions')
+    if path == 'patch-instructions.json':
+        # The frozen projection is not a fresh analysis read. Accessing the
+        # damaged instructions themselves must still refuse to serve them.
+        assert projection['patch_context'] == context.projection
+        assert not analysis['ok'] and 'instructions' not in analysis
+    else:
+        assert projection['error']['code'] == analysis['error']['code'] == 'backend_error'
     with pytest.raises(ValueError):
-        context.verify_artifacts()
+        context.dataset.verify_artifacts(strict_verify=True)
 
 
 def test_old_result_ids_retrieve_independent_reports_without_retaining_objects(context):
@@ -435,7 +442,7 @@ def test_analysis_pagination_and_cursor_scope(context):
     assert "".join(pages) == "\n".join("  /* é */ step_" + str(i) + "();" for i in range(500))
     wrong = query(context, "get_function_analysis", procedure_id="procedure:0x1000",
                   view="instructions", cursor=first["next_cursor"])
-    assert wrong["error"]["code"] == "invalid_cursor"
+    assert wrong["ok"] and wrong["range"]["start"] == 0
 
 
 @pytest.mark.parametrize("expression", ["", "rax &&", "rax; return 1", "rip == 0", "0xff"])
@@ -495,7 +502,7 @@ def test_model_only_annotations_and_wrappers_cannot_change_proposal(context):
 
 @pytest.mark.parametrize('expression', [
     'rdi > 140737488355328 || rdi < 8600000000', '8835212096 == rdi',
-    'rdi < (8600 * 1000000)', 'rdi - 8600000000 < 0', 'rsp == 4194304',
+    'rdi < (8600 * 1000000)', 'rdi - 8600000000 < 0',
     '0 && (rax > 274890588832)', 'rax == 140737488355327',
 ])
 def test_layout_cuts_rejected_before_model_execution_and_final(context, expression):
@@ -511,7 +518,7 @@ def test_layout_cuts_rejected_before_model_execution_and_final(context, expressi
         context.validate_proposal(proposal(context, predicate=expression))
 
 
-@pytest.mark.parametrize('expression', ['rsp == 0', 'rbp < 4096', 'rax < 4294967296',
+@pytest.mark.parametrize('expression', ['rsp == 0', 'rbp < 4096', 'rsp == 4194304', 'rax < 4294967296',
                                         'rax == max64', '(rax & 8589934592) != 0',
                                         'rsp == rax', '0 && (rax > (1 / 0))'])
 def test_portable_relations_masks_and_scalar_limits_are_not_address_cuts(context, expression):
@@ -618,11 +625,11 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
 def test_slot_portability_uses_semantics_without_banning_scalar_cuts(tmp_path, monkeypatch, cwe):
     clamps = [[(0, 0)] * 256] * 4 if cwe else None
     context = observation_context(tmp_path, monkeypatch, clamps=clamps, typed_slots=True)
-    for expression in ('valid(o58) && o58 == 4194304', 'valid(o61) && o61 < 8600000000'):
+    for expression in ('valid(o61) && o61 < 8600000000',):
         assert query(context, 'evaluate_predicate', predicate=expression)['error']['code'] == 'invalid_predicate'
         with pytest.raises(ValueError, match='address-like'):
             context.validate_proposal(proposal(context, predicate=expression))
-    for expression in ('valid(o58) && o58 != 0', 'valid(o59) && o59 >= 8600000000',
+    for expression in ('valid(o58) && o58 == 4194304', 'valid(o58) && o58 != 0', 'valid(o59) && o59 >= 8600000000',
                        'valid(o60) && o60 == 8589934592', 'valid(o61) && o61 > 724',
                        'valid(o58) && (o58 >= i->begin && o58 < i->end)' if cwe else 'o58 == rdi'):
         result = query(context, 'evaluate_predicate', predicate=expression)
@@ -691,7 +698,7 @@ def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_p
     assert query(context, 'get_function_analysis', procedure_id='procedure:0x1000', view='instructions')['ok']
     assert not opened
     assert query(context, 'get_case', case_id='function:65', include_all_obs=True)['states']['total'] == 4
-    assert not opened  # Existing full validation already covered this capture.
+    assert not opened  # The preceding evaluation already used this capture.
     for args in ({}, {'result_id': result_id}):
         context._evaluations.close()
         opened.clear()
@@ -714,11 +721,12 @@ def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_p
     assert query(context, 'get_case', case_id='function:65')['error']['code'] == 'backend_error'
     similar = query(context, 'list_cases', same_as={'case_id': 'function:65', 'features': ['domain']})
     assert similar['error']['code'] == 'backend_error'
-    # Full evaluation sessions pin their inputs. Reopening must reject the
-    # changed revision even if the first lookup requested unrelated cases.
+    # An evaluation selects the entire population, including the damaged
+    # capture. Start a new session before changing another pinned witness.
     context._evaluations.close()
     for name in ('evaluate_predicate', 'test_candidate'):
         assert query(context, name, predicate='0')['error']['code'] == 'backend_error'
+    context._evaluations.close()
     (dataset.root / 'obs-0.brch').write_bytes(b'changed witness')
     assert query(context, 'get_candidate_result', result_id=result_id)['error']['code'] == 'backend_error'
 
@@ -787,7 +795,7 @@ def test_cwe_observation_pages_bound_clamps_and_preserve_exact_hit_detail(tmp_pa
     assert more['clamps']['items'][0] == {'index': 19, 'begin': '19', 'end': '24'}
     for change in ({'clamp_index': 4}, {'state_id': a['state_id']}, {'include_all_obs': False}):
         wrong = query(context, 'get_case', **{**exact, **change}, cursor=cursor)
-        assert wrong['error']['code'] == 'invalid_cursor'
+        assert wrong['ok'] and wrong['clamps']['offset'] == change.get('clamp_index', 3)
     raw_zero = query(context, 'get_case', **args, state_id=c['state_id'], clamp_index=255)
     assert raw_zero['clamps']['items'] == [{'index': 255, 'begin': '0', 'end': '0'}]
     assert 'next_cursor' not in raw_zero['clamps']
@@ -797,9 +805,10 @@ def test_cwe_observation_pages_bound_clamps_and_preserve_exact_hit_detail(tmp_pa
     assert page['hex'] == stack[-517:-5].hex() and page['total_bytes'] == len(stack)
     tail = query(context, 'get_case', **stack_args, cursor=page['next_cursor'])['stack']
     assert tail == {'byte_offset': len(stack) - 5, 'hex': stack[-5:].hex(), 'total_bytes': len(stack)}
-    assert query(context, 'get_case', **stack_args, cursor=cursor)['error']['code'] == 'invalid_cursor'
-    assert query(context, 'get_case', **args, state_id=a['state_id'],
-                 cursor=page['next_cursor'])['error']['code'] == 'invalid_cursor'
+    restarted = query(context, 'get_case', **stack_args, cursor=cursor)
+    assert restarted['ok'] and restarted['stack']['byte_offset'] == len(stack) - 517
+    restarted = query(context, 'get_case', **args, state_id=a['state_id'], cursor=page['next_cursor'])
+    assert restarted['ok'] and restarted['stack']['byte_offset'] == 0
     for invalid in ({'clamp_index': 1}, {'stack_offset': 0}, {'state_id': a['state_id'], 'clamp_index': 256},
                     {**stack_args, 'clamp_index': 0}, {**stack_args, 'stack_offset': len(stack)}):
         assert query(context, 'get_case', **{**args, **invalid})['error']['code'] == 'invalid_arguments'
@@ -813,7 +822,8 @@ def test_full_observation_pages_preserve_i64_and_cursor_scope(tmp_path, monkeypa
     assert all(len(state['observations']) == 64 for state in states)
     assert states[0]['observations']['o63']['value'] == '9223372036854775807'
     cursor = first['states']['next_cursor']
-    assert query(context, 'get_case', case_id='function:1', cursor=cursor)['error']['code'] == 'invalid_cursor'
+    restarted = query(context, 'get_case', case_id='function:1', cursor=cursor)
+    assert restarted['ok'] and restarted['states']['offset'] == 0
     next_page = query(context, 'get_case', case_id='function:1', include_all_obs=True, cursor=cursor)
     assert next_page['ok'] and next_page['states']['items'][0]['hit_index'] == 3
     selected = query(context, 'get_case', case_id='function:1', include_all_obs=True,
@@ -839,9 +849,8 @@ def test_direct_hit_and_tail_pages_are_bounded_and_query_bound(tmp_path, monkeyp
         if 'tail' in changes:
             args.pop('hit_index')
         result = query(context, 'get_case', **args)
-        assert result['error']['code'] == 'invalid_cursor'
-        assert all(name in result['error']['message'] for name in
-                   ('case_id', 'result_id', 'state_id', 'include_all_obs', 'hit_index', 'tail'))
+        assert result['ok']
+        assert result['states']['offset'] == (1 if changes.get('tail') else changes.get('hit_index', 0))
     direct_false = query(context, 'get_case', case_id='function:0', hit_index=3, tail=False, include_all_obs=True)
     assert direct_false['ok'] and direct_false['states'] == direct['states']
     state_false = query(context, 'get_case', case_id='function:0',

@@ -10,7 +10,7 @@ import shutil
 import tempfile
 from threading import Lock, current_thread
 
-from binradar import paths, observation_plan, native_exec
+from binradar import paths, observation_plan
 from binradar import binradar_verifier as verifier
 from binradar.binradar_feedback_capture import concrete_result
 from binradar.binradar_taosc_predicates import (
@@ -143,7 +143,10 @@ class _Workspace:
         try:
             # Never unlink through a replaced parent after returning from native code.
             for path, before, _ in self.directories[:2]:
-                if not os.path.samestat(path.lstat(), before):
+                # An immediately created symlink can reuse the removed
+                # directory's inode, so device/inode equality alone is unsafe.
+                after = path.lstat()
+                if after.st_mode != before.st_mode or not os.path.samestat(after, before):
                     return False
             (self.work / '.evaluation-input').unlink()
             return True
@@ -205,7 +208,9 @@ def _runtime_environment(dataset, runner, binary: Path, original: Path) -> dict:
         if binary != original:
             runner.load_instruction_map(key)
         return observation_plan.artifact_observation_environment(
-            binary, original=original, expected_binding=dataset.observation_binding())
+            binary, original=original, expected_binding=dataset.observation_binding(),
+            known_digests={name: dataset.manifest['artifacts'][name]['sha256']
+                           for name in (binary.name, original.name)})
 
     if binary == original or not isinstance(dataset, _ValidatedDataset):
         return load()
@@ -219,6 +224,13 @@ def _runtime_environment(dataset, runner, binary: Path, original: Path) -> dict:
     (environment, runner._instruction_maps[key], runner._instruction_native_ranges[key],
      runner._instruction_entrypoints[key]) = dataset._memo('worker-runtime', None, parse)
     return environment
+
+
+def _is_pie(binary: Path) -> bool:
+    with binary.open("rb") as stream:
+        header = stream.read(18)
+    return (len(header) == 18 and header[:4] == b"\x7fELF"
+            and int.from_bytes(header[16:], "little" if header[5] == 1 else "big") == 3)
 
 
 def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=False) -> dict:
@@ -242,15 +254,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
             raise ExecutionUnavailable('cached-artifact-unavailable')
         artifact_hash = dataset.manifest['artifacts'][binary.name]['sha256']
 
-        # Native PIE repair actions work, but the host QASAN path has not
-        # established PIE hit-count/fault-address parity, even for exit(128).
-        # A neutral p0 attempt never establishes nonneutral execution capability.
-        with binary.open('rb') as stream:
-            header = stream.read(20)
-        if (len(header) >= 18 and header[:4] == b'\x7fELF'
-                and int.from_bytes(header[16:18], 'little' if header[5] == 1 else 'big') == 3
-                and descriptor != 'p0'):
-            raise ExecutionUnavailable('pie-descriptor-relocation-capability-unavailable')
+        pie = _is_pie(binary)
         input_file = work / '.evaluation-input'
         if getattr(dataset, '_inventory', None) is not None:
             # The session owns the frozen sources. A fresh inode still isolates
@@ -290,6 +294,9 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         if (execution is None or not execution.success
                 or probe is None or probe.exit_info not in ('ok', 'crash')):
             raise ExecutionUnavailable('execution-unavailable')
+        if pie and (getattr(probe, "load_bias", None) is None
+                    or probe.patch_loc != int(settings["PATCH_LOC"], 16)):
+            raise ExecutionUnavailable("pie-load-bias-unavailable")
         if original:
             return {'artifact_sha256': artifact_hash, 'outcome': concrete_result(probe),
                     'patch_hits': getattr(probe, 'patch_hit_cnt', None)}
@@ -336,6 +343,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                     os.unlink(part)
         return {'path': str(state), 'sha256': digest, 'artifact_sha256': artifact_hash,
                 'branches': branches, 'descriptor': descriptor, 'complete': complete,
+                **({"load_bias": probe.load_bias} if pie else {}),
                 'observation': binding,
                 'reason': error or ('none' if complete else 'capture-hit-mismatch'),
                 'outcome': concrete_result(probe)}
@@ -355,15 +363,23 @@ def execute_original(dataset, case: dict, directory: Path) -> dict:
     return _execute(dataset, case, 'p0', directory, original=True)
 
 
+# Bump only for incompatible parser, execution or oracle semantics.
+CACHE_VERSION = 1
+
+
 def execution_identity() -> dict:
-    """Bind cache entries to the actual host tracer and evaluator implementations."""
-    from binradar import binradar_taosc_predicates as predicates
+    """Bind the actual QASAN deployment, not mutable Python source files."""
     qemu = Path(paths.QASAN_QEMU_BIN).resolve()
     library = qemu.with_name('libqasan.so')
     return {'qemu': sha256(qemu) if qemu.is_file() else None,
             'qasan_library': sha256(library) if library.is_file() else None,
-            'predicates': sha256(Path(predicates.__file__)),
-            'verifier': sha256(Path(verifier.__file__)),
-            'execution': sha256(Path(__file__)),
-            'native': sha256(Path(native_exec.__file__)),
+            'cache_version': CACHE_VERSION,
             'environment': native_environment(), 'oracle': verifier.CONCRETE_ORACLE}
+
+
+def _versioned_runtime(saved: dict) -> dict:
+    """Translate only the four old source identity fields to their first version."""
+    sources = ('predicates', 'verifier', 'execution', 'native')
+    if 'cache_version' in saved or not all(key in saved for key in sources):
+        return saved
+    return {**{k: v for k, v in saved.items() if k not in sources}, 'cache_version': 1}

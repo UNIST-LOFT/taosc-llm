@@ -105,7 +105,11 @@ def test_missing_original_is_collected_once_and_runtime_bound(tmp_path, monkeypa
     monkeypatch.setattr(poc, 'execute_original', original)
     monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
     cache = tmp_path / 'cache'
+    source = tmp_path / 'poc.py'
+    source.write_text('# before')
+    monkeypatch.setattr(poc, '__file__', str(source))
     first = poc.poc_observation(dataset, cache_dir=cache, execute=True)
+    source.write_text('# unrelated edit')
     second = poc.poc_observation(dataset, cache_dir=cache, execute=False)
     assert first['original']['source'] == 'executed'
     assert second['original']['source'] == 'cache'
@@ -114,6 +118,28 @@ def test_missing_original_is_collected_once_and_runtime_bound(tmp_path, monkeypa
     third = poc.poc_observation(dataset, cache_dir=cache, execute=False)
     assert third['original']['outcome'] is None
     assert calls == ['system:861']
+
+
+def test_legacy_original_reuse_still_binds_runtime(tmp_path, monkeypatch):
+    dataset = prepared(tmp_path / 'dataset', matches=(861,), recorded=False)
+    cache = tmp_path / 'cache'
+    runtime = {'qemu': 'native', 'cache_version': 1}
+    monkeypatch.setattr(poc, 'execution_identity', lambda: dict(runtime))
+    monkeypatch.setattr(poc, 'execute_original', no_execution)
+    case = dataset.case('system:861')
+    root = cache / 'poc-v1' / evaluation._digest(dataset.dataset_id)
+    root.mkdir(parents=True)
+    old = {key: '3' * 64 for key in ('execution', 'predicates', 'native', 'verifier')}
+    identity = {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
+                'input': case['input_sha256'], 'family': dataset.patch_format,
+                'environment': dataset.execution_environment(),
+                'runtime': {**old, 'qemu': 'native'}, 'collector': '4' * 64}
+    record = {'artifact_sha256': dataset.manifest['artifacts']['fixture.orig']['sha256'], 'outcome': ORIGINAL}
+    (root / (evaluation._digest(identity) + '.json')).write_text(json.dumps({
+        'identity': identity, 'record': record, 'record_digest': evaluation._digest(record)}))
+    assert poc.poc_observation(dataset, cache_dir=cache, execute=False)['original']['outcome'] == ORIGINAL
+    runtime['qemu'] = 'changed'
+    assert poc.poc_observation(dataset, cache_dir=cache, execute=False)['original']['outcome'] is None
 
 
 def test_owned_original_record_tamper_cannot_forge_observation(tmp_path, monkeypatch):
@@ -134,12 +160,15 @@ def test_owned_original_record_tamper_cannot_forge_observation(tmp_path, monkeyp
 
 def test_capture_tamper_fails_closed_and_does_not_become_original_registers(tmp_path, monkeypatch):
     dataset = prepared(tmp_path / 'dataset', matches=(861,))
-    # Frozen dataset corruption is rejected before collection or cached reuse.
     (dataset.root / 'poc.brch').write_bytes(b'changed')
     monkeypatch.setattr(poc, 'execute_original', no_execution)
     monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
+    result = poc.poc_observation(dataset, cache_dir=tmp_path / 'cache', execute=False)
+    assert result['original']['outcome'] == ORIGINAL
+    assert result['neutral']['status'] == 'unavailable'
+    assert 'first_hit_registers' not in result['neutral']
     with pytest.raises(ValueError, match='hash mismatch'):
-        poc.poc_observation(dataset, cache_dir=tmp_path / 'cache', execute=False)
+        load_dataset(dataset.root, strict_verify=True)
 
 
 def test_real_failure_remains_one_concise_limitation_without_fake_example(tmp_path, monkeypatch):

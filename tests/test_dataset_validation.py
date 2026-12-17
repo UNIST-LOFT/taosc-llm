@@ -55,23 +55,17 @@ def owned_path(dataset, kind):
 
 
 @pytest.mark.parametrize("kind", ["input", "analysis", "cases", "env", "capture", "sidecar", "artifact"])
-def test_new_scope_authenticates_same_size_changes_even_with_restored_mtime(dataset, kind):
+def test_strict_verification_detects_same_size_changes_with_restored_mtime(dataset, kind):
     path = owned_path(dataset, kind)
     original = path.read_bytes()
     before = path.stat()
-    with dataset.validation() as validated:
-        assert validated.case("function:2")["capture"]["complete"] is True
-    assert original
     path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     with pytest.raises(ValueError, match="hash mismatch"):
-        with dataset.validation():
-            pytest.fail("tampered dataset admitted")
-    with pytest.raises(ValueError, match="hash mismatch"):
-        dataset.verify_artifacts()
+        load_dataset(dataset.root, strict_verify=True)
     path.write_bytes(original)
-    with dataset.validation() as restored:
-        assert restored.case("system:0")["domain"] == "system"
+    restored = load_dataset(dataset.root, strict_verify=True)
+    assert restored.case("system:0")["domain"] == "system"
 
 
 @pytest.mark.parametrize('kind', ['input', 'capture', 'sidecar', 'artifact', 'analysis', 'env', 'cases'])
@@ -101,8 +95,11 @@ def test_evaluation_session_reuses_inventory_and_reauthenticates_on_reopen(datas
         path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
         os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
         with pytest.raises(ValueError, match='hash mismatch|invalid-compressed-capture'):
-            with session.validation(dataset):
-                pytest.fail('stale evidence admitted in a new session')
+            with session.validation(dataset) as view:
+                if kind == "analysis":
+                    analysis.analysis_inventory(view)
+                else:
+                    view.case("system:0" if kind == "input" else "function:2")
         path.write_bytes(original)
         with session.validation(dataset) as restored:
             assert restored.case('system:0')['domain'] == 'system'
@@ -120,16 +117,16 @@ def test_evaluation_session_rechecks_aliases_on_dataset_switch(dataset, tmp_path
         path.rename(other)
         path.symlink_to(other)
         with pytest.raises(ValueError, match='immutable root'):
-            with session.validation(replace(dataset)):
-                pytest.fail('replaced input admitted')
+            with session.validation(replace(dataset)) as view:
+                view.case("system:0")
         path.unlink()
         other.rename(path)
         with session.validation(dataset) as view:
             assert view.case('system:0')['input_sha256'] == sha256(path)
         path.write_bytes(b'changed')
         with pytest.raises(ValueError, match='hash mismatch'):
-            with session.validation(replace(dataset)):
-                pytest.fail('stale evidence admitted after source switch')
+            with session.validation(replace(dataset)) as view:
+                view.case("system:0")
 
 
 @pytest.mark.parametrize('kind', ['input', 'capture', 'sidecar'])
@@ -149,7 +146,7 @@ def test_read_scope_authenticates_selected_payloads_only(dataset, kind):
     with pytest.raises(ValueError, match='expired'):
         view.case(other)
     with pytest.raises(ValueError, match='hash mismatch|invalid-compressed-capture'):
-        dataset.verify_artifacts()
+        dataset.verify_artifacts(strict_verify=True)
 
 
 def test_read_scope_rejects_native_execution_before_creating_worker(dataset, tmp_path):
@@ -164,27 +161,18 @@ def test_read_scope_rejects_native_execution_before_creating_worker(dataset, tmp
     assert not directory.exists()
 
 
-def test_read_view_cannot_bypass_full_validation_even_for_visited_payloads(dataset, monkeypatch):
-    from taosc_llm import evaluation
-    from taosc_llm.evaluation import evaluate_dataset, warm_dataset
-    from taosc_llm.publication import publish_candidate, validate_publication
-    monkeypatch.setattr(evaluation, '_evaluate', lambda *a, **kw: pytest.fail('unauthenticated evaluation'))
+def test_read_view_does_not_grant_cached_evidence_to_a_new_evaluation(dataset, tmp_path):
+    from taosc_llm.evaluation import evaluate_dataset
     path = owned_path(dataset, 'sidecar')
     with dataset.read_validation() as view:
         assert view.case('function:2')['capture']['complete']
         path.write_bytes(b'changed after the read')
-        # None of these operations can reuse even that case's old read cache.
+        result = evaluate_dataset(view, '0', case_ids=['function:2'], execute=False,
+                                  include_poc=False, cache_dir=tmp_path / 'cache')
+        assert result['cases'][0]['status'] == 'unavailable'
+        assert result['cases'][0]['branches'] is None
         with pytest.raises(ValueError, match='hash mismatch'):
-            view.verify_artifacts()
-        for execute in (False, True):
-            with pytest.raises(ValueError, match='hash mismatch'):
-                evaluate_dataset(view, '0', case_ids=['system:0'], execute=execute)
-        with pytest.raises(ValueError, match='hash mismatch'):
-            warm_dataset(view)
-        with pytest.raises(ValueError, match='hash mismatch'):
-            publish_candidate(view, '0', evaluation={})
-        with pytest.raises(ValueError, match='hash mismatch'):
-            validate_publication(view, {}, '0', evaluation={})
+            view.verify_artifacts(strict_verify=True)
 
 
 @pytest.mark.parametrize("kind", ["input", "analysis", "env", "capture", "sidecar", "artifact"])
@@ -195,8 +183,7 @@ def test_scope_rejects_symlink_to_identical_external_bytes(dataset, tmp_path, ki
     path.unlink()
     path.symlink_to(external)
     with pytest.raises(ValueError, match="immutable root"):
-        with dataset.validation():
-            pytest.fail("external symlink admitted")
+        dataset.verify_artifacts(strict_verify=True)
 
 
 def test_scope_rejects_parent_directory_symlink_escape(dataset, tmp_path):
@@ -207,8 +194,7 @@ def test_scope_rejects_parent_directory_symlink_escape(dataset, tmp_path):
     parent.rename(external)
     parent.symlink_to(external, target_is_directory=True)
     with pytest.raises(ValueError, match="immutable root"):
-        with dataset.validation():
-            pytest.fail("symlinked analysis directory admitted")
+        dataset.verify_artifacts(strict_verify=True)
 
 
 @pytest.mark.parametrize("kind", ["input", "analysis", "capture", "artifact"])
@@ -229,8 +215,7 @@ def test_scope_preserves_internal_parent_links_and_rechecks_them_next_operation(
     parent.unlink()
     parent.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="immutable root"):
-        with dataset.validation():
-            pytest.fail("previous operation's ancestry was trusted")
+        dataset.verify_artifacts(strict_verify=True)
 
 
 @pytest.mark.parametrize("replacement", ["directory", "ancestor", "internal-link", "canonical-target", "root"])
@@ -298,8 +283,7 @@ def test_scope_rejects_leaf_symlinks_even_to_identical_internal_bytes(dataset, k
     path.rename(inside)
     path.symlink_to(inside.name)
     with pytest.raises(ValueError, match="immutable root"):
-        with dataset.validation():
-            pytest.fail("internal leaf symlink admitted")
+        dataset.verify_artifacts(strict_verify=True)
 
 
 def test_scope_rejects_replaced_root_even_with_identical_files(dataset, tmp_path):
@@ -313,7 +297,7 @@ def test_scope_rejects_replaced_root_even_with_identical_files(dataset, tmp_path
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError])
-def test_scope_requires_accessible_proc_descriptor_paths(dataset, monkeypatch, failure):
+def test_scope_reads_selected_evidence_without_procfs(dataset, monkeypatch, failure):
     original = os.readlink
 
     def unavailable(path, *args, **kwargs):
@@ -322,9 +306,8 @@ def test_scope_requires_accessible_proc_descriptor_paths(dataset, monkeypatch, f
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "readlink", unavailable)
-    with pytest.raises(ValueError, match="requires accessible Linux /proc/self/fd"):
-        with dataset.validation():
-            pytest.fail("validation continued without kernel path authentication")
+    with dataset.validation() as view:
+        assert view.snapshots(view.case("function:2")["capture"])[0].branch == 0
 
 
 @pytest.mark.parametrize("error_exit", [False, True])
@@ -440,6 +423,26 @@ def test_independent_thread_scopes_do_not_share_lifetime_or_mutable_data(dataset
             task.result()
 
 
+def test_light_load_skips_payloads_but_strict_scan_and_selected_reads_detect_damage(dataset):
+    path = owned_path(dataset, 'capture')
+    path.write_bytes(path.read_bytes()[:-1])
+    loaded = load_dataset(dataset.root)
+    with loaded.validation() as view:
+        assert view.case('system:0')['domain'] == 'system'
+        with pytest.raises(ValueError, match='hash mismatch'):
+            view.case('function:2')
+    with pytest.raises(ValueError, match='hash mismatch'):
+        load_dataset(dataset.root, strict_verify=True)
+
+
+def test_matching_digest_does_not_waive_brch_length_check(dataset):
+    capture = dataset.case('function:2')['capture']
+    path = dataset.root / capture['path']
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match='partial cached state payload'):
+        dataset.snapshots({**capture, 'sha256': sha256(path)})
+
+
 def test_load_returns_independently_authenticating_unscoped_dataset(dataset):
     loaded = load_dataset(dataset.root)
     capture = loaded.case("function:2")["capture"]
@@ -450,8 +453,8 @@ def test_load_returns_independently_authenticating_unscoped_dataset(dataset):
     with pytest.raises(ValueError, match="hash mismatch"):
         loaded.snapshots(capture)
     with pytest.raises(ValueError, match="hash mismatch"):
-        with loaded.validation():
-            pytest.fail("loaded dataset retained trust")
+        with loaded.validation() as view:
+            view.case("function:2")
 
 
 def test_owned_capture_storage_preserves_raw_compatibility_and_size_limit(tmp_path, monkeypatch):

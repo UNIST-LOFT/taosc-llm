@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
 
-from binradar import binradar_config, binradar_setup, binradar_utils, observation_plan, paths
+from binradar import binradar_setup, observation_plan, paths
 from binradar import binradar_taosc_predicates as predicates
 
 from .dataset import _load_runtime_manifest, bound_path, canonical, read_json, sha256
@@ -19,12 +19,21 @@ def selection_inputs(selection: dict) -> dict[str, str]:
             if Path(item["path"]).parts[0] not in ("out", "trials", "concrete")}
 
 
-def build_identity() -> dict[str, str]:
-    """Pin build logic and embedded runtime sources, without launching build tools on import."""
-    modules = (binradar_setup, binradar_config, binradar_utils, predicates, observation_plan, paths)
-    sources = [Path(module.__file__) for module in modules]
-    sources.extend((paths.BRPATCH_SOURCE, paths.BRPATCH_CACHED_SOURCE, paths.BR_OBSERVATION_SOURCE))
-    return {path.name: sha256(path) for path in sources}
+PREPARED_VERSION = 1
+
+
+def build_identity() -> dict:
+    """Bind embedded runtime inputs and the compatibility of the prepared layout."""
+    sources = (paths.BRPATCH_SOURCE, paths.BRPATCH_CACHED_SOURCE, paths.BR_OBSERVATION_SOURCE)
+    return {'prepared_version': PREPARED_VERSION, **{path.name: sha256(path) for path in sources}}
+
+
+def _versioned_build(build):
+    legacy = {'binradar_setup.py', 'binradar_config.py', 'binradar_utils.py',
+              'binradar_taosc_predicates.py', 'observation_plan.py', 'paths.py'}
+    if not isinstance(build, dict) or 'prepared_version' in build or not legacy.issubset(build):
+        return build
+    return {'prepared_version': 1, **{k: v for k, v in build.items() if k not in legacy}}
 
 
 def _inventory(selection: dict, plan_sha256: str) -> dict[str, str | None]:
@@ -39,7 +48,7 @@ def _inventory(selection: dict, plan_sha256: str) -> dict[str, str | None]:
     return files
 
 
-def _validate_runtime(workdir: Path, selection: dict, binding: dict) -> None:
+def _validate_runtime(workdir: Path, selection: dict, binding: dict, files: dict) -> None:
     binary = selection["binary"]
     cached = workdir / (binary + ".brcached")
     family = predicates.PATCH_FORMAT_TO_FAMILY[selection["patch_format"]]
@@ -52,8 +61,9 @@ def _validate_runtime(workdir: Path, selection: dict, binding: dict) -> None:
     runtime = _load_runtime_manifest(workdir / predicates.RUNTIME_MANIFEST_NAME, family)
     if runtime.predicates or runtime.observation != binding:
         raise ValueError("prepared runtime is not neutral or does not bind the observation plan")
-    _check_map(workdir, binary)
-    observation_plan.artifact_observation_environment(cached, expected_binding=binding)
+    _check_map(workdir, binary, artifacts={name: {"sha256": files[name]}
+                                           for name in (cached.name, binary + ".orig")})
+    observation_plan.artifact_observation_environment(cached, expected_binding=binding, known_digests=files)
 
 
 def _regular(root: Path, name: str) -> Path:
@@ -78,7 +88,7 @@ def publish(root: Path, workdir: Path, selection: dict, plan: dict, build: dict)
         if expected is not None and digest != expected:
             raise ValueError(f"setup changed authenticated input: {name}")
         files[name] = digest
-    _validate_runtime(workdir, selection, plan["binding"])
+    _validate_runtime(workdir, selection, plan["binding"], files)
     manifest = _identity(selection, plan["binding"], build)
     payload = canonical({**manifest, "files": files}) + b"\n"
     with TemporaryDirectory(dir=root, prefix=".prepared-") as directory:
@@ -112,6 +122,7 @@ def load(root: Path, selection: dict, plan: Path, binding: dict) -> tuple[dict, 
             or hashlib.sha256(canonical(manifest) + b"\n").hexdigest() != digest):
         raise ValueError("invalid prepared manifest")
     files = manifest.pop("files")
+    manifest["build"] = _versioned_build(manifest.get("build"))
     if manifest != _identity(selection, binding, build_identity()):
         raise ValueError("prepared selection, observation binding or build implementation changed; prepare a fresh run")
     expected = _inventory(selection, sha256(plan))
@@ -130,4 +141,4 @@ def restore(root: Path, private: Path, files: dict, selection: dict, binding: di
         shutil.copy(source, destination)
         if sha256(destination) != digest:
             raise ValueError(f"prepared file checksum mismatch: {name}")
-    _validate_runtime(private, selection, binding)
+    _validate_runtime(private, selection, binding, files)

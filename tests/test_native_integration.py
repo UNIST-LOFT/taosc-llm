@@ -325,7 +325,8 @@ def test_real_fixed_and_selected_traps_follow_original(tmp_path, predicate, link
                              descriptor=result['descriptor'])
 
 
-def test_real_cached_zero_runs_through_execution_worker(tmp_path):
+@pytest.mark.parametrize('link_mode', ['-no-pie', '-pie'])
+def test_real_cached_zero_runs_through_execution_worker(tmp_path, link_mode):
     from binradar import binradar_utils
     from binradar.native_exec import sha256
     from taosc_llm.execution import execute_capture
@@ -339,7 +340,7 @@ def test_real_cached_zero_runs_through_execution_worker(tmp_path):
     source = tmp_path / 'fixture.S'
     source.write_text(ASSEMBLY)
     original = workdir / 'fixture.orig'
-    subprocess.run([gcc, '-no-pie', str(source), '-o', str(original)],
+    subprocess.run([gcc, link_mode, str(source), '-o', str(original)],
                    capture_output=True, timeout=30, check=True)
     location = symbol_addresses(original)['patch_site']
     (workdir / 'patch-location').write_text(f'{location:x}\n')

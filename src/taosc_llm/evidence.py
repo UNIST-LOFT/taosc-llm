@@ -37,7 +37,7 @@ def poc_log(dataset, *, limit=POC_LOG_BYTES):
         'source_truncated': False, 'text': ''}
     if record is None:
         return result
-    path = dataset.artifact('trace/qasan.log')
+    path = dataset._verify(record)
     with path.open('rb') as stream:
         raw = stream.read(limit + 1)
     clipped = len(raw) > limit

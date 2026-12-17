@@ -107,6 +107,16 @@ def test_publication_rejects_unbound_partial_or_trapped_evidence(tmp_path, chang
         publication.publish_candidate(dataset, 'rax < 0', evaluation=evaluation)
 
 
+def test_publication_uses_selected_evaluation_without_reopening_case_payloads(tmp_path):
+    dataset = make_dataset(tmp_path / 'dataset')
+    evaluation = evaluated(dataset, 'rax < 0')
+    (dataset.root / 'state.brch').unlink()
+    record = publication.publish_candidate(dataset, 'rax < 0', evaluation=evaluation)
+    publication.validate_publication(dataset, record, 'rax < 0', evaluation=evaluation)
+    with pytest.raises(FileNotFoundError):
+        dataset.verify_artifacts(strict_verify=True)
+
+
 def test_resume_rechecks_trap_evidence_not_only_saved_publication(tmp_path):
     dataset = make_dataset(tmp_path / 'dataset')
     evaluation = evaluated(dataset, 'rax < 0')

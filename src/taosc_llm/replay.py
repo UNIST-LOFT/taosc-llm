@@ -13,7 +13,6 @@ mutation snapshot.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import select
@@ -67,7 +66,13 @@ def validate_status(value: dict) -> dict:
     if not isinstance(value, dict):
         raise ReplayError("replay status is not an object")
     _reject_extra(value, {"state", "generation_stop", "remaining_plans",
-                          "retained_mutations"}, "replay status")
+                          "retained_mutations", "mutation_ids"}, "replay status")
+    if "mutation_ids" in value:
+        ids = value["mutation_ids"]
+        if (not isinstance(ids, list)
+                or any(type(item) is not int or not 0 < item <= 0xffffffff for item in ids)
+                or len(set(ids)) != len(ids)):
+            raise ReplayError("replay status has invalid mutation_ids")
     if value.get("state") not in STATES:
         raise ReplayError(f"replay status has unknown state {value.get('state')!r}")
     stop = value.get("generation_stop")
@@ -236,11 +241,9 @@ def dataset_socket(dataset) -> Path:
 def retained_cases(dataset) -> list[dict]:
     """Select the native committed-useful subset without losing offline evidence.
 
-    Import requires the canonical frame's CRC-covered timeout-exclusion proof;
-    old committed crash captures alone cannot distinguish timeout salvage.
-    Native application failures, patch-zero site misses and all timeout attempts
-    are discarded before commit. Of the remaining cases, only normal exits and
-    authenticated target crashes have retained plans; other crashes stay offline.
+    Only normal exits and authenticated target crashes can have live plans.
+    Actual timeouts and cancellations never qualify; historical frames need
+    not advertise the newer producer exclusion policy.
     """
     from .dataset import _copy_json
     return [_copy_json(row) for row in _retained_cases(dataset)]
@@ -254,11 +257,6 @@ def _retained_cases(dataset):
 def _select_retained(dataset):
     from .dataset import _case_rows
     cases = _case_rows(dataset, 'function')
-    if any((case.get("capture") or {}).get("timeout_excluded") is not True
-           for case in cases):
-        raise ReplayError(
-            "function evidence lacks authenticated timeout exclusion; regenerate "
-            "the BinRadar mutation run and prepare a new dataset")
     return [case for case in cases
             if (case.get("capture") or {}).get("outcome", {}).get("outcome") == "normal"
             or ((case.get("capture") or {}).get("outcome", {}).get("outcome") == "crash"
@@ -289,10 +287,11 @@ def _validate_dataset(dataset, socket_path, *, operation_check):
         raise ReplayError(
             f"replay server is not ready (state={info['state']}); wait for "
             "generation to finish")
-    if info["retained_mutations"] != len(cases):
-        raise ReplayError(
-            f"replay server retains {info['retained_mutations']} mutations but "
-            f"the dataset froze {len(cases)} useful function cases")
+    if "mutation_ids" in info:
+        retained = set(info["mutation_ids"])
+        cases = [case for case in cases if int(case["id"].split(":", 1)[1]) in retained]
+    elif not info["retained_mutations"]:
+        cases = []
     return actual, cases, info
 
 
@@ -384,19 +383,20 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
         if not path.is_absolute() or root.parent != run or \
                 not path.resolve(strict=True).is_relative_to(root):
             raise ReplayError("replay capture is outside the frozen run replay directory")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
+        # The trusted native writer supplied the digest. Parse each physical
+        # representative, even if another path advertised the same digest.
+        def read():
+            info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 64 * 1024 * 1024:
                 raise ReplayError("replay capture has invalid type or size")
-            payload = stream.read(64 * 1024 * 1024 + 1)
-        if len(payload) != info.st_size or hashlib.sha256(payload).hexdigest() != digest:
-            raise ReplayError("replay capture hash mismatch")
-        # Preserve the native-owned path/type/size/hash checks above, then
-        # share these already authenticated bytes and the native parse with
-        # validation, evidence projection and journal preservation.
+            with path.open("rb") as stream:
+                payload = stream.read(info.st_size + 1)
+            if len(payload) != info.st_size:
+                raise ReplayError("replay capture length mismatch")
+            return payload
+
         cache_key = (str(path), digest)
-        _memo(dataset, 'record-bytes', cache_key, lambda: payload)
+        payload = _memo(dataset, 'record-bytes', cache_key, read)
         def parse():
             binding = dataset.observation_binding()
             states, error = parse_cached_snapshots(
@@ -405,7 +405,7 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
             if error:
                 raise ValueError(error)
             return tuple(states)
-        snapshots = _memo(dataset, 'parsed-brch', digest, parse)
+        snapshots = _memo(dataset, 'parsed-brch', cache_key, parse)
         branches = [state.branch for state in snapshots]
         if not branches or any(branch not in (0, 1) for branch in branches):
             raise ValueError("replay-capture-incomplete-or-trapped")
@@ -427,7 +427,9 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
 
 
 def _case_result(dataset, row: dict, candidate) -> dict:
-    capture = _capture(dataset, row, candidate)
+    from .dataset import _inspection
+    with _inspection(dataset) as view:
+        capture = _capture(view, row, candidate)
     mutation = row["mutation"]
     outcome = row["outcome"]
     if outcome == "unavailable" and row["reason"] == "predicate-trap":
@@ -460,10 +462,12 @@ def _case_result(dataset, row: dict, candidate) -> dict:
 
 def _exchange(path: Path, source_predicate: str, *,
               admission_timeout: float, response_timeout: float,
-              operation_check=None) -> list[dict]:
+              operation_check=None, mutation_ids=None) -> list[dict]:
     deadline = time.monotonic() + admission_timeout
     request = {"op": "evaluate",
                "patches": [{"id": 1, "predicate": source_predicate}]}
+    if mutation_ids is not None:
+        request["mutation_ids"] = mutation_ids
     while True:
         # ``busy`` is an admission-time refusal: no child ran and nothing was
         # streamed.  Another host evaluation (for example a debugging
@@ -503,7 +507,7 @@ def _evaluate_replay(dataset, candidate, *, socket_path, admission_timeout,
     validate_predicate_observations(candidate.parsed, dataset.observation_binding()["count"])
     if candidate.family != PATCH_FORMAT_TO_FAMILY[dataset.patch_format]:
         raise ReplayError("replay candidate family mismatch")
-    path, cases, _info = _validate_dataset(
+    path, cases, info = _validate_dataset(
         dataset, dataset_socket(dataset) if socket_path is None else socket_path,
         operation_check=operation_check)
     if not cases:
@@ -516,6 +520,8 @@ def _evaluate_replay(dataset, candidate, *, socket_path, admission_timeout,
                        "mutations": 0, "unavailable": 0, "ignored": 0},
         }
     objects = _exchange(path, candidate.source_predicate,
+                        mutation_ids=([int(case["id"].split(":", 1)[1]) for case in cases]
+                                      if "mutation_ids" in info else None),
                         admission_timeout=admission_timeout,
                         response_timeout=response_timeout,
                         operation_check=operation_check)
@@ -541,36 +547,44 @@ def _evaluate_replay(dataset, candidate, *, socket_path, admission_timeout,
         rows.append(_validate_row(value))
     if terminal is None:
         raise ReplayError("replay server closed the batch without a terminal row")
-    expected = {int(case["id"].split(":", 1)[1]) for case in cases}
-    observed = [row["mutation"] for row in rows]
-    if len(observed) != len(cases) or set(observed) != expected:
-        raise ReplayError("replay mutation set does not match the frozen dataset")
     if terminal["cases"] != len(rows) or terminal["patches"] != 1 or \
-            terminal["mutations"] != len(cases) or \
             terminal["unavailable"] != sum(row["outcome"] == "unavailable" for row in rows) or \
             terminal["ignored"] != sum(row["outcome"] == "ignored" for row in rows):
         raise ReplayError("replay terminal counts disagree with streamed cases")
     by_mutation = {row["mutation"]: row for row in rows}
+    if len(by_mutation) != len(rows):
+        raise ReplayError("duplicate mutation in replay batch")
+    # Older peers stream their whole list. Keep native count conservation
+    # separate from the dataset intersection. Missing cases stay offline.
     results = []
+    ignored = unavailable = 0
     for case in cases:
         if operation_check is not None:
             operation_check()
-        results.append(_case_result(dataset, by_mutation[int(case["id"].split(":", 1)[1])], candidate))
+        row = by_mutation.get(int(case["id"].split(":", 1)[1]))
+        if row is None or row.get("reason") == "unknown-mutation":
+            continue
+        results.append(_case_result(dataset, row, candidate))
+        unavailable += row["outcome"] == "unavailable"
+        ignored += row["outcome"] == "ignored"
     counts = {status: sum(item["status"] == status for item in results)
               for status in ("reject_same_crash", "reject_predicate_trap",
                              "not_rejected", "unavailable")}
     status = ("reject_predicate_trap" if counts["reject_predicate_trap"] else
-              "reject_same_crash" if counts["reject_same_crash"] else "not_rejected")
+              "reject_same_crash" if counts["reject_same_crash"] else
+              "not_rejected" if results else "unavailable")
     return {
         "cases": results,
         "status": status,
         "summary": {"total": len(results), **counts},
         "replay": {
             "socket": str(path),
-            "coverage": terminal["coverage"],
-            "mutations": terminal["mutations"],
-            "unavailable": terminal["unavailable"],
-            "ignored": terminal["ignored"],
+            "coverage": ("empty" if not results else
+                         "partial" if ignored or unavailable or len(results) < len(_retained_cases(dataset))
+                         else "complete"),
+            "mutations": len(results),
+            "unavailable": unavailable,
+            "ignored": ignored,
         },
     }
 

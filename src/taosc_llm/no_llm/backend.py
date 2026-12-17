@@ -8,31 +8,45 @@ import time
 
 from .. import evaluation
 from .._report import encode_report
-from ..dataset import PreparedDataset, _case_rows, _copy_json, canonical, sha256
-from ..execution import execution_identity
+from ..dataset import PreparedDataset, _case_rows, _copy_json, canonical
+from ..execution import _versioned_runtime, execution_identity
 from ..family import parse_candidate
+from ..poc import COLLECTOR_VERSION
 from .model import ATOM_POLICY_VERSION, SearchLimits, SearchStopped
+
+
+SESSION_VERSION = 1
 
 
 def session_identity(dataset: PreparedDataset, limits: SearchLimits, *, workers: int,
                      replay_socket: Path | None) -> dict:
     dataset.verify_artifacts()
-    sources = Path(__file__).parent
-    implementation = sorted(sources.glob("*.py")) + [sources.parent / name for name in (
-        "_report.py", "dataset.py", "evaluation.py", "evidence.py", "family.py", "poc.py", "replay.py",
-        "publication.py", "native.py", "collection_metrics.py")]
     return {"schema_version": 1, "engine": "taosc-llm-no-llm",
             "final_admission_policy": "reject-known-predicate-traps-v1",
             "capture_protocol": "BRCHv3-schema3-observation-strict-trap",
-            **({"atom_policy_version": ATOM_POLICY_VERSION,
-                "atom_policy_implementation": sha256(sources / "observation_atoms.py")}
+            **({"atom_policy_version": ATOM_POLICY_VERSION}
                if limits.search_policy == "stratified-v2" else {}),
             "dataset_id": dataset.dataset_id, "manifest": dataset.manifest,
             "environment": dataset.execution_environment(), "runtime": execution_identity(),
-            "implementation": {str(path.relative_to(sources.parent)): sha256(path)
-                               for path in implementation},
+            "session_version": SESSION_VERSION, "evaluator": evaluation.EVALUATOR_VERSION,
+            "collector": COLLECTOR_VERSION,
             "limits": limits.to_dict(), "workers": workers,
             "replay_socket": str(Path(replay_socket).absolute()) if replay_socket is not None else None}
+
+
+def _versioned_session(saved):
+    """Map the source-bound v1 header without changing the on-disk chain."""
+    sources = saved.get('implementation')
+    if (saved.get('engine') != 'taosc-llm-no-llm' or not isinstance(sources, dict)
+            or 'evaluation.py' not in sources or not all(key.endswith('.py') for key in sources)
+            or not isinstance(saved.get('runtime'), dict)
+            or any(key in saved for key in ('session_version', 'collector', 'evaluator'))):
+        return saved
+    current = saved.copy()
+    del current['implementation']
+    current.pop('atom_policy_implementation', None)
+    current.update(session_version=1, evaluator=1, collector=1, runtime=_versioned_runtime(saved['runtime']))
+    return current
 
 
 class Backend:
@@ -52,7 +66,7 @@ class Backend:
         self.population = None
         self._restoring = False
         self._operation_dataset = None
-        self._session = evaluation._EvaluationSession()
+        self._session = evaluation._EvaluationSession(journal.legacy_identity)
         self._operation_results = {}
         self._operation_loads = {}
         # This writer never replaces journal payloads. Retain paths, not bytes.
@@ -248,8 +262,11 @@ class Backend:
         identity = {"base": evaluation._execution_context(dataset), "descriptor": descriptor}
         if "replay" in result:
             identity["replay"] = result["replay"]
-        if (result.get("candidate_id") != evaluation._digest(identity)
-                or result["dataset_id"] != dataset.dataset_id
+        if result.get('candidate_id') != evaluation._digest(identity):
+            legacy = evaluation._legacy_context(identity['base'], self.journal.legacy_identity)
+            if legacy is None or result.get('candidate_id') != evaluation._digest({**identity, 'base': legacy}):
+                raise ValueError('journal evaluation identity mismatch')
+        if (result["dataset_id"] != dataset.dataset_id
                 or result.get("observation") != dataset.observation_binding()
                 or (descriptor == "p0" and result["predicate"] is not None)
                 or (descriptor != "p0" and parse_candidate(dataset.patch_format, result["predicate"],

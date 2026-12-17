@@ -3,7 +3,7 @@ import hashlib
 import json
 import multiprocessing
 import os
-import stat
+from pathlib import Path
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -67,24 +67,19 @@ def test_resume_preserves_all_old_bytes_and_payload_identity(tmp_path):
         assert second["seq"] == 2
     assert len(segments(directory)) == 2
     assert all((directory / name).read_bytes() == data for name, data in old.items())
-    for path in directory.rglob("*"):
-        assert not stat.S_IMODE(path.stat().st_mode) & 0o077
-    assert stat.S_IMODE((directory / reference["path"]).stat().st_mode) == 0o400
     with Journal(directory, IDENTITY, resume=True) as journal:
         assert journal.events == [first, second]
     assert len(segments(directory)) == 3
 
 
-@pytest.mark.parametrize("field", ["atom_policy_version", "atom_policy_implementation"])
-def test_resume_rejects_changed_observation_atom_policy_without_rewriting(tmp_path, field):
+def test_resume_rejects_changed_observation_atom_policy_without_rewriting(tmp_path):
     directory = tmp_path / "search"
-    identity = {**IDENTITY, "atom_policy_version": "stratified-v2-1",
-                "atom_policy_implementation": "a" * 64}
+    identity = {**IDENTITY, "atom_policy_version": "stratified-v2-1"}
     with Journal(directory, identity) as journal:
         journal.append("checkpoint", {"revision": 1})
     old = snapshot(directory)
     with pytest.raises(JournalError, match="atom policy changed; start a fresh output"):
-        with Journal(directory, {**identity, field: "changed"}, resume=True):
+        with Journal(directory, {**identity, "atom_policy_version": "changed"}, resume=True):
             pytest.fail("changed atom semantics must not resume")
     assert snapshot(directory) == old
 
@@ -197,7 +192,6 @@ def test_completed_corruption_is_rejected_without_mutation(tmp_path, corruption)
     failed = Journal(directory, IDENTITY, resume=True)
     with pytest.raises(JournalError):
         failed.__enter__()
-    assert failed._fds == []
     assert snapshot(directory) == old
 
 
@@ -244,7 +238,7 @@ def test_single_writer_lock_rejects_process_and_same_process_contenders(tmp_path
         with pytest.raises(JournalError, match="active writer"):
             with Journal(directory, IDENTITY, resume=True):
                 pass
-        with pytest.raises(FileExistsError):
+        with pytest.raises(JournalError, match="active writer"):
             with Journal(directory, IDENTITY):
                 pass
         context = multiprocessing.get_context("fork")
@@ -281,7 +275,7 @@ def test_shared_writer_cannot_append_from_another_thread(tmp_path):
         assert len(journal.events) == 1
 
 
-def test_binary_payload_is_durable_content_addressed_and_immutable(tmp_path):
+def test_binary_payload_is_content_addressed_and_recoverable(tmp_path):
     directory = tmp_path / "search"
     data = b"\x00\xffBRCH\n\x80"
     with Journal(directory, IDENTITY) as journal:
@@ -391,115 +385,6 @@ def test_compressed_dependency_graph_validates_json_before_memoization(tmp_path,
         assert not journal.events
 
 
-def test_payload_publication_never_overwrites_a_racing_file(tmp_path, monkeypatch):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        real_publish = module._publish
-        victim = None
-
-        def race(parent, temporary, name):
-            nonlocal victim
-            victim = directory / "payloads" / name
-            victim.write_bytes(b"racing-file")
-            victim.chmod(0o400)
-            real_publish(parent, temporary, name)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(module, "_publish", race)
-            with pytest.raises(JournalError, match="checksum"):
-                journal.store({"value": 1})
-        assert victim.read_bytes() == b"racing-file"
-        assert not list((directory / "payloads").glob(".pending-*"))
-
-
-def race_payload(monkeypatch, path, data):
-    real_publish = module._publish
-
-    def race(parent, temporary, name):
-        assert name == path.name
-        path.write_bytes(data)
-        path.chmod(0o400)
-        real_publish(parent, temporary, name)
-
-    monkeypatch.setattr(module, "_publish", race)
-
-
-@pytest.mark.parametrize("suffix", [".json.zlib", ".brch.zlib"])
-def test_publication_race_keeps_and_authenticates_winning_encoding(tmp_path, monkeypatch, suffix):
-    directory = tmp_path / "search"
-    report = {"diagnostic": "x" * 65536}
-    raw = canonical(report) if suffix == ".json.zlib" else b"vector" * 2048
-    digest = hashlib.sha256(raw).hexdigest()
-    path = directory / "payloads" / (digest + suffix)
-    winner = zlib.compress(raw, level=9)
-
-    def store(journal):
-        if suffix == ".json.zlib":
-            return journal.store(report, compress=True)
-        return journal.store_bytes(raw, suffix=".brch")
-
-    with Journal(directory, IDENTITY) as journal:
-        syncs = []
-        real_sync = module.os.fsync
-
-        def sync(fd):
-            real_sync(fd)
-            if fd == journal._payloads:
-                syncs.append("directory")
-            elif path.exists() and os.path.samestat(os.fstat(fd), path.stat()):
-                syncs.append("winner")
-
-        with monkeypatch.context() as patch:
-            race_payload(patch, path, winner)
-            patch.setattr(module.os, "fsync", sync)
-            ref = store(journal)
-        assert syncs == ["winner", "directory"]
-        assert ref == {"path": "payloads/" + path.name, "sha256": digest}
-        assert path.read_bytes() == winner
-        assert not list(path.parent.glob(".pending-*"))
-        assert store(journal) == ref
-        journal.append("evaluation", {"result": ref})
-    with Journal(directory, IDENTITY, resume=True) as journal:
-        assert store(journal) == ref
-        # Once authenticated, even a valid re-encoding breaks the physical binding.
-        replace_bytes(path, zlib.compress(raw, level=1))
-        with pytest.raises(JournalError, match="checksum"):
-            journal.append("result", {"result": ref})
-
-
-@pytest.mark.parametrize("damage", ["wrong-content", "trailing", "after-sync"])
-def test_corrupt_publication_winner_poisons_writer(tmp_path, monkeypatch, damage):
-    directory = tmp_path / "search"
-    report = {"diagnostic": "x" * 65536}
-    raw = canonical(report)
-    path = directory / "payloads" / (hashlib.sha256(raw).hexdigest() + ".json.zlib")
-    wrong = zlib.compress(b"{}")
-    winner = zlib.compress(raw, level=9)
-    if damage == "wrong-content":
-        winner = wrong
-    elif damage == "trailing":
-        winner += wrong
-
-    with Journal(directory, IDENTITY) as journal:
-        real_sync = module.os.fsync
-
-        def sync(fd):
-            real_sync(fd)
-            if fd == journal._payloads:
-                replace_bytes(path, wrong)
-
-        with monkeypatch.context() as patch:
-            race_payload(patch, path, winner)
-            if damage == "after-sync":
-                patch.setattr(module.os, "fsync", sync)
-            with pytest.raises(JournalError, match="checksum|compressed|replaced or modified"):
-                journal.store(report, compress=True)
-        assert path.read_bytes() == (wrong if damage == "after-sync" else winner)
-        assert not list(path.parent.glob(".pending-*"))
-        with pytest.raises(RuntimeError, match="healthy"):
-            journal.append("commit", {})
-
-
 def test_unpublished_payload_from_a_killed_writer_does_not_block_reuse(tmp_path):
     directory = tmp_path / "search"
     with Journal(directory, IDENTITY):
@@ -511,7 +396,6 @@ def test_unpublished_payload_from_a_killed_writer_does_not_block_reuse(tmp_path)
         reference = journal.store({"value": 1})
         journal.append("evaluation", {"payload": reference})
     assert pending.read_bytes() == b'{"partial":'
-    assert (directory / reference["path"]).stat().st_nlink == 1
     with Journal(directory, IDENTITY, resume=True) as journal:
         assert journal.load(reference) == {"value": 1}
 
@@ -568,28 +452,8 @@ def test_external_artifact_metadata_is_not_an_owned_payload_reference(tmp_path):
         assert journal.events[0]["data"]["artifact"] == metadata
 
 
-def test_payload_symlink_and_hardlink_substitutions_are_rejected(tmp_path):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        reference = journal.store({"secret": 1})
-        payload = directory / reference["path"]
-        outside = tmp_path / "outside.json"
-        outside.write_bytes(payload.read_bytes())
-        outside.chmod(0o400)
-        payload.unlink()
-        payload.symlink_to(outside)
-        with pytest.raises(JournalError):
-            journal.load(reference)
-        with pytest.raises(JournalError):
-            journal.store({"secret": 1})
-        payload.unlink()
-        os.link(outside, payload)
-        with pytest.raises(JournalError, match="linked"):
-            journal.load(reference)
-
-
-@pytest.mark.parametrize("component", ["root", "ancestor", "segments", "payloads", "identity", "lock"])
-def test_symlinked_storage_components_are_never_followed(tmp_path, component):
+@pytest.mark.parametrize("component", ["root", "ancestor", "segments", "payloads", "identity"])
+def test_resume_accepts_local_symlinked_storage(tmp_path, component):
     directory = tmp_path / "search"
     with Journal(directory, IDENTITY):
         pass
@@ -602,29 +466,10 @@ def test_symlinked_storage_components_are_never_followed(tmp_path, component):
         parent.symlink_to(tmp_path, target_is_directory=True)
         directory = parent / "search"
     else:
-        name = {"identity": "identity.json", "lock": ".writer.lock"}.get(component, component)
+        name = {"identity": "identity.json"}.get(component, component)
         target = directory / name
         target.rename(outside)
         target.symlink_to(outside, target_is_directory=outside.is_dir())
-    with pytest.raises((OSError, JournalError)):
-        with Journal(directory, IDENTITY, resume=True):
-            pass
-
-
-@pytest.mark.parametrize("entry", ["run.json", "manual.txt", "cache-symlink"])
-def test_new_output_rejects_unrelated_results_and_symlink_cache(tmp_path, entry):
-    directory = tmp_path / "search"
-    directory.mkdir()
-    if entry == "cache-symlink":
-        (directory / "cache").symlink_to(tmp_path, target_is_directory=True)
-    else:
-        (directory / entry).write_text("existing")
-    with pytest.raises((FileExistsError, JournalError)):
-        with Journal(directory, IDENTITY):
-            pass
-    assert not (directory / ".writer.lock").exists()
-
-
 def test_new_output_allows_existing_real_cache(tmp_path):
     directory = tmp_path / "search"
     cache = directory / "cache"
@@ -635,33 +480,7 @@ def test_new_output_allows_existing_real_cache(tmp_path):
     assert (cache / "evidence").read_bytes() == b"cached"
 
 
-def test_initial_reservation_race_never_removes_another_creators_lock(tmp_path, monkeypatch):
-    directory = tmp_path / "search"
-    directory.mkdir()
-    real_open = module.os.open
-    competing = None
-
-    def race(path, flags, *args, **kwargs):
-        nonlocal competing
-        if path == ".writer.lock" and flags & os.O_EXCL:
-            competing = real_open(path, flags, *args, **kwargs)
-        return real_open(path, flags, *args, **kwargs)
-
-    failed = Journal(directory, IDENTITY)
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(module.os, "open", race)
-            with pytest.raises(FileExistsError):
-                failed.__enter__()
-        assert (directory / ".writer.lock").exists()
-        assert failed._fds == []
-        assert not (directory / "identity.json").exists()
-    finally:
-        if competing is not None:
-            os.close(competing)
-
-
-@pytest.mark.parametrize("failure", ["identity-write", "segment-write", "fsync"])
+@pytest.mark.parametrize('failure', ['identity-write', 'segment-write'])
 def test_failed_initial_enter_cleans_owned_files_and_releases_descriptors(tmp_path, monkeypatch, failure):
     directory = tmp_path / "search"
     cache = directory / "cache"
@@ -679,13 +498,8 @@ def test_failed_initial_enter_cleans_owned_files_and_releases_descriptors(tmp_pa
 
     with monkeypatch.context() as patch:
         patch.setattr(module, "_write_all", fail_write)
-        if failure == "fsync":
-            def fail_sync(fd):
-                raise OSError("injected fsync failure")
-            patch.setattr(module.os, "fsync", fail_sync)
         with pytest.raises(OSError, match="injected"):
             failed.__enter__()
-    assert failed._fds == []
     assert sorted(path.name for path in directory.iterdir()) == ["cache"]
     assert (cache / "evidence").read_bytes() == b"keep"
     with Journal(directory, IDENTITY):
@@ -705,7 +519,6 @@ def test_failed_resume_enter_releases_lock_and_retains_old_bytes(tmp_path, monke
         patch.setattr(module, "_write_all", fail_write)
         with pytest.raises(OSError, match="injected"):
             failed.__enter__()
-    assert failed._fds == []
     assert snapshot(directory) == old
     with Journal(directory, IDENTITY, resume=True):
         pass
@@ -845,48 +658,6 @@ def test_resume_rechecks_digest_of_an_already_seen_path(tmp_path, digest):
     assert segments(directory) == [segment]
 
 
-@pytest.mark.parametrize("damage", ["replace", "rewrite"])
-def test_resume_rejects_changes_after_dependency_sync(tmp_path, monkeypatch, damage):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        capture = journal.store_bytes(b"vector", suffix=".brch")
-        result = journal.store({"capture": capture})
-        journal.append("evaluation", {"result": result})
-        journal.append("commit", {"result": result})
-    path = directory / capture["path"]
-    before = path.stat()
-    payload_directory = path.parent.stat().st_ino
-    real_sync, real_stat, real_fstat = module.os.fsync, module.os.stat, module.os.fstat
-
-    def sync(fd):
-        real_sync(fd)
-        if real_fstat(fd).st_ino == payload_directory:
-            if damage == "replace":
-                raw = path.read_bytes()
-                path.rename(tmp_path / "displaced-capture")
-                path.write_bytes(raw)
-                path.chmod(0o400)
-            else:
-                replace_bytes(path, b"tamper")
-                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-
-    def unchanged_generation(info):
-        if (info.st_dev, info.st_ino) == (before.st_dev, before.st_ino):
-            return before
-        return info
-
-    monkeypatch.setattr(module.os, "fsync", sync)
-    if damage == "rewrite":
-        # Overlayfs can report identical ctime_ns after the rewrite; force
-        # that condition so a metadata-only guard fails on other filesystems too.
-        monkeypatch.setattr(module.os, "stat", lambda *a, **kw: unchanged_generation(real_stat(*a, **kw)))
-        monkeypatch.setattr(module.os, "fstat", lambda fd: unchanged_generation(real_fstat(fd)))
-    with pytest.raises(JournalError, match="replaced or modified"):
-        with Journal(directory, IDENTITY, resume=True):
-            pass
-    assert len(segments(directory)) == 1
-
-
 def test_changing_checkpoints_skip_unchanged_reports_but_load_and_result_reopen(tmp_path, monkeypatch):
     directory = tmp_path / "search"
     with Journal(directory, IDENTITY) as journal:
@@ -900,14 +671,14 @@ def test_changing_checkpoints_skip_unchanged_reports_but_load_and_result_reopen(
         journal.append("checkpoint", {"state": journal.store(state)})
         tracked = {(directory / ref["path"]).name for ref in (result, capture)}
         opened = []
-        real_open = os.open
+        real_open = Path.open
 
         def track_open(name, *args, **kwargs):
-            if name in tracked:
-                opened.append(name)
+            if name.name in tracked:
+                opened.append(name.name)
             return real_open(name, *args, **kwargs)
 
-        monkeypatch.setattr(module.os, "open", track_open)
+        monkeypatch.setattr(Path, "open", track_open)
         assert journal.store_bytes(raw, suffix=".brch") == capture
         journal.append('baseline', {'result': result})
         journal.append('evaluation', {'result': result})
@@ -972,19 +743,6 @@ def test_failed_incremental_walk_never_certifies_a_missing_child(tmp_path):
             with pytest.raises(JournalError, match='missing'):
                 journal.append(kind, {'result': new})
         assert len(journal.events) == 1
-
-
-def test_terminal_walk_rejects_hardlink_outside_payloads(tmp_path):
-    with Journal(tmp_path / "search", IDENTITY) as journal:
-        raw = b"ordered-vector" * 2048
-        capture = journal.store_bytes(raw, suffix=".brch")
-        state = journal.store({"capture": capture})
-        journal.append("checkpoint", {"state": state})
-        os.link(journal.directory / capture["path"], tmp_path / "link")
-        with pytest.raises(JournalError, match="linked"):
-            journal.load(state)
-        with pytest.raises(JournalError, match="linked"):
-            journal.append("result", {"state": state})
 
 
 def test_incremental_append_authenticates_nonowned_payloads_on_first_use(tmp_path):
@@ -1073,216 +831,95 @@ def test_load_and_append_reject_dangling_nested_evidence(tmp_path):
         assert journal.events == []
 
 
-def test_failed_payload_directory_sync_cannot_be_bypassed_by_deduplication(tmp_path, monkeypatch):
-    directory = tmp_path / "search"
-    payload = {"vector": [1]}
-    with Journal(directory, IDENTITY) as journal:
-        real_sync = module.os.fsync
-
-        def fail_directory_sync(fd):
-            if fd == journal._payloads:
-                raise OSError("injected payload directory sync failure")
-            real_sync(fd)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(module.os, "fsync", fail_directory_sync)
-            before = snapshot(directory / 'segments')
-            reference = journal.store(payload)
-            with pytest.raises(OSError, match="directory sync"):
-                journal.append("commit", {"evaluation": reference})
-            assert snapshot(directory / 'segments') == before
-            assert not journal.events
-        with pytest.raises(RuntimeError, match="healthy"):
-            journal.store(payload)
-        with pytest.raises(RuntimeError, match="healthy"):
-            journal.append("commit", {})
-    with Journal(directory, IDENTITY, resume=True) as journal:
-        reference = journal.store(payload)
-        journal.append("commit", {"evaluation": reference})
-    with Journal(directory, IDENTITY, resume=True) as journal:
-        assert journal.load(journal.events[0]["data"]["evaluation"]) == payload
-
-
-def test_failed_data_sync_leaves_only_unreferenced_complete_names(tmp_path, monkeypatch):
+@pytest.mark.parametrize('kind', ['hardlink', 'symlink'])
+def test_linked_payloads_keep_content_identity_on_resume(tmp_path, kind):
     directory = tmp_path / 'search'
+    directory.mkdir(mode=0o755)
     with Journal(directory, IDENTITY) as journal:
-        previous = journal.append('checkpoint', {'revision': 1})
-        first = journal.store_bytes(b'first')
-        with monkeypatch.context() as patch:
-            def fail(fd):
-                raise OSError('failed payload sync')
-            patch.setattr(module.os, 'fsync', fail)
-            with pytest.raises(OSError, match='payload sync'):
-                journal.store_bytes(b'second')
-        assert list((directory / 'payloads').iterdir()) == [directory / first['path']]
-        with pytest.raises(RuntimeError, match='healthy'):
-            journal.append('commit', {'capture': first})
+        reference = journal.store({'vector': [1, 0]})
+        journal.append('commit', {'result': reference})
+    path = directory / reference['path']
+    external = tmp_path / 'shared.json'
+    path.rename(external)
+    external.chmod(0o644)
+    if kind == 'hardlink':
+        path.hardlink_to(external)
+    else:
+        path.symlink_to(external)
     with Journal(directory, IDENTITY, resume=True) as journal:
-        assert journal.events == [previous]
-        orphan = (directory / first['path']).stat()
-        real_sync = module.os.fsync
+        assert journal.load(reference)['vector'] == [1, 0]
+        journal.append('result', {'result': reference})
+    external.write_text('{}')
+    with pytest.raises(JournalError, match='checksum'):
+        with Journal(directory, IDENTITY, resume=True):
+            pytest.fail('corrupt shared evidence admitted')
 
-        def fail_adoption(fd):
-            if os.path.samestat(os.fstat(fd), orphan):
-                raise OSError('failed adoption sync')
-            real_sync(fd)
 
+def test_overwrite_only_replaces_owned_journal_after_lock(tmp_path):
+    output = tmp_path / 'search'
+    cache = tmp_path / 'cache'
+    cache.mkdir()
+    output.mkdir()
+    (output / 'cache').symlink_to(cache, target_is_directory=True)
+    (cache / 'saved').write_bytes(b'warm')
+    new = {'dataset': 'new'}
+    with Journal(output, IDENTITY) as journal:
+        reference = journal.store({'vector': [0]})
+        journal.append('commit', {'result': reference})
+        with pytest.raises(JournalError, match='active writer'):
+            with Journal(output, new, overwrite=True):
+                pytest.fail('active writer overwritten')
+    unrelated = output / 'notes.txt'
+    unrelated.write_text('keep')
+    with pytest.raises(FileExistsError):
+        with Journal(output, new):
+            pytest.fail('occupied output overwritten')
+    with pytest.raises(ValueError, match='mutually exclusive'):
+        Journal(output, new, resume=True, overwrite=True)
+    assert (output / reference['path']).exists()
+    with Journal(output, new, overwrite=True) as journal:
+        journal.append('proposal', {'number': 1})
+    assert not (output / reference['path']).exists()
+    assert unrelated.read_text() == 'keep'
+    assert (output / 'cache' / 'saved').read_bytes() == b'warm'
+    with Journal(output, new, resume=True) as journal:
+        assert [event['kind'] for event in journal.events] == ['proposal']
+
+
+def test_payload_replace_failure_does_not_publish_partial_evidence(tmp_path, monkeypatch):
+    output = tmp_path / 'search'
+    with Journal(output, IDENTITY) as journal:
+        journal.append('commit', {'number': 1})
+        def failed_replace(source, destination):
+            assert Path(source).read_bytes() == b'complete'
+            raise OSError('failed publication')
         with monkeypatch.context() as patch:
-            patch.setattr(module.os, 'fsync', fail_adoption)
-            with pytest.raises(JournalError):
-                journal.append('commit', {'capture': journal.store_bytes(b'first')})
+            patch.setattr(os, 'replace', failed_replace)
+            with pytest.raises(OSError, match='failed publication'):
+                journal.store_bytes(b'complete')
+        assert not list((output / 'payloads').iterdir())
         with pytest.raises(RuntimeError, match='healthy'):
-            journal.append('commit', {'capture': first})
-    with Journal(directory, IDENTITY, resume=True) as journal:
-        assert journal.events == [previous]
-        journal.append('commit', {'capture': first})
+            journal.append('commit', {'number': 2})
+    with Journal(output, IDENTITY, resume=True) as journal:
+        assert [event['data']['number'] for event in journal.events] == [1]
 
 
-def test_storage_substitution_at_batch_barrier_prevents_event_write(tmp_path, monkeypatch):
-    directory = tmp_path / 'search'
-    with Journal(directory, IDENTITY) as journal:
-        old = snapshot(directory / 'segments')
-        captures = [journal.store_bytes(data) for data in (b'first', b'second')]
-        real_sync = module.os.fsync
-
-        def replace_after_sync(fd):
-            real_sync(fd)
-            if fd == journal._payloads:
-                (directory / 'payloads').rename(directory / 'displaced')
-                (directory / 'payloads').mkdir(mode=0o700)
-
-        monkeypatch.setattr(module.os, 'fsync', replace_after_sync)
-        with pytest.raises(JournalError, match='replaced'):
-            journal.append('commit', {'captures': captures})
-        assert snapshot(directory / 'segments') == old
-        with pytest.raises(RuntimeError, match='healthy'):
-            journal.append('commit', {})
-
-
-def test_payload_and_commit_fsync_order_is_observable(tmp_path, monkeypatch):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        operations = []
-        real_write, real_sync, real_publish = module._write_all, module.os.fsync, module._publish
-        payload_fd = None
-
-        def write(fd, data):
-            nonlocal payload_fd
-            if fd == journal._segment:
-                operations.append("event-write")
-            else:
-                payload_fd = fd
-                operations.append("payload-write")
-            real_write(fd, data)
-
-        def sync(fd):
-            if fd == journal._payloads:
-                operations.append("payload-directory-sync")
-            elif fd == journal._segment:
-                operations.append("event-sync")
-            elif fd == payload_fd:
-                operations.append("payload-sync")
-            real_sync(fd)
-
-        def publish(parent, temporary, name):
-            operations.append("publish")
-            real_publish(parent, temporary, name)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(module, "_write_all", write)
-            patch.setattr(module.os, "fsync", sync)
-            patch.setattr(module, "_publish", publish)
-            capture = journal.store_bytes(b"vector", suffix=".brch")
-            reference = journal.store({"capture": capture})
-            journal.append("commit", {"evaluation": reference})
-            journal.append("checkpoint", {"evaluation": reference})
-        assert operations == ["payload-write", "payload-sync", "publish",
-                              "payload-write", "payload-sync", "publish",
-                              "payload-directory-sync", "event-write", "event-sync",
-                              "event-write", "event-sync"]
-
-
-def test_resume_syncs_each_recovered_dependency_once_before_writing_new_segment(tmp_path, monkeypatch):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        capture = journal.store_bytes(b"vector", suffix=".brch")
-        payload = {"capture": capture}
-        reference = journal.store(payload)
-        alternate = journal.store_bytes(canonical(payload), suffix=".bin")
-        assert reference["sha256"] == alternate["sha256"]
-        journal.append("commit", {"evaluation": reference, "binary": alternate})
-    with Journal(directory, IDENTITY, resume=True) as journal:
-        journal.append("reuse", {"evaluation": reference, "capture": capture})
-
-    dependency_paths = [directory / ref["path"] for ref in (capture, reference, alternate)]
-    paths = [directory, directory / "segments", directory / "payloads",
-             directory / "identity.json", *segments(directory), *dependency_paths]
-
-    def inode(info):
-        return info.st_dev, info.st_ino
-
-    required = {inode(path.stat()) for path in paths}
-    dependency_names = {path.name for path in dependency_paths}
-    synced, opened = [], []
-    real_sync, real_open, real_write = module.os.fsync, module.os.open, module._write_all
-
-    def sync(fd):
-        synced.append(inode(os.fstat(fd)))
-        real_sync(fd)
-
-    def open_file(name, flags, *args, **kwargs):
-        if name in dependency_names:
-            opened.append(name)
-        return real_open(name, flags, *args, **kwargs)
-
-    def write(fd, data):
-        assert required <= set(synced)
-        assert all(synced.count(inode(path.stat())) == 1 for path in dependency_paths)
-        assert all(opened.count(name) == 2 for name in dependency_names)
-        real_write(fd, data)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(module.os, "fsync", sync)
-        patch.setattr(module.os, "open", open_file)
-        patch.setattr(module, "_write_all", write)
-        with Journal(directory, IDENTITY, resume=True) as journal:
-            assert len(journal.events) == 2
-
-
-def test_replacing_named_lock_cannot_admit_a_concurrent_writer(tmp_path):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        lock = directory / ".writer.lock"
-        lock.rename(directory / ".displaced-lock")
-        lock.write_bytes(b"")
-        lock.chmod(0o600)
-        with pytest.raises(JournalError, match="active writer"):
-            with Journal(directory, IDENTITY, resume=True):
-                pass
-        with pytest.raises(JournalError, match="replaced"):
-            journal.append("commit", {})
-        assert len(segments(directory)) == 1
-
-
-@pytest.mark.parametrize("component", ["root", "segments", "payloads", "identity", "segment"])
-def test_active_writer_rejects_symlink_storage_substitution(tmp_path, component):
-    directory = tmp_path / "search"
-    with Journal(directory, IDENTITY) as journal:
-        original = segments(directory)[0]
-        old = original.read_bytes()
-        if component == "root":
-            target = directory
-        elif component == "identity":
-            target = directory / "identity.json"
-        elif component == "segment":
-            target = original
-        else:
-            target = directory / component
-        moved = target.with_name(target.name + "-displaced")
-        target.rename(moved)
-        target.symlink_to(moved, target_is_directory=moved.is_dir())
-        with pytest.raises(JournalError):
-            journal.append("commit", {})
-        with pytest.raises(RuntimeError, match="healthy"):
-            journal.store({"evaluation": "not-published"})
-        assert original.read_bytes() == old
+def test_resume_reads_each_dependency_once_without_resync(tmp_path, monkeypatch):
+    output = tmp_path / 'search'
+    with Journal(output, IDENTITY) as journal:
+        leaf = journal.store_bytes(b'large' * 2048, suffix='.brch')
+        report = journal.store({'capture': leaf, 'vector': [1] * 40000}, compress=True)
+        journal.append('evaluation', {'result': report})
+        journal.append('commit', {'result': report, 'capture': leaf})
+    expected = {output / 'identity.json', *segments(output), output / leaf['path'], output / report['path']}
+    opened = []
+    original = Path.open
+    def counted(path, *args, **kwargs):
+        if path in expected:
+            opened.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'open', counted)
+    monkeypatch.setattr(os, 'fsync', lambda _: pytest.fail('re-syncing recovered evidence'))
+    with Journal(output, IDENTITY, resume=True) as journal:
+        assert [event['kind'] for event in journal.events] == ['evaluation', 'commit']
+        assert sorted(opened) == sorted(expected)

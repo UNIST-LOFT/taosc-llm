@@ -121,7 +121,8 @@ def test_utf8_pages_preserve_log_and_cursors_stay_scoped(tmp_path):
     assert not query(context, "get_patch_context", cursor=first["next_cursor"])["ok"]
     mismatched = query(context, "get_function_analysis", procedure_id="procedure:0x1000",
                        view="instructions", cursor=first["next_cursor"])
-    assert mismatched["error"]["code"] == "invalid_cursor"
+    assert mismatched["ok"]
+    assert mismatched["range"]["start"] == 0
     other = prepare_context(context.dataset, run_dir=tmp_path / "other")
     assert query(other, "get_patch_context", view="poc_log", cursor=first["next_cursor"])["error"]["code"] == "invalid_cursor"
     chunks, evidence = [], set()
@@ -167,7 +168,10 @@ def test_diagnostic_queries_reject_changed_frozen_log(tmp_path):
     context = context_for(tmp_path, SEGV)
     context.dataset.artifact("trace/qasan.log").write_text("changed")
     assert query(context, "get_patch_context", view="poc_log")["error"]["code"] == "backend_error"
-    assert not query(context, "get_patch_context")["ok"]
+    # Returning the original projection does not read or adopt the altered log.
+    assert query(context, "get_patch_context")["patch_context"] == context.projection
+    with pytest.raises(ValueError, match="hash mismatch"):
+        context.dataset.verify_artifacts(strict_verify=True)
 
 
 def test_oversized_report_fields_remain_bounded_without_partial_addresses(tmp_path):

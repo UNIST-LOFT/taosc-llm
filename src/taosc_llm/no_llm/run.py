@@ -23,7 +23,8 @@ def _existing_publication(journal, dataset, predicate, *, evaluation, check=None
 
 def synthesize(dataset, *, output: Path, limits: SearchLimits | None = None,
                execution_workers: int = 1, cache_dir: Path | None = None,
-               replay_socket: Path | None = None, resume: bool = False, cancelled=None) -> dict:
+               replay_socket: Path | None = None, resume: bool = False, cancelled=None,
+               overwrite: bool = False) -> dict:
     """Synthesize without a model; no signal handlers or global cwd changes.
 
     Search budgets persist across resumes. A completed result remains empirical
@@ -32,7 +33,10 @@ def synthesize(dataset, *, output: Path, limits: SearchLimits | None = None,
     dataset = load_dataset(dataset) if isinstance(dataset, (str, Path)) else dataset
     limits = limits or SearchLimits()
     identity = session_identity(dataset, limits, workers=execution_workers, replay_socket=replay_socket)
-    with Journal(Path(output), identity, resume=resume) as journal:
+    if overwrite and (Path(output).resolve() == dataset.root.resolve()
+                      or Path(output).resolve() in dataset.root.resolve().parents):
+        raise ValueError("journal output must not contain the dataset")
+    with Journal(Path(output), identity, resume=resume, overwrite=overwrite) as journal:
         backend = Backend(dataset, journal, limits, workers=execution_workers,
                           cache_dir=cache_dir, replay_socket=replay_socket, cancelled=cancelled)
         engine = None

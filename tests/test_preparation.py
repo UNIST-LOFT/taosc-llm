@@ -102,6 +102,27 @@ def test_prepares_original_rows_and_revision_isolation(tmp_path, family):
         prepare_dataset(config, work, run, None, output=first.root)
 
 
+def test_overwrite_publishes_only_a_valid_revision_and_protects_sources(tmp_path):
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work)
+    output = work / "out" / "dataset"
+    old = prepare_dataset(config, work, concrete, mutation, output=output)
+    for source in (config, work, concrete, mutation, tmp_path):
+        with pytest.raises(ValueError, match="replace an input"):
+            prepare_dataset(config, work, concrete, mutation, output=source, overwrite=True)
+    bad = work / "fixture.brcached.brobs.json"
+    original = bad.read_bytes()
+    bad.write_text("{}")
+    with pytest.raises(ValueError):
+        prepare_dataset(config, work, concrete, mutation, output=output, overwrite=True)
+    assert load_dataset(output).dataset_id == old.dataset_id
+    bad.write_bytes(original)
+    new = prepare_dataset(config, work, concrete, None, output=output, overwrite=True)
+    assert new.dataset_id != old.dataset_id
+    assert not new.cases("function") and not (output / "captures").exists()
+    assert load_dataset(output, strict_verify=True).dataset_id == new.dataset_id
+
+
 def test_explicit_no_analysis_prepares_without_rea(tmp_path, monkeypatch, capsys):
     from taosc_llm.cli import setup_main
 
@@ -266,7 +287,12 @@ def test_imports_committed_mutation_and_typed_oracle(tmp_path, family, stack_siz
     assert dataset.manifest["oracles"]["mutation_reference"]["address"] == 0x1234
 
 
-def test_external_state_diagnostics_never_supply_offline_or_live_cases(tmp_path):
+@pytest.mark.parametrize("strict", [True, False])
+def test_external_state_frames_follow_audit_mode(tmp_path, monkeypatch, strict):
+    if strict:
+        monkeypatch.setenv("BINRADAR_REPLAY_STRICT_AUDIT", "1")
+    else:
+        monkeypatch.delenv("BINRADAR_REPLAY_STRICT_AUDIT", raising=False)
     from binradar import binradar_evidence
     from taosc_llm.replay import retained_cases
 
@@ -277,6 +303,11 @@ def test_external_state_diagnostics_never_supply_offline_or_live_cases(tmp_path)
     start = 16 + 12 + struct.unpack_from("<I", raw, 16)[0]
     path.write_bytes(raw[:start] + _frame(raw[start + 8:-4], external_unsupported=True))
     dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    if not strict:
+        assert [case["id"] for case in retained_cases(dataset)] == ["function:2"]
+        assert dataset.case("function:2")["capture"]["external_unsupported"] is True
+        assert "generation_exclusions" not in dataset.manifest
+        return
     assert not dataset.cases("function") and not retained_cases(dataset)
     assert dataset.manifest["generation_exclusions"] == {"unsupported-external-state": 1}
     from taosc_llm.evaluation import evaluate_dataset
@@ -288,6 +319,38 @@ def test_external_state_diagnostics_never_supply_offline_or_live_cases(tmp_path)
     frames = list(binradar_evidence.read_binradar(dataset.artifact("mutation-evidence.br")))
     assert [f.iteration for f in frames if f.external_unsupported] == [2]
     assert [case["id"] for case in dataset.cases()] == ["system:0"]
+
+
+def test_preparation_reads_one_wire_copy_and_owns_writable_inputs(tmp_path, monkeypatch):
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work)
+    source = next((mutation / "binradar-feedback").glob("*.brch"))
+    reads = []
+    open_file = Path.open
+
+    def track(path, mode="r", *args, **kwargs):
+        if "r" in mode and path.suffix == ".brch":
+            reads.append(path)
+        return open_file(path, mode, *args, **kwargs)
+
+    from taosc_llm import preparation
+    hashed = []
+
+    def digest(path):
+        hashed.append(path.name)
+        return sha256(path)
+
+    monkeypatch.setattr(Path, "open", track)
+    monkeypatch.setattr(preparation, "sha256", digest)
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    assert reads == [source]
+    assert hashed.count("fixture.brcached") == hashed.count("fixture.orig") == 1
+    assert "0_input" not in hashed and hashed.count("system-0") == 1
+    frozen = dataset.root / dataset.case("function:2")["capture"]["path"]
+    assert not frozen.samefile(source)
+    assert not dataset.artifact("fixture.brcached").samefile(work / "fixture.brcached")
+    assert not (dataset.root / "inputs/system-0").samefile(concrete / "minimized/0_input")
+    assert frozen.read_bytes() == source.read_bytes()
 
 
 def test_compressed_mutation_is_independent_and_authenticates_wire_bytes(tmp_path):
@@ -309,7 +372,7 @@ def test_compressed_mutation_is_independent_and_authenticates_wire_bytes(tmp_pat
             view.snapshots(alias)
     path.write_bytes(zlib.compress(raw[:-1] + b"x"))
     with pytest.raises(ValueError, match="dataset hash mismatch"):
-        load_dataset(dataset.root)
+        load_dataset(dataset.root, strict_verify=True)
 
 
 def test_prepared_generic_capture_rejects_wrong_stack_size(tmp_path):
@@ -331,12 +394,14 @@ def test_prepared_generic_capture_rejects_wrong_stack_size(tmp_path):
 
 
 @pytest.mark.parametrize("oracle", [False, True])
-def test_legacy_committed_crash_or_normal_cannot_authorize_timeout_eligibility(tmp_path, oracle):
+def test_legacy_committed_crash_or_normal_keeps_original_timeout_provenance(tmp_path, oracle):
     config, work, concrete = preparation_inputs(tmp_path)
     mutation = mutation_inputs(tmp_path, work, oracle=oracle, timeout_excluded=False)
-    with pytest.raises(ValueError, match="authenticated timeout exclusion; regenerate"):
-        prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
-    assert not (tmp_path / "dataset").exists()
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    capture = dataset.case("function:2")["capture"]
+    assert capture["timeout_excluded"] is False
+    assert capture["outcome"]["outcome"] == ("crash" if oracle else "normal")
+    assert dataset.snapshots(capture)[0].branch == 0
 
 
 def test_discarded_timeout_pair_does_not_hide_later_valid_target_mutation(tmp_path):
@@ -641,7 +706,7 @@ def test_hashes_and_scoped_ids_are_enforced(tmp_path):
         dataset.case("0")
     dataset.artifact("fixture.orig").write_bytes(b"changed")
     with pytest.raises(ValueError, match="hash mismatch"):
-        load_dataset(dataset.root)
+        load_dataset(dataset.root, strict_verify=True)
 
 
 def test_static_inventory_has_one_procedure_and_distinct_site_references(tmp_path, monkeypatch):

@@ -363,7 +363,7 @@ def test_case_search_continuation_reaches_late_register_match_without_repeating_
     cursor = result['next_cursor']
     for changes in ({'domain': 'all'}, {'filters': {}}, {'same_as': {'case_id': 'function:0', 'features': ['domain']}}):
         wrong = query(context, 'list_cases', **{**args, **changes}, cursor=cursor)
-        assert wrong['error']['code'] == 'invalid_cursor'
+        assert wrong['ok'] and wrong['search']['offset'] == 0
     stale = prepare_context(context.dataset, run_dir=tmp_path / 'new-context')
     assert query(stale, 'list_cases', **args, cursor=cursor)['error']['code'] == 'invalid_cursor'
     seen.clear()
@@ -396,7 +396,8 @@ def test_case_search_continuation_reaches_late_register_match_without_repeating_
     evaluated = query(context, 'evaluate_predicate', predicate='0')
     assert evaluated['ok']
     scoped_args = {**args, 'result_id': evaluated['result_id']}
-    assert query(context, 'list_cases', **scoped_args, cursor=cursor)['error']['code'] == 'invalid_cursor'
+    restarted = query(context, 'list_cases', **scoped_args, cursor=cursor)
+    assert restarted['ok'] and restarted['search']['offset'] == 0
     result = query(context, 'list_cases', **scoped_args)
     matches = []
     while True:

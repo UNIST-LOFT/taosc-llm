@@ -31,7 +31,9 @@ def main(argv=None) -> int:
         description="Bounded ERM branch-selection synthesis without a model; not FINAL verification.")
     parser.add_argument("--dataset", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="private result directory; existing sessions require --resume")
-    parser.add_argument("--resume", action="store_true", help="resume this identity-bound append-only search journal")
+    restart = parser.add_mutually_exclusive_group()
+    restart.add_argument("--resume", action="store_true", help="resume this identity-bound append-only search journal")
+    restart.add_argument("--overwrite", action="store_true", help="replace this journal's prior search, preserving unrelated files and cache")
     parser.add_argument("--execution-workers", type=int, default=1)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--replay-socket", type=Path, help="explicit endpoint of the dataset's existing mutation server")
@@ -75,7 +77,8 @@ def main(argv=None) -> int:
         with _diagnostics():
             result = synthesize(args.dataset, output=args.output, limits=limits,
                                 execution_workers=args.execution_workers, cache_dir=args.cache_dir,
-                                replay_socket=args.replay_socket, resume=args.resume, cancelled=cancelled)
+                                replay_socket=args.replay_socket, resume=args.resume, cancelled=cancelled,
+                                overwrite=args.overwrite)
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         if result["termination"] == "interrupted":
             return 130

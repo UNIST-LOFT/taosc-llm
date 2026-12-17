@@ -676,8 +676,6 @@ class Experiment:
                 manifest["artifacts"].get("observation-plan.json", {}).get("sha256") != plan["file_sha256"]):
             raise StageFailure("paired dataset does not bind the admitted observation plan")
         _, cases, _ = replay.validate_dataset(frozen, owner._owned_endpoint(), operation_check=self.health)
-        if len(cases) != owner.record["ready"]["retained_mutations"]:
-            raise StageFailure("paired replay inventory changed since readiness")
         # The entire ordered case file (including capture identities), oracles,
         # cached build and observation binding must agree. Only static views differ.
         common = {k: v for k, v in manifest.items() if k not in ("analysis", "dataset_id")}

@@ -13,10 +13,11 @@ import shlex
 from binradar.binradar_taosc_predicates import REGISTER_TO_VAR, wrap64
 from binradar.binradar_verifier import CONCRETE_ORACLE
 
-from binradar.native_exec import sha256
-
 from .dataset import _case_rows, _copy_json, load_dataset
-from .execution import execute_original, execution_identity
+from .execution import _versioned_runtime, execute_original, execution_identity
+
+
+COLLECTOR_VERSION = 1
 
 
 def poc_case(dataset) -> dict | None:
@@ -83,23 +84,33 @@ def _cached_original(dataset, case, *, cache_dir, execute=False):
     identity = {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
                 'input': case['input_sha256'], 'family': dataset.patch_format,
                 'environment': dataset.execution_environment(),
-                'runtime': execution_identity(), 'collector': sha256(Path(__file__))}
+                'runtime': execution_identity(), 'collector': COLLECTOR_VERSION}
     key = evaluation._digest(identity)
     path = root / (key + '.json')
     original = {'basis': 'original-artifact', 'source': 'unavailable', 'outcome': None}
     with evaluation._lock(root / (key + '.lock')) if execute else nullcontext():
-        try:
-            saved = json.loads(path.read_text())
-            if not isinstance(saved, dict) or not isinstance(saved.get('record'), dict):
-                raise ValueError('original-record-invalid')
-            record = saved['record']
-            if (saved.get('identity') == identity
-                    and saved.get('record_digest') == evaluation._digest(record)
-                    and record.get('artifact_sha256') == dataset.manifest['artifacts'][dataset.binary + '.orig']['sha256']
-                    and _original_available(record.get('outcome'))):
-                original.update(source='cache', outcome=record['outcome'])
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        # Old POC keys are opaque but the dataset-local records retain the
+        # entire identity. Never recover a record by input digest alone.
+        for entry in (path,) if path.exists() else root.glob('*.json'):
+            try:
+                saved = json.loads(entry.read_text())
+                if not isinstance(saved, dict) or not isinstance(saved.get('record'), dict):
+                    continue
+                record, stored = saved['record'], saved.get('identity')
+                if not isinstance(stored, dict) or evaluation._digest(stored) != entry.stem:
+                    continue
+                if entry != path:
+                    if (not re.fullmatch('[0-9a-f]{64}', str(stored.get('collector')))
+                            or not isinstance(stored.get('runtime'), dict)):
+                        continue
+                    stored = {**stored, 'collector': 1, 'runtime': _versioned_runtime(stored['runtime'])}
+                if (stored == identity and saved.get('record_digest') == evaluation._digest(record)
+                        and record.get('artifact_sha256') == dataset.manifest['artifacts'][dataset.binary + '.orig']['sha256']
+                        and _original_available(record.get('outcome'))):
+                    original.update(source='cache', outcome=record['outcome'])
+                    break
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
         if original['outcome'] is None and execute:
             try:
                 record = execute_original(dataset, case, root / 'executions')

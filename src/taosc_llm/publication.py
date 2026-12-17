@@ -68,13 +68,13 @@ def _candidate_record(dataset, predicate, evaluation):
 
 def publish_candidate(dataset: PreparedDataset, predicate: str, *, evaluation: dict, check=None) -> dict:
     """Bind the runtime only after full identity-bound evaluation and trap admission."""
-    with dataset.validation(check=check) as validated:
+    with dataset.read_validation(check=check) as validated:
         return _candidate_record(validated, predicate, evaluation)
 
 
 def validate_publication(dataset: PreparedDataset, record: dict, predicate: str, *,
                          evaluation: dict, check=None) -> None:
     """Recheck admission and reject changed runtime, predicate or evaluation on resume."""
-    with dataset.validation(check=check) as validated:
+    with dataset.read_validation(check=check) as validated:
         if record != _candidate_record(validated, predicate, evaluation):
             raise ValueError('published cached candidate identity mismatch')

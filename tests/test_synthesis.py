@@ -218,6 +218,59 @@ def test_existing_output_is_rejected_without_execution_or_overwrite(tmp_path, mo
     assert not (output / 'trials').exists() and not (output / 'candidate.json').exists()
 
 
+@pytest.mark.parametrize('mode', ['manual', 'llm'])
+def test_explicit_overwrite_replaces_old_run_before_new_context(tmp_path, monkeypatch, mode):
+    dataset = make_dataset(tmp_path / 'dataset')
+    output = tmp_path / 'result'
+    output.mkdir()
+    (output / 'run.json').write_text('old result')
+    original = synthesis.prepare_context
+
+    def context(*args, **kwargs):
+        record = output / 'run.json'
+        if record.exists():
+            assert json.loads(record.read_text())['dataset_id'] == dataset.dataset_id
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(synthesis, 'prepare_context', context)
+    if mode == 'manual':
+        result = synthesis.generate_manual(dataset, '0', output=output, overwrite=True)
+    else:
+        provider = ProviderConfig(api_key='offline-only', base_url='https://example.invalid/v1', model='offline')
+        monkeypatch.setattr(synthesis, 'load_provider', lambda *args, **kwargs: provider)
+        monkeypatch.setattr(synthesis, 'adapter_command', lambda _: ['not-executed'])
+        async def abstain(current, *args, **kwargs):
+            return terminal(current, proposal(current, decision='abstain', predicate=None), [])
+        monkeypatch.setattr(synthesis, '_model_round', abstain)
+        result = synthesis.generate_with_pi(dataset, tmp_path / 'provider.env', output=output, overwrite=True)
+    assert json.loads((output / 'run.json').read_text())['dataset_id'] == dataset.dataset_id
+    assert result['verified'] is False
+
+
+@pytest.mark.parametrize('target', ['dataset', 'parent', 'symlink'])
+def test_overwrite_does_not_remove_inputs(tmp_path, target):
+    dataset = make_dataset(tmp_path / 'dataset')
+    output = dataset.root if target == 'dataset' else tmp_path
+    if target == 'symlink':
+        output = tmp_path / 'linked'
+        output.symlink_to(dataset.root, target_is_directory=True)
+    before = (dataset.root / 'manifest.json').read_bytes()
+    with pytest.raises(ValueError):
+        synthesis.generate_manual(dataset, '0', output=output, overwrite=True)
+    assert (dataset.root / 'manifest.json').read_bytes() == before
+
+
+def test_dataset_verify_command_checks_hashes_without_execution(tmp_path, monkeypatch, capsys):
+    from taosc_llm import cli, evaluation
+    dataset = make_dataset(tmp_path / 'dataset')
+    monkeypatch.setattr(evaluation, 'evaluate_dataset', lambda *args, **kwargs: pytest.fail('verify must not execute'))
+    assert cli.evaluate_main(['--dataset', str(dataset.root), '--verify']) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report['status'] == 'dataset_valid' and report['verified'] is False
+    (dataset.root / 'state.brch').write_bytes(b'changed')
+    assert cli.evaluate_main(['--dataset', str(dataset.root), '--verify']) == 1
+
+
 def test_concurrent_output_claim_has_one_owner_and_preserves_cache(tmp_path):
     context = prepare_context(make_dataset(tmp_path / 'dataset'), run_dir=tmp_path / 'result')
     context.run_dir.chmod(0o755)

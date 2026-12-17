@@ -173,6 +173,7 @@ def test_session_reuses_only_clean_private_artifacts(tmp_path, staged_dataset, m
             seen.last = self, base_env, Path(binary), Path(binary).stat()
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   load_bias=0, patch_loc=int(self.patch_loc, 16),
                                    concrete_oracle='qasan-main-v2'), b'', b''
 
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
@@ -259,6 +260,7 @@ def test_session_discards_stale_or_failed_worker(tmp_path, staged_dataset, monke
                 elif change == 'incomplete':
                     raw = None
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   load_bias=0, patch_loc=int(self.patch_loc, 16),
                                    concrete_oracle='qasan-main-v2'), b'', raw
 
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
@@ -285,6 +287,7 @@ def test_abandoned_session_releases_workspace(tmp_path, staged_dataset, monkeypa
         def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   load_bias=0, patch_loc=int(self.patch_loc, 16),
                                    concrete_oracle='qasan-main-v2'), b'', b''
 
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
@@ -321,6 +324,7 @@ def test_repeated_workers_stage_only_frozen_runtime_files(tmp_path, monkeypatch,
             (cwd / 'leftover').symlink_to(dataset.workdir)
             self.run_results = SimpleNamespace(success=True, timed_out=False)
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
+                                   load_bias=0, patch_loc=int(self.patch_loc, 16),
                                    concrete_oracle='qasan-main-v2'), b'', b''
 
     from taosc_llm.evaluation import _EvaluationSession
@@ -402,7 +406,7 @@ def test_execution_identity_binds_qasan_preload_bytes(tmp_path, monkeypatch):
     assert execution.execution_identity()['qasan_library'] is None
 
 
-def test_execution_identity_binds_shared_native_implementation(tmp_path, monkeypatch):
+def test_execution_identity_ignores_live_python_edits(tmp_path, monkeypatch):
     from binradar import native_exec
 
     monkeypatch.setattr(execution.paths, 'QASAN_QEMU_BIN', str(tmp_path / 'absent-qemu'))
@@ -412,7 +416,7 @@ def test_execution_identity_binds_shared_native_implementation(tmp_path, monkeyp
     first = execution.execution_identity()
     implementation.write_bytes(b'changed native implementation')
     second = execution.execution_identity()
-    assert first['native'] != second['native']
+    assert first == second
 
 
 def test_execution_identity_binds_allowed_native_environment(tmp_path, monkeypatch):
@@ -518,18 +522,55 @@ def test_unexpected_execution_contract_error_is_not_ignored_timeout(tmp_path, mo
         evaluation.evaluate_dataset(dataset, '0', include_poc=False, cache_dir=tmp_path / 'cache')
 
 
-@pytest.mark.parametrize('destination', [0, 0x20])
-def test_pie_candidate_capability_is_explicit_not_false_execution(tmp_path, destination):
+@pytest.mark.parametrize('bias', [None, 0x31000000, 0x6500000000])
+def test_pie_candidate_requires_observed_bias_and_exact_e9_map(tmp_path, monkeypatch, bias):
+    from binradar.binradar_taosc_predicates import (
+        CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_REGS, CACHED_SNAPSHOT_VERSION)
     dataset = FixtureDataset(tmp_path)
-    dataset.manifest['patch']['destination'] = destination
     header = bytearray(20)
     header[:6] = b'\x7fELF\x02\x01'
     header[16:18] = (3).to_bytes(2, 'little')
-    dataset.artifact('fixture.brcached').write_bytes(header)
-    dataset.manifest['artifacts']['fixture.brcached']['sha256'] = sha256(dataset.artifact('fixture.brcached'))
+    binary = dataset.artifact('fixture.brcached')
+    binary.write_bytes(header)
+    sidecar = dataset.artifact('fixture.brcached.brobs.json')
+    sidecar.write_text(json.dumps({**json.loads(sidecar.read_text()), 'artifact_sha256': sha256(binary)}))
+    for path in (binary, sidecar):
+        dataset.manifest['artifacts'][path.name]['sha256'] = sha256(path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
-    with pytest.raises(ExecutionUnavailable, match='pie-descriptor-relocation-capability-unavailable'):
-        execution.execute_capture(dataset, case, 'p1', tmp_path / 'owned')
+    class Runner(PrivateQemuRunner):
+        def load_instruction_map(self, binary):
+            return {0xffffffffffffffe0: 0x12}
+        def e9_metadata_for_binary(self, binary):
+            return '0xffffffffffffff00-0x0', []
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            image = f'[main-image] [load-bias {bias:x}]\n' if bias is not None else ''
+            probe = execution.verifier.BinRadarProbeResult.from_log(
+                image + '[patch-info] [set true] [location 10]\n'
+                f'[patch-cov] [location {(bias or 0) + 0x10:x}] [covered true] [hits 1]\n'
+                '[qemu-exit] [kind crash] [detail target crash]\n[exit] [result crash]\n'
+                '[fault-addr] [idx 0] [addr ffffffffffffffe0] [symbol target]\n')
+            self._normalize_probe(probe, binary)
+            raw = (CACHED_SNAPSHOT_HEADER.pack(CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION, 0, 1, 0, 0, 0, 0)
+                   + CACHED_SNAPSHOT_REGS.pack(*([0] * 16)))
+            return probe, b'[patch] [id 0] [br 1] [v 0]\n', raw
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    if bias is None:
+        with pytest.raises(ExecutionUnavailable, match='pie-load-bias-unavailable'):
+            execution.execute_capture(dataset, case, 'p1', tmp_path / 'owned')
+    else:
+        result = execution.execute_capture(dataset, case, 'p1', tmp_path / 'owned')
+        assert result['complete'] and result['branches'] == [1]
+        assert result['load_bias'] == bias
+        assert result['outcome']['fault_addr'] == 0x12
+        assert result['outcome']['fault_source'] == 'relocated'
+
+
+def test_pie_coverage_must_match_runtime_site():
+    assert execution.verifier.BinRadarProbeResult.from_log(
+        '[main-image] [load-bias 71234000]\n[patch-info] [set true] [location 10]\n'
+        '[patch-cov] [location 71234011] [covered true] [hits 1]\n'
+        '[qemu-exit] [kind end] [detail exit]\n[exit] [result ok]\n') is None
 
 
 @pytest.mark.parametrize("expression", ["o0", "1 || o0", "0 && valid(o0)"])
