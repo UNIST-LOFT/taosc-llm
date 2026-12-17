@@ -18,7 +18,7 @@ from pathlib import Path
 from threading import get_native_id
 
 from .._report import encode_report
-from ..dataset import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes, encode_capture_bytes
+from binradar.binradar_capture import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes, encode_capture_bytes
 
 
 class JournalError(ValueError):

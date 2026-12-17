@@ -32,7 +32,8 @@ from binradar.binradar_verifier import CONCRETE_ORACLE
 from binradar.native_exec import ExecutionUnavailable, sha256
 
 from ._report import finalize_report
-from .dataset import PreparedDataset, _case_rows, _copy_json, load_dataset, read_capture_bytes
+from binradar.binradar_capture import read_capture_bytes
+from .dataset import PreparedDataset, _case_rows, _copy_json, load_dataset
 from .execution import _Workspaces, _is_pie, _versioned_runtime, execute_capture, execution_identity
 from .family import parse_candidate
 

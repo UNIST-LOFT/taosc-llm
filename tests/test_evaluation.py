@@ -11,7 +11,7 @@ import pytest
 
 from binradar import binradar_taosc_predicates as predicates
 from binradar.binradar_taosc_predicates import (
-    CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION,
+    CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC,
     CACHED_SNAPSHOT_REGS, CACHED_SNAPSHOT_CLAMPS, CACHED_SNAPSHOT_FLAG_CWE805,
 )
 from taosc_llm import evaluation
@@ -84,7 +84,8 @@ def capture(dataset, *, values=(0,), branches=(0,), descriptor='p0', normal=Fals
         # BinRadar register layout uses rax at index 0.
         registers[0] = value
         flags = CACHED_SNAPSHOT_FLAG_CWE805 if cwe else 0
-        raw += CACHED_SNAPSHOT_HEADER.pack(CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION, 0, branch, 0, flags, 0, 0)
+        # Dense v3 remains a supported historical representative.
+        raw += CACHED_SNAPSHOT_HEADER.pack(CACHED_SNAPSHOT_MAGIC, 3, 0, branch, 0, flags, 0, 0)
         if cwe:
             clamps = [(100, 200)] + [(0, 0)] * 255
             raw += CACHED_SNAPSHOT_CLAMPS.pack(*(cell for clamp in clamps for cell in clamp))

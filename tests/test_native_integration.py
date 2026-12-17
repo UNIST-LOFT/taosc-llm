@@ -17,7 +17,8 @@ from binradar.binradar_taosc_predicates import (
 import pytest
 from elftools.elf.elffile import ELFFile
 from taosc_llm.builder import generate_patch
-from taosc_llm.dataset import load_dataset, read_capture_bytes
+from binradar.binradar_capture import read_capture_bytes
+from taosc_llm.dataset import load_dataset
 from taosc_llm.fixture import prepare_fixture
 
 ASSEMBLY = """\

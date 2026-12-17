@@ -13,7 +13,8 @@ from elftools.elf.elffile import ELFFile
 from binradar import binradar_taosc_predicates as predicates
 
 from .analysis import prepare_analysis
-from .dataset import (PreparedDataset, _load_runtime_manifest, canonical, encode_capture_bytes,
+from binradar.binradar_capture import encode_capture_bytes
+from .dataset import (PreparedDataset, _load_runtime_manifest, canonical,
                       load_dataset, read_json, sha256)
 from .execution import _copy_artifact
 
@@ -145,13 +146,19 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
         if any(state.is_CWE805 != cwe805 or len(state.stack) != stack_size for state in states):
             raise ValueError("capture family/stack mismatch")
         iteration = frame.iteration
-        stem = Path(snapshot).stem
+        stem = Path(sidecar).stem
         metadata = _copy(Path(sidecar), root, f"captures/{stem}.sbsv")
-        suffix, stored = encode_capture_bytes(raw)
+        if snapshot.endswith(".brch.zlib"):
+            suffix, stored = ".brch.zlib", None
+        else:
+            suffix, stored = encode_capture_bytes(raw)
         brch = {"path": f"captures/{stem}{suffix}", "sha256": hashlib.sha256(raw).hexdigest()}
         if suffix == ".brch.zlib":
             brch["encoding"] = "zlib"
-        (root / brch["path"]).write_bytes(stored)
+        if stored is None:
+            _copy_artifact(Path(snapshot), root / brch["path"])
+        else:
+            (root / brch["path"]).write_bytes(stored)
         del raw, stored, states
         branches = group.branches
         outcome = {"outcome": data["outcome"], "fault_valid": data["fault-valid"],

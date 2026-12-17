@@ -353,15 +353,30 @@ def test_preparation_reads_one_wire_copy_and_owns_writable_inputs(tmp_path, monk
     assert frozen.read_bytes() == source.read_bytes()
 
 
-def test_compressed_mutation_is_independent_and_authenticates_wire_bytes(tmp_path):
+@pytest.mark.parametrize("producer_compressed", [False, True])
+def test_compressed_mutation_is_independent_and_authenticates_wire_bytes(tmp_path, monkeypatch, producer_compressed):
     config, work, concrete = preparation_inputs(tmp_path, "ERM CWE-805")
     mutation = mutation_inputs(tmp_path, work)
     original = next((mutation / "binradar-feedback").glob("*.brch"))
     raw = original.read_bytes()
+    expected_name = original.name + ".zlib"
+    if producer_compressed:
+        encoded = original.with_name(expected_name)
+        encoded.write_bytes(zlib.compress(raw, 1))
+        sidecar = original.with_suffix(".sbsv")
+        sidecar.write_text(sidecar.read_text().replace(original.name, encoded.name))
+        original.unlink()
+        original = encoded
+        from taosc_llm import preparation
+        monkeypatch.setattr(preparation, "encode_capture_bytes",
+                            lambda _: pytest.fail("already-compressed capture was recompressed"))
     dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
     capture = dataset.case("function:2")["capture"]
     path = dataset.root / capture["path"]
-    assert path.name == original.name + ".zlib" and path.stat().st_size < len(raw)
+    assert path.name == expected_name and path.stat().st_size < len(raw)
+    if producer_compressed:
+        assert path.read_bytes() == original.read_bytes()
+        assert not path.samefile(original)
     assert capture["sha256"] == hashlib.sha256(raw).hexdigest()
     original.write_bytes(b"changed producer")
     assert dataset.capture_bytes(capture) == raw

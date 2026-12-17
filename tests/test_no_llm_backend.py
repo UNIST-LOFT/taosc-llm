@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from taosc_llm import analysis, evaluation, execution, poc, publication
-from taosc_llm.dataset import read_capture_bytes
+from binradar.binradar_capture import read_capture_bytes
 from taosc_llm.family import parse_candidate
 from taosc_llm.preparation import prepare_dataset
 from test_preparation import mutation_inputs, preparation_inputs

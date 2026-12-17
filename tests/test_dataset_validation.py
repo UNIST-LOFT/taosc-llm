@@ -9,6 +9,7 @@ import zlib
 
 import pytest
 
+from binradar import binradar_capture as capture_storage
 from taosc_llm import analysis, dataset as storage
 from taosc_llm.dataset import canonical, load_dataset, sha256
 from taosc_llm.preparation import prepare_dataset
@@ -459,27 +460,27 @@ def test_load_returns_independently_authenticating_unscoped_dataset(dataset):
 
 def test_owned_capture_storage_preserves_raw_compatibility_and_size_limit(tmp_path, monkeypatch):
     limit = 24 * 1024
-    monkeypatch.setattr(storage, "MAX_COMPRESSED_CAPTURE_BYTES", limit)
+    monkeypatch.setattr(capture_storage, "MAX_COMPRESSED_CAPTURE_BYTES", limit)
     raw = bytes(limit)
-    suffix, encoded = storage.encode_capture_bytes(raw)
+    suffix, encoded = capture_storage.encode_capture_bytes(raw)
     assert suffix == ".brch.zlib" and len(encoded) < len(raw) // 10
-    assert storage.decompress_capture_bytes(encoded) == raw
+    assert capture_storage.decompress_capture_bytes(encoded) == raw
     oversized = raw + b"x"
     with pytest.raises(ValueError, match="too-large"):
-        storage.decompress_capture_bytes(zlib.compress(oversized))
+        capture_storage.decompress_capture_bytes(zlib.compress(oversized))
     with pytest.raises(ValueError, match="too-large"):
-        storage.decompress_capture_bytes(oversized)
+        capture_storage.decompress_capture_bytes(oversized)
     path = tmp_path / "oversized.brch.zlib"
     path.write_bytes(oversized)
     with pytest.raises(ValueError, match="too-large"):
-        storage.read_capture_bytes(path)
+        capture_storage.read_capture_bytes(path)
     # Raw files have no codec limit. Never guess compression from their contents.
     for data in (b"", encoded, oversized, hashlib.shake_256(b"noise").digest(limit)):
-        suffix, physical = storage.encode_capture_bytes(data)
+        suffix, physical = capture_storage.encode_capture_bytes(data)
         assert suffix == ".brch"
         path = tmp_path / ("raw" + suffix)
         path.write_bytes(physical)
-        assert storage.read_capture_bytes(path) == data
+        assert capture_storage.read_capture_bytes(path) == data
 
 
 def test_owned_capture_rejects_invalid_streams_and_unauthenticated_aliases(dataset, tmp_path):

@@ -21,7 +21,8 @@ from binradar.native_exec import (
     ExecutionUnavailable, PrivateQemuRunner, native_environment, sha256,
 )
 
-from .dataset import _ValidatedDataset, encode_capture_bytes
+from binradar.binradar_capture import encode_capture_bytes
+from .dataset import _ValidatedDataset
 
 
 def _copy_artifact(source: Path, destination: Path, *, preserve_mode=True) -> None:
