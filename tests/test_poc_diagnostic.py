@@ -194,3 +194,41 @@ def test_fault_stack_bound_does_not_expose_all_frames_inline(tmp_path):
     assert len(diagnostic["fault_stack"]) == 6 and diagnostic["stack_truncated"]
     assert "frame_11" not in context.initial_prompt()
     assert "frame_11" in query(context, "get_patch_context", view="poc_log")["text"]
+
+
+def test_qasan_heap_report_followed_by_guest_sigsegv_deadlysignal(tmp_path):
+    log = """=================================================================
+==42==ERROR: QEMU-AddressSanitizer: heap-buffer-overflow on address 0x40100010 at pc 0x000000401189 bp 0x7fffffffdb00 sp 0x7fffffffdae0
+WRITE of size 1 at 0x40100010 thread T42
+    #0 0x000000401189 in overflow (/secret/build/target+0x1189)
+    #1 0x0000004011c0 in main (/secret/build/target+0x11c0)
+
+allocated by thread T42 here:
+    #0 0x00007ffff7450010 in __libqasan_malloc (/secret/lib/libqasan.so+0x4010)
+    #1 0x000000401170 in main (/secret/build/target+0x1170)
+
+SUMMARY: QEMU-AddressSanitizer: heap-buffer-overflow (/secret/build/target+0x1189)
+==42==ABORTING
+QEMU-AddressSanitizer:DEADLYSIGNAL
+=================================================================
+==42==ERROR: QEMU-AddressSanitizer: SEGV on unknown address 0x40100010 (pc 0x000000401189 bp 0x7fffffffdb00 sp 0x7fffffffdae0 T42)
+    #0 0x000000401189 in overflow (/secret/build/target+0x1189)
+    #1 0x0000004011c0 in main (/secret/build/target+0x11c0)
+
+SUMMARY: QEMU-AddressSanitizer: (/secret/build/target+0x1189)
+==42==ABORTING
+"""
+    context = context_for(tmp_path, log)
+    diagnostic = private_diagnostic(context)
+    assert diagnostic["status"] == "recognized"
+    assert diagnostic["error"] == "heap-buffer-overflow on address 0x40100010"
+    assert diagnostic["reported_address"] == "0x40100010"
+    assert diagnostic["reported_pc"] == "0x401189"
+    assert diagnostic["access"] == {"operation": "WRITE", "size": 1}
+    assert len(diagnostic["fault_stack"]) == 2
+    assert "overflow" in diagnostic["fault_stack"][0]
+    assert "__libqasan_malloc" not in context.initial_prompt()
+    assert "DEADLYSIGNAL" not in context.initial_prompt()
+    page = query(context, "get_patch_context", view="poc_log")
+    assert page["ok"] and "__libqasan_malloc" in page["text"] and "DEADLYSIGNAL" in page["text"]
+    assert "/secret/" not in json.dumps(page)
