@@ -717,6 +717,67 @@ def test_tool_exposes_replay_only_through_host_context(run_dir, dataset):
         denied = context.call_tool("test_candidate", args)
         assert denied["ok"] is False and denied["error"]["code"] == "invalid_arguments"
 
+
+@pytest.mark.parametrize('response,reason', [
+    (None, 'socket unavailable'),
+    ([{'error': 'invalid request'}], 'rejected the batch'),
+    ([], 'without a terminal row'),
+])
+def test_candidate_propagates_replay_failure(run_dir, dataset, response, reason):
+    from taosc_llm.context import prepare_context
+
+    context = prepare_context(dataset, run_dir=run_dir.parent / 'run',
+                              replay_socket=run_dir / replay.SOCKET_NAME)
+    server = serve(run_dir, [response]) if response is not None else None
+    try:
+        with pytest.raises(replay.ReplayError, match=reason):
+            context.call_tool('test_candidate', {'context_id': context.context_id, 'predicate': '1'})
+    finally:
+        if server is not None:
+            server.close()
+
+
+def test_synthesis_cancels_adapter_on_replay_capture_failure(run_dir, dataset, tmp_path, monkeypatch):
+    import asyncio
+    import sys
+    from taosc_llm import synthesis
+    from taosc_llm.context import prepare_context
+    from taosc_llm.provider import ProviderConfig
+
+    context = prepare_context(dataset, run_dir=tmp_path / 'run', replay_socket=run_dir / replay.SOCKET_NAME)
+    provider = ProviderConfig(api_key='offline-only', base_url='https://example.invalid/v1', model='offline')
+    # Exercise the real bridge, including its cancellation handshake, without a provider.
+    adapter = '''import json, sys
+start = json.loads(sys.stdin.readline())
+envelope = {key: start[key] for key in ('protocol_version', 'run_id')}
+args = {'context_id': start['context_id'], 'predicate': 'rax < 0'}
+print(json.dumps({**envelope, 'type': 'tool_request', 'request_id': 'test', 'tool': 'test_candidate',
+                  'context_id': start['context_id'], 'arguments': args}), flush=True)
+assert json.loads(sys.stdin.readline())['type'] == 'cancel'
+print(json.dumps({**envelope, 'type': 'turn_failed', 'request_id': start['request_id'],
+                  'error_code': 'cancelled', 'remote_settled': True, 'request_count': 1,
+                  'retry_after_seconds': None, 'http_status': None}))
+sys.exit(1)
+'''
+    monkeypatch.setattr(synthesis, 'adapter_command', lambda _: [sys.executable, '-c', adapter])
+    row = capture_row(dataset, run_dir)
+    Path(row['capture']['path']).write_bytes(b'truncated')
+    server = serve(run_dir, [[row, *rows((3,)), done()]])
+    try:
+        with pytest.raises(replay.ReplayError, match='capture authentication failed'):
+            asyncio.run(synthesis.synthesize_context(context, provider))
+    finally:
+        server.close()
+    assert len(evaluate_requests(server)) == 1
+    saved = json.loads((context.run_dir / 'run.json').read_text())
+    assert saved['status'] == 'infrastructure_error' and saved['error_type'] == 'ReplayError'
+    assert saved['verified'] is False
+    journal = context.run_dir / 'trials/1/turn-1.jsonl'
+    frames = [json.loads(line)['frame'] for line in journal.read_text().splitlines()]
+    assert [frame['type'] for frame in frames] == ['start_turn', 'tool_request', 'cancel', 'turn_failed']
+    assert frames[-1]['error_code'] == 'cancelled'
+
+
 def test_model_tool_shares_live_bridge_and_never_sees_the_endpoint(run_dir, dataset):
     """The Pi-facing tool reaches the same snapshot the host configured."""
     from taosc_llm.context import prepare_context

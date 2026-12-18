@@ -377,6 +377,77 @@ def test_changed_private_copy_never_reaches_runner(tmp_path, monkeypatch, change
     assert (tmp_path / 'input').read_bytes() == b'input'
 
 
+@pytest.fixture
+def guix_qasan(tmp_path, monkeypatch):
+    qemu = tmp_path / 'store/bin/afl-qemu-trace'
+    library = tmp_path / 'store/lib/afl/libqasan.so'
+    profile = tmp_path / 'profile/bin/afl-qemu-trace'
+    for path in (qemu, library, profile):
+        path.parent.mkdir(parents=True)
+    qemu.write_bytes(b'host tracer')
+    library.write_bytes(b'Guix preload')
+    library.chmod(0o755)
+    profile.symlink_to(qemu)
+    monkeypatch.setattr(execution.paths, 'QASAN_QEMU_BIN', str(profile))
+    monkeypatch.setenv('AFL_PATH', '/untrusted-parent-runtime')
+    return qemu, library
+
+
+def test_qasan_override_is_host_only(tmp_path, monkeypatch):
+    import runpy
+
+    override = str(tmp_path / 'bin/afl-qemu-trace')
+    monkeypatch.setenv('BINRADAR_QASAN_QEMU', override)
+    assert runpy.run_path(execution.paths.__file__)['QASAN_QEMU_BIN'] == override
+    assert 'BINRADAR_QASAN_QEMU' not in execution.native_environment()
+    monkeypatch.setenv('BINRADAR_QASAN_QEMU', '')
+    defaults = runpy.run_path(execution.paths.__file__)
+    assert defaults['QASAN_QEMU_BIN'] == str(defaults['_CHECKOUT'] / 'utils/binradar-aflplusplus/afl-qemu-trace')
+
+
+def test_qasan_profile_resolves_guix_preload_and_prefers_sibling(guix_qasan, tmp_path):
+    qemu, library = guix_qasan
+    paths = execution.paths
+    runner = execution.verifier.BinRadarQemuRunner(str(tmp_path), 'fixture', '@@', '0x10')
+    assert paths.qasan_library(qemu) == paths.qasan_library() == library
+    assert paths.qasan_library_dir() == library.parent
+    assert runner.get_env_for_exec('0', binary=runner.original_binary())['AFL_PATH'] == str(library.parent)
+
+    sibling = qemu.with_name('libqasan.so')
+    sibling.symlink_to(library)
+    assert paths.qasan_library() == sibling
+    assert paths.qasan_library_dir(qemu) == qemu.parent
+    sibling.unlink()
+    library.unlink()
+    assert paths.qasan_library() == sibling
+    assert paths.qasan_library_dir() == qemu.parent
+    assert runner.get_env_for_exec('0', binary=runner.original_binary())['AFL_PATH'] == '/untrusted-parent-runtime'
+
+
+def test_private_qasan_command_requires_loadable_guix_preload(guix_qasan, tmp_path):
+    qemu, library = guix_qasan
+    runner = PrivateQemuRunner(str(tmp_path), 'fixture', '@@', '0x10')
+    args = runner.original_binary(), str(tmp_path / 'input')
+    assert runner.get_qemu_stacktrace_command_for_binary(*args)[0] == str(qemu)
+    sibling = qemu.with_name('libqasan.so')
+    sibling.touch(mode=0o400)
+    with pytest.raises(ExecutionUnavailable, match='qasan-library-unavailable'):
+        runner.get_qemu_stacktrace_command_for_binary(*args)
+    sibling.unlink()
+    library.chmod(0o400)
+    with pytest.raises(ExecutionUnavailable, match='qasan-library-unavailable'):
+        runner.get_qemu_stacktrace_command_for_binary(*args)
+
+
+def test_execution_identity_binds_guix_preload_bytes(guix_qasan):
+    qemu, library = guix_qasan
+    first = execution.execution_identity()
+    assert first['qemu'] == sha256(qemu)
+    assert first['qasan_library'] == sha256(library)
+    library.write_bytes(b'changed Guix preload')
+    assert execution.execution_identity()['qasan_library'] != first['qasan_library']
+
+
 @pytest.mark.parametrize('present', [False, True])
 def test_private_qasan_command_requires_loadable_sibling(tmp_path, monkeypatch, present):
     qemu = tmp_path / 'afl-qemu-trace'
@@ -434,7 +505,8 @@ def test_execution_identity_binds_allowed_native_environment(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize('original', [False, True])
-def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, original):
+def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, original, guix_qasan):
+    _, library = guix_qasan
     dataset = FixtureDataset(tmp_path)
     case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
     class Runner(PrivateQemuRunner):
@@ -443,14 +515,13 @@ def test_silent_preload_failure_is_not_an_observation(tmp_path, monkeypatch, ori
         def e9_metadata_for_binary(self, binary):
             return '', []
         def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
-            assert base_env['AFL_PATH'] == str(Path(execution.paths.QASAN_QEMU_BIN).resolve().parent)
+            assert base_env['AFL_PATH'] == str(library.parent)
             self.run_results = SimpleNamespace(
                 success=True, timed_out=False,
                 stderr="ERROR: ld.so: object '/host/libqasan.so' from LD_PRELOAD cannot be preloaded (cannot open shared object file): ignored.\n")
             return SimpleNamespace(exit_info='ok', patch_hit_cnt=0, concrete_fault_addr=None,
                                    concrete_oracle='qasan-main-v2'), b'', b''
     monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
-    monkeypatch.setenv('AFL_PATH', '/untrusted-parent-runtime')
     with pytest.raises(ExecutionUnavailable, match='qasan-preload-unavailable'):
         if original:
             execution.execute_original(dataset, case, tmp_path / 'owned')

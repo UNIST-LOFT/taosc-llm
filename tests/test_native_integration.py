@@ -334,8 +334,8 @@ def test_real_cached_zero_runs_through_execution_worker(tmp_path, link_mode):
 
     gcc = require_native_tools()
     qemu = Path(paths.QASAN_QEMU_BIN)
-    if not qemu.is_file() or not qemu.with_name('libqasan.so').is_file():
-        pytest.skip('real execution worker requires QASAN and its sibling library')
+    if not qemu.is_file() or not paths.qasan_library(qemu).is_file():
+        pytest.skip('real execution worker requires QASAN and libqasan')
     workdir = tmp_path / 'workdir'
     workdir.mkdir()
     source = tmp_path / 'fixture.S'

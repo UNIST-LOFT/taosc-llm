@@ -274,7 +274,7 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         patch_id = '0'
         environment = native_environment()
         environment.update(HOME=str(work), TMPDIR=str(work), LC_ALL='C',
-                           AFL_PATH=str(Path(paths.QASAN_QEMU_BIN).resolve().parent),
+                           AFL_PATH=str(paths.qasan_library_dir()),
                            AFL_USE_QASAN='1', PATCH_ID=patch_id, TAOSC_PRED=descriptor,
                            BRCACHE_STACK_SIZE=str(runner.brcache_stack_size))
         environment.update(_runtime_environment(dataset, runner, binary, original_binary))
@@ -371,7 +371,7 @@ CACHE_VERSION = 1
 def execution_identity() -> dict:
     """Bind the actual QASAN deployment, not mutable Python source files."""
     qemu = Path(paths.QASAN_QEMU_BIN).resolve()
-    library = qemu.with_name('libqasan.so')
+    library = paths.qasan_library(qemu)
     return {'qemu': sha256(qemu) if qemu.is_file() else None,
             'qasan_library': sha256(library) if library.is_file() else None,
             'cache_version': CACHE_VERSION,

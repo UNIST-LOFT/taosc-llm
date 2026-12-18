@@ -5,6 +5,7 @@ import secrets
 
 from .context import MAX_EXPRESSION, SynthesisContext, canonical, digest, keys, strict_json
 from .dataset import _UnknownCase
+from .replay import ReplayError
 
 STATE_PAGE_SIZE = 3
 _CLAMP_PREVIEW_SIZE = 8
@@ -533,6 +534,9 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
         return {**base, "ok": True, **result}
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}
+    except ReplayError:
+        # A failed resident is a host failure, not a query the model can correct.
+        raise
     except (ValueError, TypeError, KeyError, OSError, RecursionError):
         return {**base, "ok": False, "error": {"code": "backend_error", "message": "prepared dataset query failed"}}
 
