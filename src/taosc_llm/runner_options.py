@@ -117,6 +117,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--pi-sdk-root", type=Path)
     parser.add_argument("--max-rounds", type=_positive_int)
     parser.add_argument("--session-feedback", action="store_true")
+    parser.add_argument("--llm-slots", type=_positive_int,
+                        help="opt-in host-local synthesis capacity")
+    parser.add_argument("--llm-slot-dir", type=Path,
+                        help="shared flock pool directory (default /tmp/binradar-llm-slots-UID)")
+    parser.add_argument("--progress-file", type=Path,
+                        help="atomic diagnostic progress sidecar (not completion authority)")
     parser.add_argument("--rea")
     parser.add_argument("--analysis-timeout", type=_positive_int, default=900)
     parser.add_argument("--analysis-query-timeout", type=_positive_int, default=120)
@@ -150,6 +156,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     search_names += ("search_policy", "partial_stall_evaluations", "objective_stall_evaluations")
     args = parser.parse_args(argv)
 
+    if args.llm_slot_dir is not None and args.llm_slots is None:
+        parser.error("--llm-slot-dir requires --llm-slots")
+    if args.llm_slots is not None:
+        if args.mode not in ("llm", "paired") or args.stop_after != "synthesis" or args.resume:
+            parser.error("LLM slots require fresh --mode llm or paired with --stop-after synthesis")
+        if args.llm_slot_dir is None:
+            args.llm_slot_dir = Path(f"/tmp/binradar-llm-slots-{os.getuid()}")
     if args.mount_namespace and (args.stop_after in ("observations", "preparation") or args.resume
                                  or args.concrete_only or args.binradar_run is not None or args.dataset is not None):
         parser.error("--mount-namespace requires owned mutation generation")
@@ -244,7 +257,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     args.subject = _absolute(args.subject if args.subject is not None else args.cwd, args.cwd)
     args._workdir_explicit = args.workdir is not None
     args.workdir = _absolute(args.workdir if args.workdir is not None else Path("workdir-0.1.24"), args.subject)
-    for name in ("dataset", "concrete_run", "binradar_run", "replay_socket", "output", "provider_env", "pi_sdk_root", "observation_plan"):
+    for name in ("dataset", "concrete_run", "binradar_run", "replay_socket", "output", "provider_env",
+                 "pi_sdk_root", "observation_plan", "llm_slot_dir", "progress_file"):
         value = getattr(args, name)
         if value is not None:
             setattr(args, name, _absolute(value, args.cwd))

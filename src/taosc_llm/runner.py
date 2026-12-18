@@ -21,6 +21,7 @@ from binradar.process_supervisor import RunnerInterrupted, RunnerTimeout, Superv
 
 from . import prepared_run
 from .cli import COMPLETED_SYNTHESIS_STATUSES
+from .llm_slots import LlmSlots
 from .runner_options import allocate_run, parse_args
 
 _SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "partial_stall_evaluations",
@@ -75,6 +76,27 @@ def _save(root: Path, record: dict) -> None:
             os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _progress(args, root: Path, phase: str, status: str = "running") -> None:
+    path = args.progress_file
+    if path is None:
+        return
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with temporary.open("w") as stream:
+            json.dump({"pid": os.getpid(), "updated_at": time.time(), "run_directory": str(root),
+                       "mode": args.mode, "status": status, "phase": phase}, stream)
+            stream.write("\n")
+        os.replace(temporary, path)
+    except OSError:
+        pass
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _options(args) -> dict:
@@ -351,6 +373,7 @@ def _reserve_arms(args, root: Path, record: dict):
         if mode == "no-llm":
             arm.provider_env = arm.pi_sdk_root = arm.rea = arm.max_rounds = None
             arm.session_feedback = False
+            arm.llm_slots = arm.llm_slot_dir = arm._llm_pool = None
         if args.output is not None:
             arm.output = root / mode
         else:
@@ -381,6 +404,11 @@ class Experiment:
         for key in ("error", "cleanup_error", "synthesis", "synthesis_result"):
             record.pop(key, None)
         self.persist()
+        self.progress(f"{args.mode}:starting")
+
+    def progress(self, phase: str, status: str = "running") -> None:
+        owner = self.owner or self
+        _progress(owner.args, owner.root, phase, status)
 
     def persist(self):
         self.record["updated_at"] = time.time()
@@ -395,6 +423,9 @@ class Experiment:
                  "stderr": str(stderr), "status": "running"}
         self.attempt["stages"].append(stage)
         self.persist()
+        phase = ({"llm": "llm", "no-llm": "no_llm"}.get(self.args.mode)
+                 if name == "synthesis" else None)
+        self.progress(phase or f"{self.args.mode}:{name}")
         job = self.supervisor.start(command, cwd=cwd, stdout=stdout, stderr=stderr, name=name)
         stage["pid"] = job.pid
         self.persist()
@@ -686,6 +717,34 @@ class Experiment:
             raise StageFailure("paired datasets disagree on frozen evidence")
         owner.persist()
 
+    @contextmanager
+    def _llm_admission(self):
+        pool = getattr(self.args, "_llm_pool", None)
+        if pool is None:
+            yield
+            return
+        started = time.monotonic()
+        gate = {"directory": str(pool.directory), "capacity": pool.capacity, "wait_started_at": time.time()}
+        self.record["llm_gate"] = self.attempt["llm_gate"] = gate
+        if self.owner is not None:
+            self.owner.record["llm_gate"] = gate
+            self.owner.persist()
+        self.persist()
+        self.progress("wait_llm")
+        with pool.acquire(self.health) as (descriptor, index):
+            gate.update(admitted_at=time.time(), wait_seconds=time.monotonic() - started, slot=index)
+            if self.owner is not None:
+                self.owner.persist()
+            self.persist()
+            held = self.supervisor.held_fds
+            self.supervisor.held_fds = (*held, descriptor)
+            try:
+                yield
+            finally:
+                # Only synthesis's guardian inherits this FD. Earlier producer
+                # guardians and later shutdown helpers must not retain a slot.
+                self.supervisor.held_fds = held
+
     def synthesize(self, dataset: Path) -> int:
         args = self.args
         command = _python("taosc_llm.no_llm" if args.mode == "no-llm" else "taosc_llm",
@@ -707,7 +766,8 @@ class Experiment:
                 command.extend(("--pi-sdk-root", str(args.pi_sdk_root)))
             if args.session_feedback:
                 command.append("--session-feedback")
-        self.stage("synthesis", command)
+        with self._llm_admission():
+            self.stage("synthesis", command)
         output = self.log / "synthesis.json"
         result = _read_json(output)
         if args.mode == "no-llm":
@@ -907,6 +967,8 @@ class Experiment:
         if self.owner is not None:
             self.owner.record["arms"][self.args.mode].update(status=status, exit_code=code)
             self.owner.persist()
+        else:
+            self.progress(status, status)
 
 
 def _execute(args, root, record, *, held_fds=()) -> int:
@@ -984,6 +1046,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         _preflight(args)
+        args._llm_pool = LlmSlots(args.llm_slot_dir, args.llm_slots) if args.llm_slots is not None else None
         root = allocate_run(args)
         with _directory_lock(root) as run_lock:
             record = _resume_record(root, args) if args.resume else _new_record(args, root)

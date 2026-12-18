@@ -1346,3 +1346,285 @@ def test_selected_single_explicit_stop_keeps_unverified_publication(
     assert result["verified"] is False and result["binradar_verification"] == "not_run"
     assert result["verification"]["final_observed"] is False
     assert not contract["calls"]
+
+
+def _await_admission_state(predicate, timeout=10):
+    import time
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() >= deadline:
+            pytest.fail("isolated runner did not reach the expected admission state")
+        time.sleep(0.01)
+
+
+@pytest.fixture
+def slot_runners(tmp_path):
+    """Independent runner interpreters and real guardians; substitute only payloads."""
+    import os
+    import subprocess
+
+    script = r'''
+import json, os, sys
+from pathlib import Path
+from taosc_llm import runner
+base, pool, capacity, mode, behavior, deadline = sys.argv[1:]
+base, pool = Path(base), Path(pool)
+runner._preflight = lambda args: None
+warm = {"status": "not_rejected", "predicate": None, "verified": False}
+runner._cli = lambda *args: [sys.executable, "-c",
+    "from pathlib import Path; Path(" + repr(str(base / "warm")) + ").touch(); print(" + repr(json.dumps(warm)) + ")"]
+payload = r"""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+base, pool, behavior, mode = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+def event(kind):
+    with (pool / 'events').open('a') as stream:
+        stream.write(kind + ' ' + base.name + '\n')
+if behavior in ('failure', 'timeout', 'interrupt', 'death', 'health'):
+    descendant = PACKED_DESCENDANT
+    subprocess.Popen([sys.executable, '-c', descendant, str(base), str(pool)])
+    while not (base / 'descendant-ready').exists():
+        time.sleep(.005)
+event('start')
+(base / 'started').touch()
+if behavior == 'failure':
+    raise SystemExit(1)
+while not (base / 'release').exists():
+    time.sleep(.01)
+event('end')
+result = {'verified': False, 'binradar_verification': 'not_run', 'predicate': None}
+if mode == 'no-llm':
+    result.update(schema_version=1, engine='taosc-llm-no-llm', termination='evidence-unavailable')
+else:
+    result.update(status='abstained')
+print(json.dumps(result))
+"""
+# A setsid grandchild checks the lock during graceful drain. It does not
+# inherit the slot itself: only its dedicated guardian is allowed that FD.
+descendant = r"""
+import fcntl, json, os, signal, sys, time
+from pathlib import Path
+base, pool = Path(sys.argv[1]), Path(sys.argv[2])
+os.setsid()
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+def drained(*args):
+    descriptor = os.open(pool / 'slot-0', os.O_RDWR)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            retained = False
+        except BlockingIOError:
+            retained = True
+        (base / 'drained').write_text(json.dumps({'retained': retained, 'pid': os.getpid()}))
+    finally:
+        os.close(descriptor)
+    raise SystemExit(0)
+signal.signal(signal.SIGTERM, drained)
+(base / 'descendant-ready').touch()
+while True:
+    time.sleep(1)
+"""
+payload = payload.replace('PACKED_DESCENDANT', repr(descendant))
+runner._python = lambda module, *args: [sys.executable, '-c', payload, str(base), str(pool), behavior, mode]
+health = runner.Experiment.health
+def check(self):
+    health(self)
+    if (base / 'health-failure').exists():
+        raise runner.StageFailure('fixture resident exited')
+runner.Experiment.health = check
+argv = ['--mode', mode, '--output', str(base / 'run'), '--progress-file', str(base / 'progress.json'),
+        '--graceful-timeout', '.15', '--stage-timeout', deadline]
+if mode == 'generation':
+    argv[1] = 'no-llm'
+    argv += ['--stop-after', 'generation', '--subject', str(base), '--workdir', str(base)]
+    def prepare(self):
+        self.stage('concrete', [sys.executable, '-c', 'from pathlib import Path; Path(' + repr(str(base / 'generated')) + ').touch()'])
+        return None
+    runner.Experiment.prepare = prepare
+else:
+    argv += ['--dataset', str(base / 'dataset')]
+if mode == 'llm':
+    argv += ['--provider-env', str(base / 'provider.env'), '--llm-slots', capacity, '--llm-slot-dir', str(pool)]
+raise SystemExit(runner.main(argv))
+'''
+    processes = []
+
+    def launch(name, pool=None, *, capacity=3, mode="llm", behavior="hold", hold=True, deadline=0):
+        base = tmp_path / name
+        base.mkdir()
+        pool = pool or tmp_path / "pool"
+        pool.mkdir(exist_ok=True)
+        if not hold:
+            (base / "release").touch()
+        output = (base / "stdout").open("wb")
+        errors = (base / "stderr").open("wb")
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, str(base), str(pool), str(capacity), mode, behavior, str(deadline)],
+                stdout=output, stderr=errors,
+                env={**os.environ, "PYTHONPATH": os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p)})
+        finally:
+            output.close()
+            errors.close()
+        processes.append(process)
+        return process, base
+
+    yield launch
+    for process in processes:
+        if process.poll() is None:
+            process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def _slot_phase(base):
+    path = base / "progress.json"
+    return json.loads(path.read_text())["phase"] if path.exists() else None
+
+
+def test_shared_slots_bound_independent_runners_without_blocking_other_work(tmp_path, slot_runners):
+    running = [slot_runners(f"active-{index}") for index in range(3)]
+    _await_admission_state(lambda: all((base / "started").exists() for _, base in running))
+    queued = [slot_runners(f"queued-{index}") for index in range(4)]
+    _await_admission_state(lambda: all(_slot_phase(base) == "wait_llm" for _, base in queued))
+    assert all((base / "warm").exists() and not (base / "started").exists() for _, base in queued)
+    for name, mode, pool in (("no-model", "no-llm", None), ("generation", "generation", None),
+                             ("other-pool", "llm", tmp_path / "other-pool")):
+        process, base = slot_runners(name, mode=mode, pool=pool, hold=False)
+        assert process.wait(timeout=10) == 0, (base / "stderr").read_text()
+        assert (base / ("generated" if mode == "generation" else "started")).exists()
+    for _, base in running + queued:
+        (base / "release").touch()
+    for process, base in running + queued:
+        assert process.wait(timeout=10) == 0, (base / "stderr").read_text()
+        assert _slot_phase(base) == "finished"
+    active = peak = 0
+    for line in (tmp_path / "pool/events").read_text().splitlines():
+        kind, name = line.split()
+        if name == "no-model":
+            continue
+        active += 1 if kind == "start" else -1
+        peak = max(peak, active)
+        assert 0 <= active <= 3
+    assert peak == 3 and active == 0
+
+
+def test_slot_queue_wait_does_not_consume_synthesis_stage_deadline(tmp_path, slot_runners):
+    import time
+    from taosc_llm.llm_slots import LlmSlots
+    pool = tmp_path / "deadline-pool"
+    with LlmSlots(pool, 1).acquire(lambda: None):
+        process, base = slot_runners("deadline", pool, capacity=1, hold=False, deadline=.5)
+        _await_admission_state(lambda: _slot_phase(base) == "wait_llm")
+        started = time.monotonic()
+        _await_admission_state(lambda: time.monotonic() - started > .7)
+        assert process.poll() is None and not (base / "started").exists()
+    assert process.wait(timeout=10) == 0, (base / "stderr").read_text()
+    record = json.loads((base / "run/run.json").read_text())
+    gate = record["llm_gate"]
+    synthesis = record["attempts"][0]["stages"][-1]
+    assert gate["wait_seconds"] >= .7
+    assert gate["wait_started_at"] <= gate["admitted_at"] <= synthesis["started_at"]
+
+
+@pytest.mark.parametrize("stop,code,phase", [("interrupt", 143, "interrupted"), ("health", 1, "failed")])
+def test_waiting_slot_checks_cancellation_and_health_without_provider(
+        tmp_path, slot_runners, stop, code, phase):
+    from taosc_llm.llm_slots import LlmSlots
+    pool = tmp_path / "waiting-pool"
+    with LlmSlots(pool, 1).acquire(lambda: None):
+        process, base = slot_runners("waiting", pool, capacity=1)
+        _await_admission_state(lambda: _slot_phase(base) == "wait_llm")
+        if stop == "interrupt":
+            process.terminate()
+        else:
+            (base / "health-failure").touch()
+        assert process.wait(timeout=10) == code, (base / "stderr").read_text()
+    assert not (base / "started").exists()
+    assert _slot_phase(base) == phase
+    record = json.loads((base / "run/run.json").read_text())
+    assert "admitted_at" not in record["llm_gate"]
+    assert [stage["name"] for stage in record["attempts"][0]["stages"]] == ["warm"]
+
+
+@pytest.mark.parametrize("stop,code", [
+    ("failure", 1), ("timeout", 124), ("interrupt", 130), ("death", -9), ("health", 1),
+])
+def test_synthesis_guardian_retains_slot_through_descendant_drain(tmp_path, slot_runners, stop, code):
+    import signal
+    process, base = slot_runners("stopping", capacity=1, behavior=stop,
+                                 deadline=.5 if stop == "timeout" else 0)
+    _await_admission_state(lambda: (base / "started").exists())
+    if stop in ("interrupt", "death"):
+        process.send_signal(signal.SIGINT if stop == "interrupt" else signal.SIGKILL)
+    elif stop == "health":
+        (base / "health-failure").touch()
+    assert process.wait(timeout=10) == code, (base / "stderr").read_text()
+    _await_admission_state(lambda: (base / "drained").exists())
+    assert json.loads((base / "drained").read_text())["retained"] is True
+    successor, other = slot_runners("successor", capacity=1, hold=False)
+    assert successor.wait(timeout=10) == 0, (other / "stderr").read_text()
+    assert (other / "started").exists()
+
+
+def test_selected_single_ignores_unused_slots_without_creating_pool(tmp_path, selected_contract):
+    root = tmp_path / "single-with-slots"
+    pool = tmp_path / "pool"
+    assert main(["--workdir", str(selected_contract["workdir"]), "--output", str(root), "--mode", "llm",
+                 "--llm-slots", "3", "--llm-slot-dir", str(pool)]) == 0
+    assert not pool.exists()
+
+
+def test_pool_allows_changing_capacity_across_runs_in_same_directory(tmp_path, slot_runners):
+    pool = tmp_path / "shared-pool"
+    first, base1 = slot_runners("first", pool, capacity=3, hold=False)
+    assert first.wait(timeout=10) == 0, (base1 / "stderr").read_text()
+    second, base2 = slot_runners("second", pool, capacity=5, hold=False)
+    assert second.wait(timeout=10) == 0, (base2 / "stderr").read_text()
+    third, base3 = slot_runners("third", pool, capacity=1, hold=False)
+    assert third.wait(timeout=10) == 0, (base3 / "stderr").read_text()
+    assert not (pool / "capacity").exists()
+
+
+def test_paired_admission_waits_until_neutral_arm_and_llm_warm_finish(
+        tmp_path, monkeypatch, capsys, paired_contract, slot_runners):
+    from concurrent.futures import ThreadPoolExecutor
+    from taosc_llm import runner
+    holder, base = slot_runners("holder", capacity=1)
+    _await_admission_state(lambda: (base / "started").exists())
+    root, progress = tmp_path / "pair", tmp_path / "pair-progress.json"
+    phases = []
+    publish = runner._progress
+    def capture(args, directory, phase, status="running"):
+        phases.append(phase)
+        publish(args, directory, phase, status)
+    monkeypatch.setattr(runner, "_progress", capture)
+    def release_after_warm():
+        try:
+            _await_admission_state(lambda: progress.exists() and json.loads(progress.read_text())["phase"] == "wait_llm")
+            neutral = json.loads((root / "no-llm/run.json").read_text())
+            model = json.loads((root / "llm/run.json").read_text())
+            assert neutral["status"] == "finished" and "llm_gate" not in neutral
+            assert neutral["options"]["llm_slots"] is None and neutral["options"]["llm_slot_dir"] is None
+            assert [stage["name"] for stage in model["attempts"][0]["stages"]] == ["dataset", "warm"]
+            assert model["warm"]["status"] == "not_rejected"
+            assert "taosc_llm" not in [name for name, _ in paired_contract["calls"]]
+        finally:
+            (base / "release").touch()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        release = executor.submit(release_after_warm)
+        assert main(paired_contract["arguments"] + ["--output", str(root), "--progress-file", str(progress),
+                    "--llm-slots", "1", "--llm-slot-dir", str(tmp_path / "pool")]) == 0
+        release.result(timeout=10)
+    assert holder.wait(timeout=10) == 0
+    pair = json.loads(capsys.readouterr().out)
+    model = json.loads((root / "llm/run.json").read_text())
+    assert pair["llm_gate"] == model["llm_gate"]
+    assert phases.index("no_llm") < phases.index("llm:warm") < phases.index("wait_llm") < phases.index("llm")
+    assert phases.count("finished") == 1 and phases[-1] == "finished"
+    terminal = json.loads(progress.read_text())
+    assert terminal["status"] == terminal["phase"] == "finished"
+    assert terminal["mode"] == "paired" and terminal["run_directory"] == str(root)

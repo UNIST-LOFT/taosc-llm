@@ -441,3 +441,45 @@ def test_non_collision_mkdir_error_is_propagated(tmp_path, monkeypatch, error):
     with pytest.raises(error, match="reservation denied"):
         allocate_run(args)
     assert len(attempted) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    ["--llm-slot-dir", "pool"],
+    ["--mode", "llm", "--provider-env", "provider.env", "--llm-slot-dir", "pool"],
+    ["--llm-slots", "0", "--llm-slot-dir", "pool"],
+    ["--llm-slots", "-1", "--llm-slot-dir", "pool"],
+    ["--llm-slots", "1.5", "--llm-slot-dir", "pool"],
+    ["--mode", "no-llm", "--llm-slots", "3", "--llm-slot-dir", "pool"],
+    ["--mode", "manual", "--predicate", "1", "--llm-slots", "3", "--llm-slot-dir", "pool"],
+    ["--mode", "llm", "--resume", "--output", "prior", "--llm-slots", "3", "--llm-slot-dir", "pool"],
+    *[["--mode", "llm", "--provider-env", "provider.env", "--llm-slots", "3",
+       "--llm-slot-dir", "pool", "--stop-after", stage]
+      for stage in ("observations", "preparation", "generation", "dataset", "warm")],
+])
+def test_slot_options_fail_before_filesystem_changes(tmp_path, monkeypatch, extra):
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit) as error:
+        parse_args(extra)
+    assert error.value.code == 2
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("mode", ["llm", "paired"])
+def test_slot_paths_are_bound_to_launch_directory(tmp_path, monkeypatch, mode):
+    monkeypatch.chdir(tmp_path)
+    extra = ["--observation-plan", "plan"] if mode == "paired" else []
+    args = parse_args(["--mode", mode, "--subject", "elsewhere", "--provider-env", "provider.env",
+                       "--llm-slots", "3", "--llm-slot-dir", "pool", "--progress-file", "progress/run.json", *extra])
+    assert args.llm_slots == 3
+    assert args.llm_slot_dir == tmp_path / "pool"
+    assert args.progress_file == tmp_path / "progress/run.json"
+    assert not list(tmp_path.iterdir())
+
+
+def test_llm_slots_defaults_slot_dir_when_omitted(tmp_path, monkeypatch):
+    import os
+    monkeypatch.chdir(tmp_path)
+    args = parse_args(["--mode", "llm", "--provider-env", "provider.env", "--llm-slots", "3"])
+    assert args.llm_slots == 3
+    assert args.llm_slot_dir == Path(f"/tmp/binradar-llm-slots-{os.getuid()}")
+    assert not list(tmp_path.iterdir())

@@ -2,9 +2,12 @@
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -333,8 +336,13 @@ def test_post_patch_rejects_empty_prepared_run_instead_of_unplanned_synthesis(re
 
 
 @pytest.mark.parametrize("mode", ["no-llm", "llm", "paired"])
-def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recipe_environment, mode):
+@pytest.mark.parametrize("gated", [False, True])
+def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recipe_environment, mode, gated, monkeypatch):
     subject, capture = recipe_environment
+    if gated:
+        monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOTS", "3")
+        monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOT_DIR", str(subject.parent / "slots"))
+        monkeypatch.setenv("BINRADAR_EXPERIMENT_PROGRESS", str(subject.parent / "phase.json"))
     result = subprocess.run(
         ["just", "post-patch", mode, "selected work", "saved plan"],
         cwd=subject, capture_output=True, text=True, timeout=5,
@@ -347,6 +355,12 @@ def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recip
     assert args[args.index("--run-prefix") + 1] == "post-patch-" + mode
     for option in ("--rea", "--provider-env", "--session-feedback", "--pi-sdk-root"):
         assert (option in args) == (mode in ("llm", "paired"))
+    assert ("--progress-file" in args) == gated
+    for option in ("--llm-slots", "--llm-slot-dir"):
+        assert (option in args) == (gated and mode in ("llm", "paired"))
+    if gated and mode in ("llm", "paired"):
+        assert args[args.index("--llm-slots") + 1] == "3"
+        assert args[args.index("--llm-slot-dir") + 1] == str(subject.parent / "slots")
 
 
 def test_invalid_namespace_setting_never_launches_a_producer(recipe_environment, monkeypatch):
@@ -411,42 +425,236 @@ def test_batch_post_patch_preserves_planning_timeout_environment(
     assert (log_dir / target_dir / subject.name).is_file()
 
 
-@pytest.fixture
-def experiment(tmp_path):
-    if shutil.which("just") is None or shutil.which("parallel") is None:
-        pytest.skip("just and GNU Parallel are required")
-    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
-    # File-only subjects: a repeated concrete run would overwrite the retained corpus.
-    recipe = r'''
-taosc-init work:
-    mkdir -- {{quote(work)}}
-br-gen-con work:
-    mkdir -p {{quote(work)}}/out/br-gen-con
-    echo fresh > {{quote(work)}}/out/br-gen-con/corpus
-binradar-select-patch work corpus flag patch:
-    test -s {{quote(corpus)}}/corpus && test {{quote(flag)}} = --output
-    mkdir -- {{quote(patch)}}
-    cp selection.json {{quote(patch)}}/patch-selection.json
-post-patch stage patch plan:
-    #!/usr/bin/env bash
-    set -eu
-    plan={{quote(plan)}}; stage={{quote(stage)}}
-    if [[ $stage == plan ]]; then mkdir -p "$(dirname "$plan")"; mkdir "$plan"; exit; fi
-    test -d "$plan"
-    touch "$plan/$stage"
-    test ! -e "fail-$stage"
+_CAMPAIGN_STAGES = (
+    "taosc-init", "br-gen-con", "binradar-select-patch", "post-patch-plan",
+    "post-patch-no-llm", "post-patch-llm",
+)
+
+
+# These are isolated subjects, not replacements for any scheduler or native tool.
+_EXPERIMENT_SUBJECT = r'''
+import fcntl
+import json
+import os
+from contextlib import nullcontext
+from pathlib import Path
+import signal
+import sys
+import time
+
+root = Path(__file__).resolve().parent
+subject = str(Path.cwd().relative_to(root))
+config = json.loads(Path("fixture.json").read_text())
+if config.get("ignore_sigint"):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+if config.get("ignore_sigterm"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+stage, *args = sys.argv[1:]
+if stage == "post-patch":
+    mode, *args = args
+    stage += "-" + mode
+
+def event(phase):
+    with (root / "fixture-events.jsonl").open("a") as out:
+        fcntl.flock(out, fcntl.LOCK_EX)
+        out.write(json.dumps({"subject": subject, "stage": stage, "phase": phase,
+                              "time": time.monotonic()}) + "\n")
+
+def progress(phase, status="running"):
+    destination = os.environ.get("BINRADAR_EXPERIMENT_PROGRESS")
+    if destination:
+        path = Path(destination)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"pid": os.getpid(), "updated_at": time.time(),
+            "run_directory": str(Path.cwd()), "mode": "paired", "status": status, "phase": phase}))
+        temporary.replace(path)
+
+def wait_gate(name):
+    gate = config.get("gates", {}).get(name)
+    if gate:
+        deadline = time.monotonic() + 10
+        while not (root / gate).exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"fixture gate timed out: {gate}")
+            time.sleep(0.01)
+
+def paired(plan):
+    global stage
+    from taosc_llm.llm_slots import LlmSlots
+    pool = LlmSlots(Path(os.environ["BINRADAR_EXPERIMENT_LLM_SLOT_DIR"]),
+                    int(os.environ["BINRADAR_EXPERIMENT_LLM_SLOTS"]))
+    (plan / "mutation-owner").write_text(str(os.getpid()))
+    pair_stage = stage
+    try:
+        for mode in ("no-llm", "llm"):
+            stage = "post-patch-" + mode
+            if mode == "llm":
+                progress("wait_llm")
+            with pool.acquire(lambda: None) if mode == "llm" else nullcontext():
+                progress(mode.replace("-", "_"))
+                event("start")
+                try:
+                    wait_gate(stage)
+                    (plan / mode).touch()
+                    assert not Path("fail-" + mode).exists()
+                finally:
+                    event("end")
+        progress("finished", "finished")
+    except BaseException:
+        progress("failed", "failed")
+        raise
+    finally:
+        stage = pair_stage
+
+event("start")
+print(f"fixture stdout {subject} {stage}", flush=True)
+print(f"fixture stderr {subject} {stage}", file=sys.stderr, flush=True)
+try:
+    wait_gate(stage)
+    if stage == "taosc-init":
+        Path(args[0]).mkdir()
+    elif stage == "br-gen-con":
+        corpus = Path(args[0]) / "out/br-gen-con/corpus"
+        corpus.parent.mkdir(parents=True)
+        corpus.write_text("fresh")
+    elif stage == "binradar-select-patch":
+        work, corpus, flag, patch = args
+        assert flag == "--output"
+        assert (Path(corpus) / "corpus").read_text() == "fresh"
+        Path(patch).mkdir()
+        selection = config.get("selection", "valid")
+        marker = Path(patch) / "patch-selection.json"
+        if selection == "malformed":
+            marker.write_text("{not json")
+        elif selection != "missing":
+            marker.write_text(json.dumps(config.get("marker", {
+                "status": "selected", "selection": config.get("family", "erm")})))
+    else:
+        patch, plan = map(Path, args)
+        if stage == "post-patch-plan":
+            plan.parent.mkdir(parents=True, exist_ok=True)
+            plan.mkdir()
+        elif stage == "post-patch-paired":
+            assert plan.is_dir()
+            paired(plan)
+        else:
+            assert plan.is_dir()
+            (plan / stage.removeprefix("post-patch-")).touch()
+            assert not Path("fail-" + stage.removeprefix("post-patch-")).exists()
+finally:
+    event("end")
 '''
-    def run(*subjects, paths=()):
-        for name in subjects:
-            root = tmp_path / name
-            root.mkdir(exist_ok=True)
-            (root / "Justfile").write_text(recipe)
-            family = "single" if name == "fixed" else "erm"
-            (root / "selection.json").write_text(json.dumps({"status": "selected", "selection": family}))
-        (tmp_path / "exp.list").write_text("\n".join(subjects) + "\n")
-        return subprocess.run(["just", "experiment-taosc-llm", *paths], cwd=tmp_path,
-                              capture_output=True, text=True, timeout=20)
-    return run
+
+
+@pytest.fixture
+def experiment(tmp_path, monkeypatch):
+    if shutil.which("just") is None:
+        pytest.skip("just is required")
+    monkeypatch.setenv("BINRADAR_EXPERIMENT_JOBS", "4")
+    monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_JOBS", "2")
+    monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOT_DIR", str(tmp_path / "llm slots"))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(_ROOT / "utils/taosc-llm/src"),
+                       str(_ROOT), os.environ.get("PYTHONPATH", ""))))
+    (tmp_path / "loftix").mkdir()
+    (tmp_path / "scripts").mkdir()
+    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "loftix/Justfile")
+    for name in ("experiment.py", "experiment_monitor.py"):
+        shutil.copyfile(_ROOT / "benchmarks/scripts" / name, tmp_path / "scripts" / name)
+    worker = tmp_path / "fixture-subject.py"
+    worker.write_text(_EXPERIMENT_SUBJECT)
+    recipe = (
+        "python := " + json.dumps(sys.executable) + "\n"
+        "worker := " + json.dumps(str(worker)) + "\n"
+        "taosc-init work:\n"
+        "    {{quote(python)}} {{quote(worker)}} taosc-init {{quote(work)}}\n"
+        "br-gen-con work:\n"
+        "    {{quote(python)}} {{quote(worker)}} br-gen-con {{quote(work)}}\n"
+        "binradar-select-patch work corpus flag patch:\n"
+        "    {{quote(python)}} {{quote(worker)}} binradar-select-patch "
+        "{{quote(work)}} {{quote(corpus)}} {{quote(flag)}} {{quote(patch)}}\n"
+        "post-patch stage patch plan:\n"
+        "    {{quote(python)}} {{quote(worker)}} post-patch "
+        "{{quote(stage)}} {{quote(patch)}} {{quote(plan)}}\n"
+    )
+    processes = []
+    gates = set()
+
+    class Campaign:
+        just = ["just", "--justfile", str(tmp_path / "loftix/Justfile"),
+                "--working-directory", str(tmp_path)]
+
+        def prepare(self, *subjects, settings=None, input_text=None):
+            for name in subjects:
+                root = tmp_path / name
+                root.mkdir(parents=True, exist_ok=True)
+                (root / "Justfile").write_text(recipe)
+                config = {"family": "single" if name == "fixed" else "erm"}
+                config.update((settings or {}).get(name, {}))
+                gates.update(config.get("gates", {}).values())
+                (root / "fixture.json").write_text(json.dumps(config))
+            (tmp_path / "exp.list").write_text(
+                input_text if input_text is not None else "\n".join(subjects) + "\n")
+
+        def command(self, *args, **kwargs):
+            return subprocess.run(
+                [sys.executable, str(tmp_path / "scripts/experiment.py"), *args],
+                cwd=tmp_path, capture_output=True, text=True, timeout=15, **kwargs)
+
+        def __call__(self, *subjects, paths=(), settings=None, env=None, input_text=None, paired=False):
+            self.prepare(*subjects, settings=settings, input_text=input_text)
+            recipe = "experiment-taosc-llm-paired" if paired else "experiment-taosc-llm"
+            return subprocess.run(
+                [*self.just, recipe, *paths], cwd=tmp_path,
+                env=env, capture_output=True, text=True, timeout=20)
+
+        def start(self, *subjects, paths=(), settings=None, env=None, paired=False):
+            self.prepare(*subjects, settings=settings)
+            recipe = "experiment-taosc-llm-paired" if paired else "experiment-taosc-llm"
+            process = subprocess.Popen(
+                [*self.just, recipe, *paths], cwd=tmp_path,
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True)
+            processes.append(process)
+            return process
+
+    try:
+        yield Campaign()
+    finally:
+        # Release every bounded fixture gate before draining the scheduler. This also
+        # cleans descendants if an assertion fails while GNU Parallel owns a worker.
+        for gate in gates:
+            (tmp_path / gate).touch()
+        for process in processes:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            try:
+                process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=5)
+
+
+def _campaign(tmp_path):
+    return (tmp_path / "logs/experiment-taosc-llm/latest").resolve(strict=True)
+
+
+def _fixture_events(tmp_path):
+    path = tmp_path / "fixture-events.jsonl"
+    return ([json.loads(line) for line in path.read_text().splitlines(keepends=True)
+             if line.endswith("\n")] if path.exists() else [])
+
+
+def _await(predicate, *, process=None, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        if process is not None and process.poll() is not None:
+            stdout, stderr = process.communicate()
+            pytest.fail(f"campaign exited before fixture barrier: {stdout}\n{stderr}")
+        time.sleep(0.01)
+    pytest.fail("fixture barrier did not complete before deadline")
 
 
 def test_experiment_preserves_old_corpus_and_excludes_failed_plans(tmp_path, experiment):
@@ -460,6 +668,13 @@ def test_experiment_preserves_old_corpus_and_excludes_failed_plans(tmp_path, exp
     assert corpus.read_text() == "retained" and not (tmp_path / "old/new patch").exists()
     assert not (tmp_path / "fixed/saved plan").exists() and not list(stale.iterdir())
     assert {p.name for p in (tmp_path / "ready/saved plan").iterdir()} == {"no-llm", "llm"}
+    state = json.loads((_campaign(tmp_path) / "state.json").read_text())["subjects"]
+    assert state["old"]["taosc-init"]["status"] == "failed"
+    assert all(state["old"][stage]["status"] == "blocked" for stage in _CAMPAIGN_STAGES[1:])
+    assert state["stale"]["post-patch-plan"]["status"] == "failed"
+    assert all(state["stale"][stage]["status"] == "blocked" for stage in _CAMPAIGN_STAGES[4:])
+    assert not any(event["subject"] == "stale" and event["stage"] in _CAMPAIGN_STAGES[4:]
+                   for event in _fixture_events(tmp_path))
 
 
 @pytest.mark.parametrize("failure", [None, "no-llm", "llm"])
@@ -479,6 +694,355 @@ def test_experiment_stops_before_concrete_when_all_init_jobs_fail(tmp_path, expe
     result = experiment("old")
     assert result.returncode != 0 and not (tmp_path / "logs/br-gen-con").exists()
     assert not (tmp_path / "old/workdir/out").exists()
+
+
+def test_experiment_streams_subjects_with_shared_and_independent_caps(tmp_path, experiment):
+    settings = {"slow": {"gates": {"taosc-init": "release-slow"}}}
+    settings.update({name: {"gates": {
+        "post-patch-no-llm": "release-nonllm", "post-patch-llm": "release-llm",
+    }} for name in ("fast", "third")})
+    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="2", BINRADAR_EXPERIMENT_LLM_JOBS="1")
+    process = experiment.start("slow", "fast", "third", settings=settings, env=env)
+
+    def started(stage):
+        return [event for event in _fixture_events(tmp_path)
+                if event["stage"] == stage and event["phase"] == "start"]
+
+    _await(lambda: started("post-patch-no-llm") and started("post-patch-llm"), process=process)
+    # A slow initializer and one no-LLM arm consume both ordinary slots; an
+    # LLM arm must nevertheless run, rather than sharing that exhausted pool.
+    assert not any(event["subject"] == "slow" and event["phase"] == "end"
+                   for event in _fixture_events(tmp_path))
+    (tmp_path / "release-nonllm").touch()
+    _await(lambda: len([event for event in _fixture_events(tmp_path)
+                       if event["stage"] == "post-patch-no-llm" and event["phase"] == "end"]) == 2,
+           process=process)
+    campaign = _campaign(tmp_path)
+    state = json.loads((campaign / "state.json").read_text())
+    assert sorted(state["subjects"][name]["post-patch-llm"]["status"]
+                  for name in ("fast", "third")) == ["queued", "running"]
+    assert len(started("post-patch-llm")) == 1
+    status = experiment.command("status")
+    assert status.returncode == 0, status.stderr
+    assert all(name in status.stdout for name in ("slow", "fast", "third"))
+    assert "running" in status.stdout.lower() and "post-patch-llm" in status.stdout
+    (tmp_path / "release-llm").touch()
+    _await(lambda: all((tmp_path / name / "workdir-patch/out/observations/llm").exists()
+                      for name in ("fast", "third")), process=process)
+    _await(lambda: all(json.loads((campaign / "state.json").read_text())["subjects"][name]
+                      ["post-patch-llm"]["status"] == "ok" for name in ("fast", "third")),
+           process=process)
+    assert not (tmp_path / "slow/workdir").exists()
+    (tmp_path / "release-slow").touch()
+    stdout, stderr = process.communicate(timeout=12)
+    assert process.returncode == 0, stdout + stderr
+
+    active = {"ordinary": 0, "llm": 0}
+    maxima = dict(active)
+    for event in _fixture_events(tmp_path):
+        pool = "llm" if event["stage"] == "post-patch-llm" else "ordinary"
+        active[pool] += 1 if event["phase"] == "start" else -1
+        assert active[pool] >= 0
+        maxima[pool] = max(maxima[pool], active[pool])
+    assert active == {"ordinary": 0, "llm": 0}
+    assert maxima == {"ordinary": 2, "llm": 1}
+    manifest = json.loads((campaign / "manifest.json").read_text())
+    assert (manifest["jobs"], manifest["llm_jobs"]) == (2, 1)
+
+
+def test_experiment_selection_failures_logs_and_monitoring(tmp_path, experiment):
+    ready = "project/ready subject"
+    failed = "project/failed subject"
+    (tmp_path / failed).mkdir(parents=True)
+    (tmp_path / failed / "fail-no-llm").touch()
+    settings = {
+        "malformed": {"selection": "malformed"},
+        "missing": {"selection": "missing"},
+        "unselected": {"marker": {"status": "failed", "selection": "erm"}},
+        "unknown-family": {"marker": {"status": "selected", "selection": "other"}},
+    }
+    subjects = (*settings, "fixed", failed, ready)
+    paths = ("initial work", "selected patch", "saved plan")
+    result = experiment(*subjects, ready, paths=paths, settings=settings)
+    assert result.returncode != 0, result.stderr
+    campaign = _campaign(tmp_path)
+    assert (tmp_path / "logs/experiment-taosc-llm/latest").is_symlink()
+    assert not os.path.isabs(os.readlink(tmp_path / "logs/experiment-taosc-llm/latest"))
+    manifest = json.loads((campaign / "manifest.json").read_text())
+    assert manifest["subjects"] == list(subjects)
+    assert (manifest["workdir"], manifest["patchdir"], manifest["plan"]) == paths
+    assert (campaign / "subjects.list").read_text().splitlines() == list(subjects)
+    state = json.loads((campaign / "state.json").read_text())
+    assert state["status"] == "failed" and state["updated"]
+    for subject in settings:
+        assert state["subjects"][subject]["binradar-select-patch"]["status"] == "failed"
+        assert not (tmp_path / subject / paths[2]).exists()
+        assert not any(event["subject"] == subject and event["stage"].startswith("post-patch-")
+                       for event in _fixture_events(tmp_path))
+    assert all(state["subjects"]["fixed"][stage]["status"] == "skipped"
+               for stage in _CAMPAIGN_STAGES[3:])
+    assert not (tmp_path / "fixed" / paths[2]).exists()
+    assert state["subjects"][failed]["post-patch-no-llm"]["status"] == "failed"
+    assert state["subjects"][failed]["post-patch-llm"]["status"] == "ok"
+    assert all(state["subjects"][ready][stage]["status"] == "ok" for stage in _CAMPAIGN_STAGES)
+    assert sum(event["subject"] == ready and event["stage"] == "taosc-init"
+               and event["phase"] == "start" for event in _fixture_events(tmp_path)) == 1
+    events = [json.loads(line) for line in (campaign / "events.jsonl").read_text().splitlines()]
+    for stage in _CAMPAIGN_STAGES:
+        assert [event["status"] for event in events
+                if event["subject"] == ready and event["stage"] == stage] == ["queued", "running", "ok"]
+        entry = state["subjects"][ready][stage]
+        assert entry["started"] <= entry["finished"]
+        assert (entry["exit"], entry["signal"]) == (0, 0)
+    assert any(event["subject"] == failed and event["stage"] == "post-patch-no-llm"
+               and event["status"] == "failed" for event in events)
+
+    assert not (campaign / "raw").exists()
+    for stage in _CAMPAIGN_STAGES:
+        aggregate = campaign / (stage + ".tsv")
+        assert aggregate.is_symlink() and (campaign / stage).is_symlink()
+        rows = [line.split("\t", 8) for line in aggregate.read_text().splitlines()[1:]]
+        assert rows
+        assert sorted(int(row[0]) for row in rows) == list(range(1, len(rows) + 1))
+        assert all(len(row) == 9 for row in rows)
+        log_root = tmp_path / "logs" / stage
+        assert (log_root / "latest.tsv").resolve() == aggregate.resolve()
+        assert (log_root / "latest").resolve() == (campaign / stage).resolve()
+        admitted = [subject for subject in subjects
+                    if state["subjects"][subject][stage]["status"] in ("ok", "failed")]
+        assert len(admitted) == len(rows)
+        for subject in admitted:
+            output = campaign / stage / subject.replace("/", "_")
+            assert f"fixture stdout {subject} {stage}" in output.read_text()
+            assert f"fixture stderr {subject} {stage}" in Path(str(output) + ".err").read_text()
+    # Marker validation is a scheduler failure, not permission to rewrite the
+    # successfully executed selector's original exit status.
+    selection_rows = (campaign / "binradar-select-patch.tsv").read_text().splitlines()[1:]
+    assert all(row.split("\t")[6:8] == ["0", "0"] for row in selection_rows)
+    for mode, expected in (("failed", [failed]), ("success", [ready])):
+        output = tmp_path / (mode + " subjects.list")
+        extraction = subprocess.run(
+            [*experiment.just, mode, "post-patch-no-llm", str(output),
+             str(campaign / "post-patch-no-llm.tsv")],
+            cwd=tmp_path, capture_output=True, text=True, timeout=5)
+        assert extraction.returncode == 0, extraction.stderr
+        assert output.read_text().splitlines() == expected
+    before = _fixture_events(tmp_path)
+    for command in ("status", "watch"):
+        report = experiment.command(command)
+        assert report.returncode == 0, report.stderr
+        assert "failed" in report.stdout.lower() and ready in report.stdout
+    # Follow both stdout and stderr for an explicitly requested subject/stage.
+    log = subprocess.Popen(
+        [sys.executable, str(tmp_path / "scripts/experiment.py"), "log", ready, "taosc-init"],
+        cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        captured = b""
+        with selectors.DefaultSelector() as selector:
+            selector.register(log.stdout, selectors.EVENT_READ)
+            selector.register(log.stderr, selectors.EVENT_READ)
+            deadline = time.monotonic() + 5
+            while not all(token in captured for token in (
+                    b"fixture stdout", b"fixture stderr", ready.encode())):
+                assert time.monotonic() < deadline, captured.decode(errors="replace")
+                for key, _ in selector.select(timeout=0.1):
+                    chunk = os.read(key.fileobj.fileno(), 65536)
+                    if chunk:
+                        captured += chunk
+                    else:
+                        selector.unregister(key.fileobj)
+                assert selector.get_map(), captured.decode(errors="replace")
+    finally:
+        if log.poll() is None:
+            os.killpg(log.pid, signal.SIGTERM)
+        try:
+            log.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            os.killpg(log.pid, signal.SIGKILL)
+            log.communicate(timeout=3)
+    assert _fixture_events(tmp_path) == before
+
+
+@pytest.mark.parametrize("paths", [("", "patch", "plan"), ("/absolute", "patch", "plan"),
+                                    ("work", "../patch", "plan"), ("work", "patch", "a/../plan"),
+                                    ("work", "work/patch", "plan")])
+def test_experiment_invalid_paths_never_launch_subjects(tmp_path, experiment, paths):
+    result = experiment("ready", paths=paths)
+    assert result.returncode != 0, result.stderr
+    assert not _fixture_events(tmp_path)
+    assert not (tmp_path / "ready/workdir").exists()
+
+
+def test_experiment_empty_input_never_launches_subjects(tmp_path, experiment):
+    result = experiment(input_text="\n  \n")
+    assert result.returncode != 0, result.stderr
+    assert not _fixture_events(tmp_path)
+
+
+@pytest.mark.parametrize("limit", ["0", "-1", "1.5", "nan", "invalid"])
+@pytest.mark.parametrize("option,variable", [
+    ("--jobs", "BINRADAR_EXPERIMENT_JOBS"),
+    ("--llm-jobs", "BINRADAR_EXPERIMENT_LLM_JOBS"),
+])
+def test_experiment_invalid_job_limits_never_launch_subjects(
+        tmp_path, experiment, limit, option, variable):
+    experiment.prepare("ready")
+    direct = experiment.command("run", "workdir", "patch", "plan", option + "=" + limit)
+    assert direct.returncode != 0, direct.stderr
+    env = dict(os.environ, **{variable: limit})
+    recipe = subprocess.run(
+        [*experiment.just, "experiment-taosc-llm"], cwd=tmp_path, env=env,
+        capture_output=True, text=True, timeout=5)
+    assert recipe.returncode != 0, recipe.stderr
+    assert not _fixture_events(tmp_path)
+    assert not (tmp_path / "ready/workdir").exists()
+
+
+def test_experiment_interrupt_stops_active_jobs_and_exits_130(tmp_path, experiment):
+    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="1", BINRADAR_EXPERIMENT_LLM_JOBS="1")
+    process = experiment.start("active", "queued", settings={
+        "active": {"gates": {"taosc-init": "release-interrupted"}},
+    }, env=env)
+    _await(lambda: _fixture_events(tmp_path), process=process)
+    campaign = _campaign(tmp_path)
+    owner = json.loads((campaign / "state.json").read_text())["pid"]
+    os.kill(owner, signal.SIGINT)
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 130, stdout + stderr
+    assert not (tmp_path / "active/workdir").exists()
+    events = _fixture_events(tmp_path)
+    assert all(event["subject"] == "active" and event["stage"] == "taosc-init" for event in events)
+    state = json.loads((campaign / "state.json").read_text())
+    assert state["status"] == "interrupted"
+    assert all(entry["status"] == "cancelled"
+               for stages in state["subjects"].values()
+               for entry in stages.values())
+
+
+@pytest.mark.parametrize("second_sigint", [False, True])
+def test_experiment_interrupt_escalates_or_force_kills_stubborn_jobs(tmp_path, experiment, second_sigint):
+    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="1", BINRADAR_EXPERIMENT_LLM_JOBS="1",
+               BINRADAR_EXPERIMENT_GRACE_SECONDS="30" if second_sigint else "0.2")
+    process = experiment.start("stubborn", "queued", settings={
+        "stubborn": {"ignore_sigint": True, "ignore_sigterm": True,
+                     "gates": {"taosc-init": "never-released"}},
+    }, env=env)
+    _await(lambda: _fixture_events(tmp_path), process=process)
+    campaign = _campaign(tmp_path)
+    owner = json.loads((campaign / "state.json").read_text())["pid"]
+    os.kill(owner, signal.SIGINT)
+    if second_sigint:
+        _await(lambda: json.loads((campaign / "state.json").read_text())["status"] == "interrupting",
+               process=process)
+        os.kill(owner, signal.SIGINT)
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 130, stdout + stderr
+    state = json.loads((campaign / "state.json").read_text())
+    assert state["status"] == "interrupted"
+    assert state["subjects"]["stubborn"]["taosc-init"]["status"] == "cancelled"
+    assert state["subjects"]["queued"]["taosc-init"]["status"] == "cancelled"
+
+
+def test_experiment_empty_env_defaults_and_varying_llm_jobs_share_slot_dir(tmp_path, experiment):
+    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="", BINRADAR_EXPERIMENT_LLM_JOBS="",
+               BINRADAR_EXPERIMENT_LLM_SLOT_DIR="")
+    result = experiment("ready", paths=("w0", "p0", "p0/plan"), env=env, paired=True)
+    assert result.returncode == 0, result.stderr
+    assert not (tmp_path / "slot-0").exists() and not (tmp_path / "capacity").exists()
+    shared = tmp_path / "shared-slots"
+    for idx, llm_jobs in enumerate(("2", "4"), 1):
+        env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="4", BINRADAR_EXPERIMENT_LLM_JOBS=llm_jobs,
+                   BINRADAR_EXPERIMENT_LLM_SLOT_DIR=str(shared))
+        result = experiment("ready", paths=(f"w{idx}", f"p{idx}", f"p{idx}/plan"), env=env, paired=True)
+        assert result.returncode == 0, result.stderr
+    assert not (shared / "capacity").exists()
+
+
+def test_paired_experiment_only_limits_llm_synthesis_and_reports_waiters(tmp_path, experiment):
+    names = tuple(f"project/pair {number}" for number in range(5))
+    settings = {name: {"gates": {"post-patch-llm": "release-paired-llm"}} for name in names}
+    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="6", BINRADAR_EXPERIMENT_LLM_JOBS="3")
+    process = experiment.start(*names, settings=settings, env=env, paired=True)
+
+    def ready():
+        events = _fixture_events(tmp_path)
+        return (sum(row["stage"] == "post-patch-no-llm" and row["phase"] == "end" for row in events) == 5
+                and sum(row["stage"] == "post-patch-llm" and row["phase"] == "start" for row in events) == 3)
+
+    _await(ready, process=process)
+    campaign = _campaign(tmp_path)
+    manifest = json.loads((campaign / "manifest.json").read_text())
+    assert manifest["mode"] == "paired"
+    assert manifest["stages"] == [*_CAMPAIGN_STAGES[:4], "post-patch-paired"]
+    assert manifest["llm_slot_dir"] == str(tmp_path / "llm slots")
+    assert manifest["llm_jobs"] == 3
+    state = json.loads((campaign / "state.json").read_text())
+
+    def phases():
+        return [json.loads(Path(state["subjects"][name]["post-patch-paired"]["progress_file"]).read_text())["phase"]
+                for name in names]
+
+    _await(lambda: sorted(phases()) == ["llm", "llm", "llm", "wait_llm", "wait_llm"], process=process)
+    status = experiment.command("status", str(campaign))
+    assert status.returncode == 0, status.stderr
+    assert "WAIT_LLM" in status.stdout and "PAIRED" in status.stdout
+    for name in names:
+        plan = tmp_path / name / "workdir-patch/out/observations"
+        assert (plan / "mutation-owner").is_file() and (plan / "no-llm").exists()
+        assert not (plan / "llm").exists()
+    (tmp_path / "release-paired-llm").touch()
+    stdout, stderr = process.communicate(timeout=12)
+    assert process.returncode == 0, stdout + stderr
+    assert not (tmp_path / "logs/post-patch-llm").exists()
+    assert not (tmp_path / "logs/post-patch-no-llm").exists()
+    rows = (campaign / "post-patch-paired.tsv").read_text().splitlines()[1:]
+    assert len(rows) == 5 and all(row.split("\t")[6:8] == ["0", "0"] for row in rows)
+    active = maximum = 0
+    for row in _fixture_events(tmp_path):
+        if row["stage"] == "post-patch-llm":
+            active += 1 if row["phase"] == "start" else -1
+            maximum = max(maximum, active)
+    assert active == 0 and maximum == 3
+    final = json.loads((campaign / "state.json").read_text())
+    assert final["status"] == "completed"
+    assert all(final["subjects"][name]["post-patch-paired"]["status"] == "ok" for name in names)
+
+
+@pytest.mark.parametrize("failure", ["no-llm", "llm"])
+def test_paired_experiment_keeps_completed_arm_and_stops_failed_pair(tmp_path, experiment, failure):
+    (tmp_path / "failed").mkdir()
+    (tmp_path / "failed" / f"fail-{failure}").touch()
+    result = experiment("failed", "ready", "fixed", paired=True)
+    assert result.returncode != 0, result.stderr
+    failed_plan = tmp_path / "failed/workdir-patch/out/observations"
+    assert (failed_plan / "no-llm").exists()
+    assert (failed_plan / "llm").exists() == (failure == "llm")
+    assert (tmp_path / "ready/workdir-patch/out/observations/llm").exists()
+    assert not (tmp_path / "fixed/workdir-patch/out/observations").exists()
+    state = json.loads((_campaign(tmp_path) / "state.json").read_text())
+    assert state["subjects"]["failed"]["post-patch-paired"]["status"] == "failed"
+    assert state["subjects"]["ready"]["post-patch-paired"]["status"] == "ok"
+    assert state["subjects"]["fixed"]["post-patch-paired"]["status"] == "skipped"
+    if failure == "no-llm":
+        assert not any(row["subject"] == "failed" and row["stage"] == "post-patch-llm"
+                       for row in _fixture_events(tmp_path))
+
+
+def test_paired_experiment_does_not_reuse_failed_init_or_plan(tmp_path, experiment):
+    old = tmp_path / "old/workdir/out/br-gen-con/corpus"
+    old.parent.mkdir(parents=True)
+    old.write_text("retained")
+    stale = tmp_path / "stale/workdir-patch/out/observations"
+    stale.mkdir(parents=True)
+    result = experiment("old", "stale", "ready", paired=True)
+    assert result.returncode != 0, result.stderr
+    assert old.read_text() == "retained"
+    assert not (tmp_path / "old/workdir-patch").exists()
+    assert not list(stale.iterdir())
+    assert (tmp_path / "ready/workdir-patch/out/observations/llm").exists()
+    for row in _fixture_events(tmp_path):
+        if row["subject"] in {"old", "stale"}:
+            assert row["stage"] != "post-patch-paired"
 
 
 def test_batch_run_timestamped_logs_resume_and_extract(tmp_path):

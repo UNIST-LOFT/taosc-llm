@@ -170,6 +170,17 @@ corpus mismatch fails the pair, never switches to offline evaluation. Empty
 retained inventory is still zero replay coverage, not a verification result.
 Resident replay may reuse prior evaluations, so arm timings are not independent.
 
+Runner `--llm-slots N [--llm-slot-dir DIR]` optionally coordinates the LLM synthesis
+stage across local `llm`/`paired` runners sharing that pool (default directory
+`/tmp/binradar-llm-slots-<uid>`). Direct runners remain
+ungated unless configured; this is not a provider-file setting. The LLM arm waits
+after dataset preparation and warming, outside the synthesis/provider timeout,
+and retains its live resident. Slot ownership spans the whole synthesis child,
+including local tool work and review, and its supervised descendant cleanup.
+`--progress-file FILE` publishes host-only diagnostic phases, including
+`wait_llm`; it neither changes the frozen pair nor certifies completion. See the
+[provider scheduling boundary](../../agent-docs/taosc-llm/PROVIDER_AND_PI.md#scheduling-and-settlement).
+
 The coordinator's `run.json` records shared stages and `arms`. Numbered runs use
 `PREFIX-NNNNN`, `PREFIX-no-llm-NNNNN` and `PREFIX-llm-NNNNN` under `out/`;
 `PREFIX` defaults to `taosc-llm-paired`. With `--output DIR`, the arm directories
@@ -194,10 +205,26 @@ just post-patch paired "$w"
 For a **fresh** `exp.list` campaign from `benchmarks/loftix/`, use
 `just experiment-taosc-llm [WORKDIR [PATCHDIR [PLAN]]]`. Defaults: `workdir`,
 `WORKDIR-patch`, `PATCHDIR/out/observations`, relative to each subject. This
-runs init, concrete generation, selection and ERM preparation (50 jobs each),
-then launches independent `no-llm` (50 jobs) and `llm` (3 jobs) batches together.
-It authorizes provider calls. Failed subjects drop out at each handoff; any
-failure makes the overall exit nonzero. It does not run `paired` or FINAL.
+streams each subject through init, concrete generation, selection and ERM
+preparation without waiting for slower subjects. Preparation releases independent
+`no-llm` and `llm` jobs. The campaign-wide limits are 50 active non-LLM jobs and
+3 LLM jobs, configurable with `BINRADAR_EXPERIMENT_JOBS` and
+`BINRADAR_EXPERIMENT_LLM_JOBS`. It authorizes provider calls. Failed subjects drop
+out at each handoff; any failure makes the overall exit nonzero. It does not run
+`paired` or FINAL. `just experiment-status`, `just experiment-watch` and
+`just experiment-log SUBJECT [STAGE [RUN]]` provide read-only progress and logs.
+See the [campaign log and recovery contract](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#campaign-progress-and-logs).
+
+Use `just experiment-taosc-llm-paired [WORKDIR [PATCHDIR [PLAN]]]` instead for one
+shared mutation resident per subject, with no-LLM followed by LLM. Up to 50
+subject-stage jobs run concurrently; only the LLM synthesis subprocess acquires
+a shared pool slot (default 3). Mutation, no-LLM, static preparation and warming
+remain outside that limit. `experiment-taosc-llm-paired-tmp` applies the same
+temporary QASAN overlay as `experiment-taosc-llm-tmp`. These authorize provider
+calls and require fresh paths. Waiting pairs retain resident memory and an outer
+job slot; the monitor shows `WAIT_LLM`. All new campaign LLM jobs share the local
+pool, not account traffic from other clients/hosts. See the [paired campaign
+limits and recovery](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#fresh-paired-loftix-experiment).
 
 For existing selections, use the separate batch stages instead. Skip `plan`
 when reusing a completed preparation. From `benchmarks/loftix/` across `exp.list`:
