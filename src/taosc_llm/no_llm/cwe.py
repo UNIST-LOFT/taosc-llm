@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from functools import lru_cache
 from itertools import zip_longest
-from struct import Struct
+from struct import Struct, pack_into
 
 from binradar import binradar_taosc_predicates as predicates
 
@@ -14,7 +14,6 @@ from ..family import parse_candidate
 _SET_BITS = tuple(tuple(i for i in range(8) if byte & (1 << i)) for byte in range(256))
 _NONZERO = bytes(int(i != 0) for i in range(256))
 _U64 = Struct('<Q')
-_STACK = {width: Struct(code) for width, code in ((8, '<B'), (16, '<H'), (32, '<I'), (64, '<Q'))}
 _MASK64 = (1 << 64) - 1
 _COLUMN_BUDGET = 64 << 20
 
@@ -80,14 +79,22 @@ class ClampIndex:
         self.width = prior.width if prior else 0
         self._aligned = prior._aligned if prior else True
         self._extent = prior._extent if prior else predicates.CACHED_SNAPSHOT_MAX_STACK_SIZE
+        # Consecutive hits often have one allocator layout. Retain run starts
+        # only for compressible inputs, never a second per-state layout table.
+        runs = [] if prior is None else (prior._runs.copy() if prior._runs is not None else None)
         for i in range(prior.universe.bit_length() if prior else 0, len(states)):
             self._poll(i)
             row = states[i]
+            if runs is not None and (not runs or row.clamps != states[runs[-1]].clamps):
+                runs.append(i)
+                if len(runs) > min(65536, 1 + len(states) // 8):
+                    runs = None
             self.width = max(self.width, len(row.clamps))
             self._extent = min(self._extent, len(row.stack))
             self._aligned = (self._aligned and row.is_CWE805 and len(row.registers) == 16
                              and len(row.observation_values) == len(row.observation_status)
                              == len(states[0].observation_values))
+        self._runs = runs
         # Columns/subtrees are revision-local and memory-bounded, not bounded by
         # the number of distinct addresses, sizes or operand combinations.
         self._data = OrderedDict()
@@ -139,6 +146,25 @@ class ClampIndex:
             result = self._put(key, (_bits(flags),))
         return result[0]
 
+    def _stack_column(self, cell, start, data):
+        # Stack atoms probe adjacent cells at several widths. Read a small
+        # stripe once, then transpose bytes into packed little-endian digits.
+        width = cell.width_bits // 8
+        offset = cell.index * width
+        base = offset & ~15
+        stop = min(base + 16, self._extent)
+        key = start, 'stack', base
+        cached = self._get(key)
+        if cached is None:
+            stripe = bytearray()
+            for i in range(start, len(self.states), 256):
+                self._poll()
+                stripe.extend(b''.join([row.stack[base:stop] for row in self.states[i:i + 256]]))
+            cached = self._put(key, (stripe,))
+        stripe, = cached
+        for byte in range(width):
+            data[byte::9] = stripe[offset - base + byte::stop - base]
+
     def _column(self, cell, start):
         key = start, 'column', cell
         result = self._get(key)
@@ -147,22 +173,21 @@ class ClampIndex:
         ones, _, universe = self._layout(start)
         if isinstance(cell, int):
             return self._put(key, (ones * cell, universe))
-        if isinstance(cell, predicates.RegisterCell):
-            read = lambda row: row.registers[cell.register_index]
-            available = universe
-        elif isinstance(cell, predicates.ObservationCell):
-            read = lambda row: row.observation_values[cell.index]
-            available = self._available(cell.index, start)
-        else:
-            unpack = _STACK[cell.width_bits].unpack_from
-            offset = cell.index * (cell.width_bits // 8)
-            read = lambda row: unpack(row.stack, offset)[0]
-            available = universe
         data = bytearray(9 * (len(self.states) - start))
-        pack = _U64.pack_into
-        for i in range(start, len(self.states)):
-            self._poll(i - start)
-            pack(data, 9 * (i - start), read(self.states[i]) & _MASK64)
+        available = universe
+        if isinstance(cell, predicates.StackCell):
+            self._stack_column(cell, start, data)
+        else:
+            register = isinstance(cell, predicates.RegisterCell)
+            index = cell.register_index if register else cell.index
+            if not register:
+                available = self._available(index, start)
+            for i in range(start, len(self.states), 256):
+                self._poll()
+                rows = self.states[i:i + 256]
+                values = ([row.registers[index] & _MASK64 for row in rows] if register else
+                          [row.observation_values[index] & _MASK64 for row in rows])
+                pack_into('<' + 'Qx' * len(rows), data, 9 * (i - start), *values)
         return self._put(key, (int.from_bytes(data, 'little'), available))
 
     def _bounds(self, lane, start):
@@ -174,17 +199,39 @@ class ClampIndex:
         begins, ends, spans = (bytearray(9 * count) for _ in range(3))
         present, nonempty = bytearray(count), bytearray(count)
         pack = _U64.pack_into
-        for i in range(start, len(self.states)):
-            at = i - start
-            self._poll(at)
-            clamps = self.states[i].clamps
-            if lane < len(clamps):
-                begin, end = clamps[-1 - lane]
-                pack(begins, 9 * at, begin)
-                pack(ends, 9 * at, end)
-                pack(spans, 9 * at, (end - begin) & _MASK64)
-                present[at] = 1
-                nonempty[at] = begin < end
+        if self._runs is not None:
+            stop = len(self.states)
+            for turn, first in enumerate(reversed(self._runs)):
+                self._poll(turn)
+                at = max(first, start)
+                clamps = self.states[first].clamps
+                if lane < len(clamps):
+                    begin, end = clamps[-1 - lane]
+                    length = stop - at
+                    flags = slice(at - start, stop - start)
+                    present[flags] = b'\1' * length
+                    if begin < end:
+                        nonempty[flags] = b'\1' * length
+                    if begin or end:
+                        digits = slice(9 * (at - start), 9 * (stop - start))
+                        begins[digits] = begin.to_bytes(9, 'little') * length
+                        ends[digits] = end.to_bytes(9, 'little') * length
+                        spans[digits] = ((end - begin) & _MASK64).to_bytes(9, 'little') * length
+                if first <= start:
+                    break
+                stop = first
+        else:
+            for i in range(start, len(self.states)):
+                at = i - start
+                self._poll(at)
+                clamps = self.states[i].clamps
+                if lane < len(clamps):
+                    begin, end = clamps[-1 - lane]
+                    pack(begins, 9 * at, begin)
+                    pack(ends, 9 * at, end)
+                    pack(spans, 9 * at, (end - begin) & _MASK64)
+                    present[at] = 1
+                    nonempty[at] = begin < end
         result = (int.from_bytes(begins, 'little'), int.from_bytes(ends, 'little'),
                   int.from_bytes(spans, 'little'), _bits(present), _bits(nonempty))
         return self._put(key, result)
@@ -248,7 +295,11 @@ class ClampIndex:
                 for lane in range(self.width):
                     self._poll()
                     begin, end, span, present, nonempty = self._bounds(lane, start)
-                    if isinstance(node, predicates.CWE805PointerPredicate):
+                    if not span:
+                        # An empty bound cannot fit a pointer or size, but this
+                        # lane's unavailable/overflow trap must still be visited.
+                        safe = 0
+                    elif isinstance(node, predicates.CWE805PointerPredicate):
                         safe = self._ge(value, begin, start) & (universe ^ self._ge(value, end, start))
                     elif node.inclusive:
                         safe = self._ge(span, scaled, start) & nonempty

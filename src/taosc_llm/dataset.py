@@ -13,7 +13,7 @@ import re
 
 from binradar import binradar_config, binradar_setup, observation_plan
 from binradar import binradar_taosc_predicates as predicates
-from binradar.binradar_capture import read_capture_bytes
+from binradar.binradar_capture import decompress_capture_bytes, read_capture_bytes, read_compressed_capture
 
 
 def _encoded_record(record: dict) -> bool:
@@ -202,7 +202,7 @@ class PreparedDataset:
         if case["input_path"] is not None:
             self._verify({"path": case["input_path"], "sha256": case["input_sha256"]})
         if case["capture"] is not None:
-            self.snapshots(case["capture"])
+            self._checked_snapshots(case["capture"])
 
     def _case_rows(self) -> list[dict]:
         # Internal readers must not mutate these rows or expose them to callers.
@@ -284,6 +284,9 @@ class PreparedDataset:
         return parsed
 
     def snapshots(self, capture: dict) -> list[predicates.CachedSnapshot]:
+        return list(self._checked_snapshots(capture))
+
+    def _checked_snapshots(self, capture: dict) -> tuple[predicates.CachedSnapshot, ...]:
         if capture.get("observation") != self.observation_binding():
             raise ValueError("capture observation plan identity mismatch")
         if capture.get("complete") is not True:
@@ -292,12 +295,13 @@ class PreparedDataset:
             raise ValueError("capture artifact identity mismatch")
         selector = _capture_selector(capture)
         snapshots = self._parsed_capture(capture)
-        if [item.branch for item in snapshots] != capture.get("branches"):
+        # The parser enforces uniform family, stack size and selector throughout
+        # each stream. Only its bytes, never the case binding, can be shared.
+        if self._trace_branches(snapshots) != capture.get("branches"):
             raise ValueError("capture branch vector mismatch")
         cwe805 = self.patch_format == "ERM CWE-805"
         stack = int(self.execution_environment().get("BRCACHE_STACK_SIZE", "0"), 0)
-        if any(item.is_CWE805 != cwe805 or len(item.stack) != stack
-               for item in snapshots):
+        if snapshots and (snapshots[0].is_CWE805 != cwe805 or len(snapshots[0].stack) != stack):
             raise ValueError("capture family/stack mismatch")
         if not isinstance(capture.get("descriptor"), str) or not capture["descriptor"]:
             raise ValueError("capture descriptor unavailable")
@@ -305,9 +309,14 @@ class PreparedDataset:
                                 lambda: self.validate_descriptor(capture["descriptor"]))
         if capture["descriptor"] != "p0" and isinstance(descriptor, str) == cwe805:
             raise ValueError("capture descriptor family mismatch")
-        if any(item.patch_id != selector for item in snapshots):
+        if snapshots and snapshots[0].patch_id != selector:
             raise ValueError("capture selector identity mismatch")
-        return list(snapshots)
+        return snapshots
+
+    def _trace_branches(self, snapshots):
+        # Private, read-only mirror. Retain the tuple so its id cannot be recycled.
+        return self._memo('trace-branches', id(snapshots),
+                          lambda: (snapshots, [item.branch for item in snapshots]))[1]
 
     def _memo(self, namespace, key, factory):
         # Raw datasets retain no trust or derived state between operations.
@@ -513,7 +522,8 @@ class _ValidatedDataset(PreparedDataset):
             self._ensure_active()
             # A full audit may span hundreds of GiB. Do not retain its wire
             # payloads or parsed states after checking the current case.
-            if self._strict_verify and namespace in ("record-bytes", "encoded-brch", "sidecar-bytes", "parsed-brch"):
+            if self._strict_verify and namespace in ("record-bytes", "encoded-brch", "sidecar-bytes",
+                                                     "parsed-brch", "trace-branches"):
                 return factory()
             owner = self._inventory
             caches = self._operation_cache
@@ -554,6 +564,17 @@ class _ValidatedDataset(PreparedDataset):
                 cached = self._evaluation_session.index.get(('brch', key))
                 if cached is not None:
                     return cached
+            if encoded and not absolute and not self._strict_verify:
+                # Read every path, even aliases with the same claimed digest.
+                # Only identical physical streams with a verified decoded hash
+                # may share inflation and raw storage in this operation.
+                payload = read_compressed_capture(path)
+                def decode():
+                    raw = decompress_capture_bytes(payload)
+                    if hashlib.sha256(raw).hexdigest() != record['sha256']:
+                        raise ValueError(f"dataset hash mismatch: {record['path']}")
+                    return raw
+                return self._memo('decoded-brch', (record['sha256'], hashlib.sha256(payload).digest()), decode)
             raw = read_capture_bytes(path) if encoded or (absolute and brch) else path.read_bytes()
             if not (brch and absolute and self._replay_path(path)) and hashlib.sha256(raw).hexdigest() != record["sha256"]:
                 raise ValueError("capture-hash-mismatch" if absolute
@@ -636,31 +657,32 @@ class _ValidatedDataset(PreparedDataset):
             if states is not None:
                 return states
             owner = self._inventory or self
-            if owner._captures and not Path(capture['path']).is_absolute():
+            if (id(capture) not in self._prepared_states and owner._captures
+                    and not Path(capture['path']).is_absolute()):
                 states = owner._captures.get(canonical(capture))
                 if states is not None:
                     return states
             return super()._parsed_capture(capture)
 
-    def snapshots(self, capture: dict) -> list[predicates.CachedSnapshot]:
+    def _checked_snapshots(self, capture: dict) -> tuple[predicates.CachedSnapshot, ...]:
         with self._lock:
             if self._strict_verify:
-                return super().snapshots(capture)
-            # Only private inventory rows live for the entire session. Keep
-            # their parsed states, not an extra copy of the decoded BRCH.
+                return super()._checked_snapshots(capture)
+            # Keep the parser's tuple, not a list/tuple round trip per case:
+            # vector replay and search both index immutable traces by identity.
             if id(capture) in self._prepared_states:
                 states = self._prepared_states[id(capture)]
                 if states is None:
-                    states = tuple(super().snapshots(capture))
+                    states = super()._checked_snapshots(capture)
                     self._prepared_states[id(capture)] = states
                     owner = self._inventory or self
                     owner._captures[canonical(capture)] = states
-                return list(states)
+                return states
             # Caller-owned captures must still bind every field.
             key = canonical(capture)
             if key not in self._captures:
-                self._captures[key] = tuple(super().snapshots(capture))
-            return list(self._captures[key])
+                self._captures[key] = super()._checked_snapshots(capture)
+            return self._captures[key]
 
     def execution_environment(self) -> dict[str, str]:
         with self._lock:

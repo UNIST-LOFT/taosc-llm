@@ -10,7 +10,7 @@ import orjson
 from .dataset import canonical
 
 
-def _plain(container, depth=0) -> bool:
+def _plain(container, arrays, depth=0) -> bool:
     # orjson also accepts e.g. datetimes, enums and raw JSON fragments, and
     # silently turns nonfinite floats into null. Only use its common subset.
     # Bound recursion here; the canonical encoder handles cycles and deep data.
@@ -23,6 +23,10 @@ def _plain(container, depth=0) -> bool:
                 return False
         values = container.values()
     elif kind is list or kind is tuple:
+        # Reports refer to the same full branch arrays through captures,
+        # baselines and predictions. Only remember completed walks, not cycles.
+        if len(container) >= 256 and id(container) in arrays:
+            return True
         values = container
     else:
         return False
@@ -30,8 +34,10 @@ def _plain(container, depth=0) -> bool:
         kind = type(value)
         if kind is str or kind is int or value is None or kind is bool:
             continue
-        if not _plain(value, depth + 1):
+        if not _plain(value, arrays, depth + 1):
             return False
+    if values is container and len(container) >= 256:
+        arrays.add(id(container))
     return True
 
 
@@ -43,8 +49,8 @@ class EncodedReport:
     fast: bool = False
 
     @classmethod
-    def encode(cls, value: object) -> EncodedReport:
-        if _plain(value):
+    def encode(cls, value: object, *, _checked_arrays=None) -> EncodedReport:
+        if _plain(value, set() if _checked_arrays is None else _checked_arrays):
             try:
                 data = orjson.dumps(value, option=orjson.OPT_SORT_KEYS)
             except orjson.JSONEncodeError:
@@ -63,9 +69,10 @@ def encode_report(value: object) -> bytes:
     return EncodedReport.encode(value).data
 
 
-def finalize_report(result: dict) -> EncodedReport:
+def finalize_report(result: dict, *, _checked_arrays=None) -> EncodedReport:
     """Bind result_id to the report without that field; encode cases only once."""
-    before = EncodedReport.encode({k: v for k, v in result.items() if k < 'result_id'})
+    before = EncodedReport.encode({k: v for k, v in result.items() if k < 'result_id'},
+                                  _checked_arrays=_checked_arrays)
     after = EncodedReport.encode({k: v for k, v in result.items() if k > 'result_id'})
     # Splice at a known top-level boundary, never by searching report text.
     prefix = memoryview(before.data)[:-1]

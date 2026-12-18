@@ -156,18 +156,18 @@ def _capture(dataset, capture, metadata, descriptor=None):
         return {'status': 'unavailable', 'total_hits': None}, None
     if capture.get('complete') is not True:
         return {'status': 'incomplete', 'total_hits': None}, None
-    from .evaluation import _validated_snapshots, _vector
+    from .evaluation import _borrow_vector, _validated_snapshots
     try:
         snapshots = _validated_snapshots(dataset, capture, metadata)
-        branches = [state.branch for state in snapshots]
-        if _vector(capture['descriptor'], snapshots, dataset=dataset) != branches:
+        branches = capture['branches']
+        if _borrow_vector(capture['descriptor'], snapshots, dataset) != branches:
             raise ValueError('representative-evaluator-mismatch')
-        if descriptor is not None:
+        if descriptor is not None and descriptor != capture['descriptor']:
             from .evaluation import _descriptor
             parsed = _descriptor(dataset, descriptor)
             if descriptor != 'p0' and isinstance(parsed, str) == metadata.cwe:
                 raise ValueError('candidate-descriptor-family-mismatch')
-            if _vector(descriptor, snapshots, dataset=dataset) != branches:
+            if _borrow_vector(descriptor, snapshots, dataset) != branches:
                 raise ValueError('candidate-evaluator-mismatch')
         return {'status': 'complete' if branches else 'zero_hits', 'total_hits': len(branches)}, branches
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
@@ -238,8 +238,10 @@ def _mutation_provenance(dataset, case):
         result = _read_mutation_provenance(dataset, case)
         return result['status'], tuple(tuple(write[field] for field in fields)
                                        for write in result['writes'])
-    status, writes = _memo(dataset, 'mutation-provenance',
-                           (case['id'], case['domain'], canonical(case.get('capture'))), load)
+    capture = case.get('capture')
+    binding = (id(capture) if id(capture) in getattr(dataset, '_prepared_states', ())
+               else canonical(capture))
+    status, writes = _memo(dataset, 'mutation-provenance', (case['id'], case['domain'], binding), load)
     return {'status': status, 'writes': [dict(zip(fields, write)) for write in writes],
             'complete_state': False}
 
@@ -310,14 +312,14 @@ def _offline_prediction(dataset, evaluated, metadata):
     capture = evaluated.get('offline_reference')
     if not isinstance(capture, dict) or not isinstance(evaluated.get('offline_branches'), list):
         return None
-    from .evaluation import _validated_snapshots, _vector
+    from .evaluation import _borrow_vector, _first_divergence, _validated_snapshots
     try:
         snapshots = _validated_snapshots(dataset, capture, metadata)
         actual = capture['branches']
-        if _vector(capture['descriptor'], snapshots, dataset=dataset) != actual:
+        if _borrow_vector(capture['descriptor'], snapshots, dataset) != actual:
             return None
-        branches = _vector(evaluated['descriptor'], snapshots, dataset=dataset)
-        divergence = next((index for index, (a, b) in enumerate(zip(branches, actual)) if a != b), None)
+        branches = _borrow_vector(evaluated['descriptor'], snapshots, dataset)
+        divergence = _first_divergence(branches, actual)
         if branches != evaluated['offline_branches'] or divergence != evaluated.get('first_divergence'):
             return None
         return {'branches': branches[:256], 'total_hits': len(branches), 'truncated': len(branches) > 256,
@@ -496,9 +498,11 @@ def _project_case(dataset, case, evaluated, *, metadata=None, descriptor=None):
         branches = None
     activation = {'status': 'unknown', 'original_hits': None, 'repair_hits': None, 'trap_hits': None}
     if branches is not None:
-        counts = Counter(branches)
-        activation.update(original_hits=counts[0], repair_hits=counts[1], trap_hits=counts[2])
-        activation['status'] = ('trapped' if counts[2] else 'fired' if counts[1]
+        original_hits = branches.count(0)
+        repairs = branches.count(1) if original_hits != len(branches) else 0
+        traps = len(branches) - original_hits - repairs
+        activation.update(original_hits=original_hits, repair_hits=repairs, trap_hits=traps)
+        activation['status'] = ('trapped' if traps else 'fired' if repairs
                                 else 'not_fired' if branches else 'zero_hits')
     # Values predicted on old states are intentionally absent from actual activation.
     def transition(baseline):

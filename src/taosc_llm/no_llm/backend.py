@@ -8,7 +8,7 @@ import time
 
 from .. import evaluation
 from .._report import encode_report
-from ..dataset import PreparedDataset, _case_rows, _copy_json, canonical
+from ..dataset import PreparedDataset, _case_rows, canonical
 from ..execution import _versioned_runtime, execution_identity
 from ..family import parse_candidate
 from ..poc import COLLECTOR_VERSION
@@ -218,7 +218,7 @@ class Backend:
                 stored = self._stored_captures[digest] = (str(path), path.name)
             if dependencies is not None:
                 dependencies.add(stored[1])
-            owned = (_copy_json(capture) if id(capture) in dataset._prepared_states
+            owned = (evaluation._copy_capture(capture) if id(capture) in dataset._prepared_states
                      else capture.copy())
             owned['path'] = stored[0]
             objects[id(capture)] = owned, states
@@ -313,8 +313,7 @@ class Backend:
                         predicted, divergence = actual, None
                     else:
                         predicted = evaluation._vector(record["descriptor"], states, dataset=dataset)
-                        divergence = next((index for index, (a, b) in enumerate(zip(predicted, actual))
-                                           if a != b), None)
+                        divergence = evaluation._first_divergence(predicted, actual)
                     if (record.get("offline_branches") != predicted
                             or record.get("first_divergence") != divergence):
                         raise ValueError("journal offline vector mismatch")

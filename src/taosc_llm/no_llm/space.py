@@ -391,43 +391,50 @@ class Space:
         changed = order_changed = False
         for batch in history:
             batch_changed = False
+            # The batch owns each input until all its cases have been indexed.
+            # Equal traces share order, not prior membership or case identity.
+            traces = {}
             for case, supplied in sorted(batch.items()):
                 if self._check is not None:
                     self._check()
-                rows = tuple(supplied)
-                selected = []
-                prior = unions.get(case, ())
-                members = union_members.get(case, frozenset())
-                added, added_members = [], None
-                for turn, state in enumerate(rows):
-                    if self._check is not None and turn % 256 == 0:
-                        self._check()
-                    key = self._state_key(state)
-                    position = distinct.get(key)
-                    if position is None:
-                        if not own_states:
-                            flattened, distinct = list(flattened), dict(distinct)
-                            own_states = True
-                        position = distinct[key] = len(flattened)
-                        if cwe:
-                            registers, clamps, values, status, crc, stack = key
-                            state = predicates.CachedSnapshot(state.patch_id, state.branch, registers,
-                                                              clamps, stack, values, status, crc)
-                        flattened.append(state)
-                    selected.append(position)
-                    if position not in members and (added_members is None or position not in added_members):
-                        if added_members is None:
-                            added_members = set()
-                        added_members.add(position)
-                        added.append(position)
-                if case not in unions or added:
+                trace = traces.get(id(supplied))
+                if trace is None:
+                    positions = []
+                    previous_clamps = compact = None
+                    for turn, state in enumerate(supplied):
+                        if self._check is not None and turn % 256 == 0:
+                            self._check()
+                        if cwe and state.clamps is not previous_clamps:
+                            previous_clamps = state.clamps
+                            compact = predicates.compact_CWE805_clamps(previous_clamps)
+                        key = self._state_key(state, compact)
+                        position = distinct.get(key)
+                        if position is None:
+                            if not own_states:
+                                flattened, distinct = list(flattened), dict(distinct)
+                                own_states = True
+                            position = distinct[key] = len(flattened)
+                            if cwe:
+                                registers, clamps, values, status, crc, stack = key
+                                state = predicates.CachedSnapshot(state.patch_id, state.branch, registers,
+                                                                  clamps, stack, values, status, crc)
+                            flattened.append(state)
+                        positions.append(position)
+                    selected = tuple(positions)
+                    rows = tuple(flattened[i] for i in selected) if cwe else tuple(supplied)
+                    unique = tuple(dict.fromkeys(selected))
+                    trace = traces[id(supplied)] = selected, rows, unique, frozenset(unique)
+                selected, rows, unique, members = trace
+                if case not in unions:
+                    unions[case], union_members[case] = unique, members
                     changed = batch_changed = True
-                    unions[case] = prior + tuple(added)
-                    union_members[case] = members.union(added)
-                selected = tuple(selected)
+                elif not members <= union_members[case]:
+                    prior = union_members[case]
+                    unions[case] += tuple(i for i in unique if i not in prior)
+                    union_members[case] = prior | members
+                    changed = batch_changed = True
                 order_changed |= indices.get(case) != selected
-                updated[case] = tuple(flattened[i] for i in selected) if cwe else rows
-                indices[case] = selected
+                updated[case], indices[case] = rows, selected
             if require_revision and not batch_changed:
                 raise ValueError("checkpoint prediction history did not advance revision")
         if self.revision and not changed:
@@ -442,6 +449,7 @@ class Space:
         case_bits = {}
         nonempty_cases = 0
         state_cases = [0] * len(flattened)
+        trace_masks = {}
         for ordinal, case in enumerate(cases):
             if self._check is not None:
                 self._check()
@@ -450,10 +458,14 @@ class Space:
             trace = unions.get(case, ())
             if trace:
                 nonempty_cases |= bit
+                key = id(trace)
+                mask = trace_masks[key][1] if key in trace_masks else 0
+                trace_masks[key] = trace, mask | bit
+        for trace, mask in trace_masks.values():
             for turn, position in enumerate(trace):
                 if self._check is not None and turn % 256 == 0:
                     self._check()
-                state_cases[position] |= bit
+                state_cases[position] |= mask
         environments = list(getattr(self, "_environments", ()) or ()) if not cwe else None
         if environments is not None:
             for start in range(len(environments), len(flattened), 256):
@@ -536,9 +548,13 @@ class Space:
 
     def capture_order(self):
         """Store equal ordered traces once, never merge the cases they describe."""
-        traces = {}
-        cases = {case: traces.setdefault(self._indices[case], len(traces))
-                 for case in sorted(self._indices)}
+        traces, by_identity, cases = {}, {}, {}
+        for case in sorted(self._indices):
+            trace = self._indices[case]
+            key = id(trace)
+            if key not in by_identity:
+                by_identity[key] = traces.setdefault(trace, len(traces))
+            cases[case] = by_identity[key]
         return {"cases": cases, "traces": list(traces)}
 
     def restore_capture_order(self, order):
@@ -579,14 +595,12 @@ class Space:
         self.capture_revision += int(indices != self._indices)
         self._indices, self._snapshots = indices, snapshots
 
-    def _state_key(self, state):
+    def _state_key(self, state, compact=None):
         clamps, stack = state.clamps, b""
         if self.patch_format == "ERM CWE-805":
             if not clamps:
                 raise ValueError("snapshot family does not match patch-format")
-            # Keep the FIRST visit in reverse scan order, including (0,0):
-            # it can trap or satisfy an observation even before a real bound.
-            clamps = tuple(reversed(dict.fromkeys(reversed(clamps))))
+            clamps = compact if compact is not None else predicates.compact_CWE805_clamps(clamps)
             stack = state.stack[:self._stack_limit]
         return (state.registers, clamps, state.observation_values,
                 state.observation_status, state.observation_plan_crc32, stack)

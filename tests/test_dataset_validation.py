@@ -513,6 +513,47 @@ def test_owned_capture_rejects_invalid_streams_and_unauthenticated_aliases(datas
         dataset.capture_bytes(owned)
 
 
+def test_equal_compressed_traces_keep_independent_outcomes_and_reject_bad_aliases(dataset, tmp_path):
+    from taosc_llm.evaluation import evaluate_dataset
+
+    template = dataset.case('function:2')
+    raw = dataset.capture_bytes(template['capture']) * 300
+    rows = []
+    for index in range(2, 7):
+        case = deepcopy(template)
+        case['id'] = f'function:{index}'
+        capture = case['capture']
+        path = dataset.root / f'{index}.brch.zlib'
+        path.write_bytes(zlib.compress(raw, 1 if index != 4 else 9))
+        capture.update(path=path.name, encoding='zlib', sha256=hashlib.sha256(raw).hexdigest(),
+                       branches=[0] * 300, same_crash=index != 3)
+        if index == 3:
+            capture['outcome'] = {'outcome': 'normal'}
+        if index == 5:
+            path.write_bytes(zlib.compress(raw + b'x'))
+        if index == 6:
+            capture['sidecar']['sha256'] = '0' * 64
+        rows.append(case)
+    manifest = deepcopy(dataset.manifest)
+    inventory = dataset.root / manifest['cases']['path']
+    inventory.write_bytes(b''.join(canonical(row) + b'\n' for row in rows))
+    manifest['cases']['sha256'] = sha256(inventory)
+    del manifest['dataset_id']
+    manifest['dataset_id'] = hashlib.sha256(canonical(manifest)).hexdigest()
+    revised = storage.PreparedDataset(dataset.root, manifest)
+    encoded = []
+    result = evaluate_dataset(revised, '0', execute=False, workers=3, include_poc=False,
+                              cache_dir=tmp_path / 'cache', _encoded=encoded.append)
+    assert encoded[0].data == canonical(result)
+    assert [r['status'] for r in result['cases']] == [
+        'reject_same_crash', 'not_rejected', 'reject_same_crash', 'unavailable', 'unavailable']
+    first, second, third, *invalid = result['cases']
+    first['offline_branches'].clear()
+    first['capture']['branches'].clear()
+    assert second['offline_branches'] == third['capture']['branches'] == [0] * 300
+    assert all(r['branches'] is None and r['offline_branches'] is None for r in invalid)
+
+
 def test_operation_capture_bytes_and_vectors_do_not_expose_cached_mutability(dataset, tmp_path):
     from taosc_llm import evaluation
     from taosc_llm.family import parse_candidate

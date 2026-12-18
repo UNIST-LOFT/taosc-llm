@@ -272,6 +272,35 @@ def test_cwe_compaction_retains_first_empty_visit_and_only_visible_stack_bytes()
     assert space.predict(size)['case'] == (0, 0, 1, 0)
 
 
+def test_shared_trace_updates_preserve_different_case_histories():
+    shared = (row(1), row(2), row(1))
+    space = Space(GENERIC, {'a': (row(3),), 'b': (row(4),)}, SearchLimits(max_atoms=8))
+    space.update({'a': shared, 'b': shared, 'c': shared})
+    program = (('rax == 3',),)
+    assert space.predict(program) == dict.fromkeys(('a', 'b', 'c'), (0, 0, 0))
+    assert space.branch_membership(program).fired == space.case_mask({'a'})
+    space.update({'b': (row(3),)})
+    assert space.branch_membership(program).fired == space.case_mask({'a', 'b'})
+    assert space.predict(program)['a'] == (0, 0, 0)
+
+
+def test_run_bounds_and_stripe_tails_across_unaligned_append():
+    layouts = (((0, 0),), ((5, 90), (0, 0)), ((99, 12), (1, 10)))
+    rows = [replace(row(i), clamps=layouts[i // 200], stack=bytes([i % 256]) * 21)
+            for i in range(545)]
+    prior = ClampIndex(rows[:267], [1] * 267, 0, 32, None)
+    expressions = ('2 * ((uint16_t *)s->rsp)[8] < i->end - i->begin',
+                   '4 * ((uint32_t *)s->rsp)[4] <= i->end - i->begin',
+                   '1 * ((uint8_t *)s->rsp)[20] <= i->end - i->begin',
+                   's->rax >= i->begin && s->rax < i->end')
+    for text in expressions:
+        prior.factor(text)
+    expanded = ClampIndex(rows, [1] * len(rows), 0, 32, None, prior=prior)
+    for text in expressions:
+        parsed = parse_candidate(CWE, text).parsed
+        assert expanded.factor(text) == predicates.evaluate_CWE805_clamp_masks(parsed, rows)
+
+
 def test_shared_checkpoint_traces_preserve_order_and_case_membership():
     first, second = row(1), row(2)
     initial = {f'case:{i}': [first, second] for i in range(24)}

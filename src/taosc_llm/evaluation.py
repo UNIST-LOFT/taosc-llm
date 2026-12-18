@@ -31,7 +31,7 @@ from binradar.binradar_verifier import CONCRETE_ORACLE
 
 from binradar.native_exec import ExecutionUnavailable, sha256
 
-from ._report import finalize_report
+from ._report import EncodedReport, finalize_report
 from binradar.binradar_capture import read_capture_bytes
 from .dataset import PreparedDataset, _case_rows, _copy_json, load_dataset
 from .execution import _Workspaces, _is_pie, _versioned_runtime, execute_capture, execution_identity
@@ -167,10 +167,12 @@ def _validated_snapshots(dataset, capture, metadata):
         raise ValueError('pie-load-bias-unavailable')
     # Private inventory rows have already passed the exact metadata checks.
     prepared = getattr(dataset, '_prepared_states', None)
-    if prepared:
-        states = prepared.get(id(capture))
+    if prepared and id(capture) in prepared:
+        states = prepared[id(capture)]
         if states is not None:
             return states
+        if not Path(capture['path']).is_absolute():
+            return _read_validated_snapshots(dataset, capture, metadata)
     # Caller-owned captures can change: bind all their metadata, not just bytes.
     from .dataset import canonical
     key = (canonical(capture), metadata)
@@ -184,7 +186,6 @@ def _read_validated_snapshots(dataset, capture, metadata):
         raise ValueError(capture.get('reason', 'incomplete-capture'))
     if capture.get('observation') != dataset.observation_binding():
         raise ValueError('capture-observation-plan-mismatch')
-    expected_id = _capture_selector(capture)
     descriptor = capture.get('descriptor')
     if not isinstance(descriptor, str) or not descriptor:
         raise ValueError('capture-descriptor-unavailable')
@@ -194,12 +195,16 @@ def _read_validated_snapshots(dataset, capture, metadata):
     if capture.get('artifact_sha256') != metadata.artifact_sha256:
         raise ValueError('capture-artifact-mismatch')
     path = Path(capture['path'])
+    if not path.is_absolute() and isinstance(dataset, PreparedDataset):
+        return dataset._checked_snapshots(capture)
+    expected_id = _capture_selector(capture)
     if not path.is_absolute():
         snapshots = dataset.snapshots(capture)
+        if [state.branch for state in snapshots] != capture['branches']:
+            raise ValueError('capture-vector-mismatch')
         if any(state.patch_id != expected_id for state in snapshots):
             raise ValueError('capture-id-mismatch')
-        parse = getattr(dataset, '_parsed_capture', None)
-        return snapshots if parse is None else parse(capture)
+        return snapshots
     # Absolute paths arise only from our owned cache or authenticated journals.
     parse = getattr(dataset, '_parsed_capture', None)
     if parse is not None:
@@ -231,26 +236,49 @@ def _read_validated_snapshots(dataset, capture, metadata):
     return snapshots
 
 
+class _TraceReplay:
+    """One operation's private vectors; keep the tuple alive for its identity key."""
+
+    def __init__(self, snapshots):
+        self.snapshots = snapshots
+        self.lock = Lock()
+        self.environments = None
+        self.vectors = {}
+
+    def vector(self, descriptor, parsed):
+        # Do not hold the dataset memo lock across a whole trace evaluation.
+        with self.lock:
+            if descriptor not in self.vectors:
+                required = predicate_stack_bytes(parsed)
+                if required and any(len(state.stack) < required for state in self.snapshots):
+                    raise ValueError('representative-stack-unavailable')
+                if isinstance(parsed, str) and self.environments is None:
+                    self.environments = prepare_generic_environments(self.snapshots)
+                self.vectors[descriptor] = evaluate_cached_predicate(parsed, self.snapshots, self.environments)
+            return self.vectors[descriptor]
+
+
+def _borrow_vector(descriptor, snapshots, dataset):
+    """Read-only full prediction. Never expose the cached list in a report."""
+    if descriptor == 'p0':
+        return _memo(dataset, 'neutral-vectors', len(snapshots), lambda: [0] * len(snapshots))
+    scoped = dataset if isinstance(snapshots, tuple) else None
+    replay = _memo(scoped, 'vectors', id(snapshots), lambda: _TraceReplay(snapshots))
+    return replay.vector(descriptor, _descriptor(dataset, descriptor))
+
+
 def _vector(descriptor, snapshots, dataset=None):
-    """Replay the full vector, retaining diagnostics even after divergence."""
+    """Return an independent vector, retaining diagnostics even after divergence."""
     if descriptor == 'p0':
         return [0] * len(snapshots)
-    # Only immutable state sequences can safely carry a cached replay identity.
-    # Keep a strong reference so an ephemeral tuple's id cannot be recycled.
-    scoped = dataset if isinstance(snapshots, tuple) else None
-    def replay_inputs():
-        environments = prepare_generic_environments(snapshots)
-        return snapshots, None if environments is None else tuple(environments)
-    def replay():
-        parsed = _descriptor(dataset, descriptor)
-        required = predicate_stack_bytes(parsed)
-        if any(len(state.stack) < required for state in snapshots):
-            raise ValueError('representative-stack-unavailable')
-        _, environments = _memo(scoped, 'replay-inputs', id(snapshots), replay_inputs)
-        return tuple(evaluate_cached_predicate(parsed, snapshots, environments))
-    _, vector = _memo(scoped, 'vectors', (id(snapshots), descriptor),
-                      lambda: (snapshots, replay()))
-    return list(vector)
+    return _borrow_vector(descriptor, snapshots, dataset).copy()
+
+
+def _first_divergence(branches, actual):
+    # The common equal case is a native list comparison, not a Python hit loop.
+    if branches == actual:
+        return None
+    return next(i for i, (a, b) in enumerate(zip(branches, actual)) if a != b)
 
 
 @dataclass(frozen=True)
@@ -697,10 +725,11 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 operation_check()
             try:
                 snapshots = _validated_snapshots(dataset, capture, metadata)
-                if candidate is not None and any(len(s.stack) < candidate.required_stack_bytes for s in snapshots):
+                if (candidate is not None and candidate.required_stack_bytes and not isinstance(dataset, PreparedDataset)
+                        and any(len(s.stack) < candidate.required_stack_bytes for s in snapshots)):
                     raise ValueError('candidate-stack-unavailable')
                 actual = capture['branches']
-                if _vector(capture['descriptor'], snapshots, dataset=dataset) != actual:
+                if _borrow_vector(capture['descriptor'], snapshots, dataset) != actual:
                     raise ValueError('representative-evaluator-mismatch')
                 if (index is not None and position is not None
                         and routes.learn(position, snapshots)):
@@ -710,9 +739,9 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 deferred = False
                 base['offline_branches'] = branches
                 base['offline_reference'] = capture
-                divergence = next((i for i, (a, b) in enumerate(zip(branches, actual)) if a != b), None)
+                divergence = _first_divergence(branches, actual)
                 base['first_divergence'] = divergence
-                if branches != actual:
+                if divergence is not None:
                     # The matching prefix reaches this trap on an authenticated
                     # representative. Later old states after a different branch
                     # are predictions only. Neither path borrows its outcome.
@@ -810,6 +839,12 @@ def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_che
                   predicate=candidate.expression, descriptor=candidate.descriptor,
                   verified=False)
     return result
+
+
+def _copy_capture(capture):
+    # Only called for authenticated records: a branch is always an integer.
+    return {key: value.copy() if key == 'branches' else _copy_json(value)
+            for key, value in capture.items()}
 
 
 def _detach_capture(item, capture, owned):
@@ -947,6 +982,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
                 wait(pending)
                 raise
     from .evidence import _project_case, summarize_quality, summarize_reports
+    checked_arrays = set()
     for case, item in zip(cases, results):
         if operation_check is not None:
             operation_check()
@@ -955,7 +991,17 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         item['report'] = _project_case(dataset, report_case, item, metadata=metadata, descriptor=descriptor)
         captured = case.get('capture')
         if not journaled and captured is not None and id(captured) in getattr(dataset, '_prepared_states', ()):
-            _detach_capture(item, captured, _copy_json(captured))
+            records = (item, item['neutral_baseline'])
+            if any(row.get('offline_reference') is captured or row.get('capture') is captured for row in records):
+                owned = _copy_capture(captured)
+                _detach_capture(item, captured, owned)
+                # Only predictions and the validated copy held by this report
+                # have proved integer elements. Never trust caller-owned lists.
+                if len(owned['branches']) >= 256:
+                    checked_arrays.add(id(owned['branches']))
+                    for row in records:
+                        if row.get('offline_reference') is owned:
+                            checked_arrays.add(id(row['offline_branches']))
     from .collection_metrics import candidate_admission
     admission = candidate_admission({'cases': results})
     trap_cases = set(admission['trap_cases'])
@@ -988,13 +1034,14 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         # The journal hashes the definitive report after capture relocation.
         return result
     if _encoded is not None or (execute and getattr(dataset, '_inventory', None) is None):
-        encoded = finalize_report(result)
+        encoded = finalize_report(result, _checked_arrays=checked_arrays)
         if _encoded is not None:
             _encoded(encoded)
         if execute and getattr(dataset, '_inventory', None) is None:
             _atomic(root / (result['result_id'] + '.result.json'), encoded.data)
     else:
-        result['result_id'] = _digest(result)
+        data = EncodedReport.encode(result, _checked_arrays=checked_arrays).data
+        result['result_id'] = hashlib.sha256(data).hexdigest()
     return result
 
 
