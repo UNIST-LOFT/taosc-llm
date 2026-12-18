@@ -472,6 +472,7 @@ finish:
     producer = load_dataset(prepared['dataset'])
     assert producer.manifest['oracles']['concrete_reference'] == fault
     selection = {'binary': 'fixture', 'patch_format': producer.patch_format,
+                 'source': {'configuration': {'subject': str(prepared['config'].parent)}},
                  'patch_location': hex(producer.manifest['patch']['location']), 'target': {'fault_addr': fault},
                  'concrete': {'original_sha256': sha256(original), 'minimizer_sha256': sha256(concrete / 'minimizer.sbsv'),
                               'identity': {'sha256': sha256(concrete / 'original-identity.json')}}}

@@ -141,8 +141,13 @@ handoff. A diagnostic-only plan or setup failure fails preparation but retains
 analysis and logs. Retry with fresh output. Do not edit a published run.
 
 `--stop-after observations` remains analysis-only; it can report diagnostic
-completion. Use `--observation-plan FILE` for a standalone plan, including
-older plan-only runs, to build privately on each invocation. `--prepared-run`,
+completion. Planning runs (`--plan-observations` and `--stop-after observations|preparation`)
+pass `--config <subject/config.env>` (resolved from explicit `--subject` or the
+selection's authoritative `source.configuration.subject`) so subject-specific
+`BINRADAR_OBS_*` capacity and timeout overrides apply without mutating the
+selected workdir. Use `--observation-plan FILE` for a standalone plan, including
+older plan-only runs, to build privately on each invocation; imported plans and
+`--prepared-run` consumers do not parse live `BINRADAR_OBS_*` settings. `--prepared-run`,
 `--observation-plan` and `--plan-observations` are mutually exclusive and not
 resume inputs. All three default no-LLM search to `stratified-v2`.
 

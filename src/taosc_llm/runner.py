@@ -504,13 +504,23 @@ class Experiment:
                                                   "path": str(source)}
         self.persist()
         if args.plan_observations:
+            subject = args.subject
+            if not args._subject_explicit:
+                source_meta = selection.get("source")
+                configuration = source_meta.get("configuration") if isinstance(source_meta, dict) else None
+                subject_path = configuration.get("subject") if isinstance(configuration, dict) else None
+                if not isinstance(subject_path, str) or not Path(subject_path).is_absolute():
+                    raise ValueError("selected observation planning requires an absolute source configuration subject")
+                subject = Path(subject_path)
+            config = subject / "config.env"
             fault_reference = (args.observation_fault_reference if args.observation_fault_reference is not None
                                else selection["target"]["fault_addr"])
-            record.update(timeout=args.observation_timeout, fault_reference=hex(fault_reference))
+            record.update(config=str(config), timeout=args.observation_timeout, fault_reference=hex(fault_reference))
             self.persist()
             try:
                 self.stage("plan-observations", _python(
-                    "binradar.plan_observations", "--binary", workdir / (selection["binary"] + ".orig"),
+                    "binradar.plan_observations", "--config", config,
+                    "--binary", workdir / (selection["binary"] + ".orig"),
                     "--patch-location", selection["patch_location"], "--fault-reference", hex(fault_reference),
                     "--timeout", args.observation_timeout,
                     "--concrete-run", concrete, "--output-dir", source.parent), cwd=workdir)

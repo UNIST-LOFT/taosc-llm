@@ -254,6 +254,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     if args.run_id is None:
         args.run_id = "n"
     args.cwd = Path(os.getcwd())
+    args._subject_explicit = args.subject is not None
     args.subject = _absolute(args.subject if args.subject is not None else args.cwd, args.cwd)
     args._workdir_explicit = args.workdir is not None
     args.workdir = _absolute(args.workdir if args.workdir is not None else Path("workdir-0.1.24"), args.subject)

@@ -483,3 +483,11 @@ def test_llm_slots_defaults_slot_dir_when_omitted(tmp_path, monkeypatch):
     assert args.llm_slots == 3
     assert args.llm_slot_dir == Path(f"/tmp/binradar-llm-slots-{os.getuid()}")
     assert not list(tmp_path.iterdir())
+
+
+def test_parse_args_records_explicit_subject_flag(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert parse_args([])._subject_explicit is False
+    assert parse_args(["--mode", "manual", "--predicate=--subject"])._subject_explicit is False
+    assert parse_args(["--subject", "subdir"])._subject_explicit is True
+    assert parse_args(["--subject=subdir"])._subject_explicit is True

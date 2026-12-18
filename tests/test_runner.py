@@ -400,6 +400,8 @@ def selected_contract(tmp_path, monkeypatch):
                  "normal_controls": 0,
                  "acceptance_policy": "target-normal-v2",
                  "selection": "single", "binary": "fixture", "patch_format": "Single CWE-617",
+                 "source": {"configuration": {"subject": str(directory), "artifact": {
+                     "path": "config.env", "sha256": hashlib.sha256((directory / "config.env").read_bytes()).hexdigest()}}},
                  "patch_location": "0x401000", "patch_destination": "0x401010",
                  "concrete_run": "out/br-gen-con", "artifacts": artifacts,
                  "evaluation": reference(workdir / "evaluation.json"), "verified": False,
@@ -705,6 +707,9 @@ def test_external_observations_bind_selected_erm_before_cache_build(
     producer = sha256(work / selected["concrete_run"] / "minimizer.sbsv")
     selected["concrete"] = {"original_sha256": original, "minimizer_sha256": producer, "identity": {"sha256": "a" * 64}}
     (work / "patch-selection.json").write_text(json.dumps(selected))
+    # Imported plans must not parse or apply current planning-only settings.
+    with (selected_contract["subject"] / "config.env").open("a") as stream:
+        stream.write("BINRADAR_OBS_MAX_EVENTS=invalid-unused-setting\n")
     monkeypatch.setattr(runner.Experiment, "prepare", selected_contract["prepare"])
     plan = {"schema_version": 1, "analysis_status": "ok", "patch_location": selected["patch_location"],
             "artifact_orig_sha256": original, "concrete_source": {"minimizer_sha256": producer, "identity_sha256": "a" * 64},
@@ -742,6 +747,8 @@ def test_external_observations_bind_selected_erm_before_cache_build(
         assert record["error"] == "captured build input"
         assert record["observation_plan"]["binding"]["count"] == len(plan["slots"])
         assert record["observation_plan"]["file_sha256"] == sha256(source)
+        assert record["observation_plan"]["source"] == "supplied"
+        assert "config" not in record["observation_plan"]
     else:
         assert not output.exists()
     assert not (work / "observation-plan.json").exists()
@@ -805,13 +812,73 @@ def test_generated_observation_forwarding_preserves_selected_oracle(
     assert command[command.index("--fault-reference") + 1] == hex(fault)
     assert command[command.index("--concrete-run") + 1] == str(work / contract["selection"]["concrete_run"])
     assert command[command.index("--patch-location") + 1] == contract["selection"]["patch_location"]
+    assert command[command.index("--config") + 1] == str(contract["subject"] / "config.env")
     plan = record["observation_plan"]
+    assert plan["config"] == str(contract["subject"] / "config.env")
     assert plan["timeout"] == timeout and plan["fault_reference"] == hex(fault)
     assert plan["analysis_status"] == "no_contrastive_pairs" and plan["slots"] == 0
     assert json.loads(Path(plan["path"]).read_text())["fault_reference"] == hex(fault)
     assert record["patch_selection"]["target"]["fault_addr"] == 0x401020
     assert (work / "patch-selection.json").read_bytes() == before
     assert not (work / "observation-plan.json").exists() and "dataset" not in record
+
+
+@pytest.mark.parametrize("subject_option", [None, "--subject", "--subject="])
+def test_generated_observations_use_current_subject_config_as_literal_argv(
+        tmp_path, monkeypatch, capsys, observation_contract, subject_option):
+    c = observation_contract
+    work = c["workdir"]
+    authoritative = tmp_path / "authoritative subject with spaces"
+    authoritative.mkdir()
+    config = authoritative / "config.env"
+    config.write_bytes((c["subject"] / "config.env").read_bytes())
+    c["selection"]["source"]["configuration"]["subject"] = str(authoritative)
+    (work / "patch-selection.json").write_text(json.dumps(c["selection"]))
+    # Update only the live subject configuration after selection; its copied
+    # config and recorded identity deliberately retain the earlier settings.
+    with config.open("a") as stream:
+        stream.write("BINRADAR_OBS_MAX_EVENTS=4000000\nBINRADAR_OBS_MAX_OBJECTS=131072\n")
+    extra = []
+    if subject_option is not None:
+        override = tmp_path / "explicit subject with spaces"
+        override.mkdir()
+        config = override / "config.env"
+        config.write_text("BINRADAR_OBS_MAX_EVENTS=6000000\n")
+        extra = ([subject_option, str(override)] if subject_option == "--subject"
+                 else [subject_option + str(override)])
+    unrelated = tmp_path / "unrelated cwd"
+    unrelated.mkdir()
+    (unrelated / "config.env").write_text("BINRADAR_OBS_MAX_EVENTS=1\n")
+    monkeypatch.chdir(unrelated)
+    before = {path.relative_to(work): path.read_bytes() for path in work.rglob("*") if path.is_file()}
+    expected = config.read_bytes()
+    output = tmp_path / "planning output with spaces"
+    assert main(["--workdir", str(work), "--output", str(output),
+                 "--stop-after", "observations", *extra]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert len(c["calls"]) == 1
+    command = c["calls"][0][1]
+    assert command.count("--config") == 1
+    assert command[command.index("--config") + 1] == str(config)
+    assert Path(command[command.index("--config") + 1]).read_bytes() == expected
+    assert record["observation_plan"]["config"] == str(config)
+    assert (Path(record["preparation_workdir"]) / "config.env").read_bytes() != expected
+    assert before == {path.relative_to(work): path.read_bytes() for path in work.rglob("*") if path.is_file()}
+    assert config.read_bytes() == expected
+
+
+@pytest.mark.parametrize("configuration", [None, {}, {"subject": "relative subject"}])
+def test_generated_observations_refuse_missing_authoritative_subject_without_cwd_fallback(
+        tmp_path, capsys, observation_contract, configuration):
+    c = observation_contract
+    c["selection"]["source"]["configuration"] = configuration
+    (c["workdir"] / "patch-selection.json").write_text(json.dumps(c["selection"]))
+    assert main(["--workdir", str(c["workdir"]), "--output", str(tmp_path / "run"),
+                 "--stop-after", "observations"]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert "absolute source configuration subject" in record["error"]
+    assert not c["calls"] and not record["attempts"][-1]["stages"]
+    assert not Path(record["observation_plan"]["path"]).exists()
 
 
 @pytest.fixture
@@ -1017,6 +1084,9 @@ def test_prepared_run_supplies_private_copies_to_independent_and_paired_producer
     c = paired_contract
     frozen = prepared_run / "prepared"
     before = {path.relative_to(frozen): path.read_bytes() for path in frozen.rglob("*") if path.is_file()}
+    # A consumer reuses frozen settings even after the subject has changed.
+    with (c["subject"] / "config.env").open("a") as stream:
+        stream.write("BINRADAR_OBS_MAX_EVENTS=invalid-unused-setting\n")
     manifest_digest = json.loads((prepared_run / "run.json").read_text())["prepared_manifest_sha256"]
     for mode in ("no-llm", "llm", "paired"):
         root = tmp_path / mode
@@ -1029,6 +1099,7 @@ def test_prepared_run_supplies_private_copies_to_independent_and_paired_producer
         assert record["options"]["mount_namespace"] is True
         assert [name for name, args in c["calls"] if isinstance(args, list) and "--mount-namespace" in args] == ["binradar.cli"]
         assert record["observation_plan"]["source"] == "prepared"
+        assert "config" not in record["observation_plan"]
         assert record["prepared_manifest_sha256"] == manifest_digest
         names = [name for name, _ in c["calls"]]
         assert "binradar.plan_observations" not in names and "binradar.binradar_setup" not in names
@@ -1040,7 +1111,7 @@ def test_prepared_run_supplies_private_copies_to_independent_and_paired_producer
             if name in ("binradar.cli", "setup_main"):
                 flag = "-w" if name == "binradar.cli" else "--workdir"
                 assert args[args.index(flag) + 1] == str(private)
-        for name in ("fixture.brcached", "generate-binradar.env", "brpatches.sbsv", "observation-plan.json"):
+        for name in ("config.env", "fixture.brcached", "generate-binradar.env", "brpatches.sbsv", "observation-plan.json"):
             assert (private / name).read_bytes() == before[Path(name)]
             assert not (private / name).samefile(frozen / name)
         c["calls"].clear()
