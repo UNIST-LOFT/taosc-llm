@@ -2,8 +2,10 @@
 import json
 import os
 import socket
+import struct
 import tempfile
 import threading
+import zlib
 from pathlib import Path
 
 import pytest
@@ -895,18 +897,21 @@ def test_live_replay_uses_only_intersection_and_keeps_missing_ids_offline(
 
 
 def capture_row(dataset, run_dir, *, branches=(1, 1), selector=1,
-                descriptor=None, reuse="fresh", mutation=2):
+                descriptor=None, reuse="fresh", mutation=2, version=3):
     from binradar import binradar_taosc_predicates as predicates
     import hashlib
     cwe = dataset.patch_format == "ERM CWE-805"
     if descriptor is None:
         descriptor = parse_candidate(dataset.patch_format,
             "s->rbx >= i->begin && s->rbx < i->end" if cwe else "rax < 0").descriptor
+    clamps = b""
+    if cwe:
+        clamps = (struct.pack("<IIQQ", 1, 0, 100, 200) if version == 4 else
+                  struct.pack("<QQ", 100, 200).ljust(predicates.CACHED_SNAPSHOT_CLAMPS.size, b"\0"))
     payload = b"".join(
         predicates.CACHED_SNAPSHOT_HEADER.pack(
-            predicates.CACHED_SNAPSHOT_MAGIC, 3, selector, branch, 0, 2 if cwe else 0, 0, 0)
-        + ((100).to_bytes(8, "little") + (200).to_bytes(8, "little")
-           + b"\0" * (predicates.CACHED_SNAPSHOT_CLAMPS.size - 16) if cwe else b"")
+            predicates.CACHED_SNAPSHOT_MAGIC, version, selector, branch, 0, 2 if cwe else 0, 0, 0)
+        + clamps
         + predicates.CACHED_SNAPSHOT_REGS.pack(150 if cwe else (1 << 64) - 3, *([0] * 15))
         for branch in branches)
     directory = run_dir / "replay"
@@ -922,23 +927,58 @@ def capture_row(dataset, run_dir, *, branches=(1, 1), selector=1,
                         "observation": dataset.observation_binding()}}
 
 
+def compress_capture(row):
+    path = Path(row["capture"]["path"])
+    raw = path.read_bytes()
+    encoded = path.rename(path.with_suffix(".brch.zlib"))
+    encoded.write_bytes(zlib.compress(raw, level=1))
+    row["capture"]["path"] = str(encoded)
+    return raw
+
+
+def test_live_replay_reads_compressed_fresh_and_neutral_representatives(dataset, run_dir):
+    candidate = parse_candidate(dataset.patch_format, "rax > 0")
+    branches = [0] * 32
+    fresh = capture_row(dataset, run_dir, branches=branches, descriptor=candidate.descriptor)
+    reused = capture_row(dataset, run_dir, branches=branches, mutation=3, selector=0,
+                         descriptor="p0", reuse="full-vector-equivalent")
+    for row in (fresh, reused):
+        compress_capture(row)
+    server = serve(run_dir, [[fresh, reused, done()]])
+    try:
+        result = replay.evaluate_replay(dataset, candidate)
+    finally:
+        server.close()
+    assert result["replay"]["coverage"] == "complete"
+    assert [(case["reuse"], case["capture"]["patch_id"], case["branches"]) for case in result["cases"]] == [
+        ("fresh", 1, branches), ("full-vector-equivalent", 0, branches)]
+
+
 @pytest.mark.parametrize("patch_format", ["ERM generic", "ERM CWE-805"])
 @pytest.mark.parametrize("reuse", ["fresh", "exact-descriptor", "full-vector-equivalent"])
+@pytest.mark.parametrize("compressed", [False, True])
 def test_complete_replay_capture_is_available_to_standard_state_reader(
-        tmp_path, run_dir, patch_format, reuse):
+        tmp_path, run_dir, patch_format, reuse, compressed):
     dataset = make_dataset(tmp_path / "states", count=3, patch_format=patch_format, binradar_run=run_dir)
     candidate = parse_candidate(patch_format,
         "s->rbx >= i->begin && s->rbx < i->end" if patch_format == "ERM CWE-805" else "rax < 0")
-    row = capture_row(dataset, run_dir, reuse=reuse, descriptor=candidate.descriptor)
-    result = replay._case_result(dataset, row, candidate)
-    assert result["branches"] == [1, 1]
-    assert result["capture"]["artifact_sha256"] == dataset.manifest["artifacts"]["fixture.brcached"]["sha256"]
-    states = evaluation._snapshots(dataset, result["capture"])
-    assert len(states) == 2 and all(state.patch_id == 1 for state in states)
-    assert result["reuse"] == reuse
+    branches = [1] * (32 if compressed else 2)
+    row = capture_row(dataset, run_dir, reuse=reuse, descriptor=candidate.descriptor,
+                      branches=branches, version=4 if compressed and patch_format == "ERM CWE-805" else 3)
+    raw = compress_capture(row) if compressed else Path(row["capture"]["path"]).read_bytes()
     with Journal(tmp_path / "search", {"dataset": dataset.dataset_id}) as journal:
         backend = Backend(dataset, journal, SearchLimits())
         with dataset.validation() as view:
+            result = replay._case_result(view, row, candidate)
+            capture = result["capture"]
+            assert result["branches"] == branches and result["reuse"] == reuse
+            assert capture["artifact_sha256"] == dataset.manifest["artifacts"]["fixture.brcached"]["sha256"]
+            assert view.capture_bytes(capture) == raw
+            states = evaluation._validated_snapshots(view, capture, evaluation._capture_metadata(view))
+            assert [state.branch for state in states] == branches
+            assert all(state.patch_id == 1 for state in states)
+            if patch_format == "ERM CWE-805":
+                assert all(state.clamps == ((100, 200),) + ((0, 0),) * 255 for state in states)
             saved = backend._preserve({
                 "dataset_id": dataset.dataset_id,
                 "candidate_id": evaluation._digest({
@@ -949,7 +989,12 @@ def test_complete_replay_capture_is_available_to_standard_state_reader(
                     dataset, dataset.case(result["case_id"]), result, predicate=candidate.expression)}],
             }, view)
         restored = backend.load(journal.store(saved))
-        assert [state.branch for state in backend.snapshots(restored)["function:2"]] == [1, 1]
+        assert backend.snapshots(restored)["function:2"] == states
+    assert dataset.capture_bytes(capture) == raw
+    assert evaluation._snapshots(dataset, capture) == states
+    with dataset._validation(full=True, strict_verify=True) as cold:
+        assert evaluation._validated_snapshots(cold, capture, evaluation._capture_metadata(cold)) == states
+        assert cold.capture_bytes(capture) == raw
 
 
 @pytest.mark.parametrize("patch_format", ["ERM generic", "ERM CWE-805"])
@@ -1010,6 +1055,45 @@ def test_replay_capture_identity_failures_cannot_become_success(dataset, run_dir
     elif failure == "candidate":
         candidate = parse_candidate("ERM generic", "rax > 0")
     with pytest.raises(replay.ReplayError):
+        replay._case_result(dataset, row, candidate)
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("truncated", "invalid-compressed-capture"),
+    ("corrupt", "invalid-compressed-capture"),
+    ("trailing", "invalid-compressed-capture"),
+    ("empty", "replay-capture-incomplete-or-trapped"),
+    ("oversized", "compressed-capture-too-large"),
+    ("oversized-file", "invalid type or size"),
+    ("symlink", "invalid type or size"),
+    ("raw-suffix", "bad cached snapshot magic"),
+])
+def test_replay_rejects_invalid_compressed_captures(dataset, run_dir, monkeypatch, failure, reason):
+    from binradar import binradar_capture
+
+    candidate = parse_candidate(dataset.patch_format, "rax < 0")
+    row = capture_row(dataset, run_dir, branches=[1] * 32)
+    raw = compress_capture(row)
+    path = Path(row["capture"]["path"])
+    encoded = path.read_bytes()
+    if failure == "truncated":
+        path.write_bytes(encoded[:-1])
+    elif failure == "corrupt":
+        path.write_bytes(encoded[:-1] + bytes([encoded[-1] ^ 1]))
+    elif failure == "trailing":
+        path.write_bytes(encoded + b"x")
+    elif failure == "empty":
+        path.write_bytes(zlib.compress(b""))
+    elif failure == "oversized":
+        monkeypatch.setattr(binradar_capture, "MAX_COMPRESSED_CAPTURE_BYTES", len(raw) - 1)
+    elif failure == "oversized-file":
+        monkeypatch.setattr(binradar_capture, "MAX_COMPRESSED_CAPTURE_BYTES", len(encoded) - 1)
+    elif failure == "symlink":
+        target = path.rename(path.with_name("target.brch.zlib"))
+        path.symlink_to(target)
+    elif failure == "raw-suffix":
+        row["capture"]["path"] = str(path.rename(path.with_suffix("")))
+    with pytest.raises(replay.ReplayError, match=f"replay capture authentication failed: .*{reason}"):
         replay._case_result(dataset, row, candidate)
 
 

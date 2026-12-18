@@ -342,6 +342,7 @@ def _validate_done(value: dict) -> dict:
 
 def _capture(dataset, row: dict, candidate) -> dict | None:
     """Authenticate the native-owned representative, not the caller's selector."""
+    from binradar.binradar_capture import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes
     from binradar.binradar_taosc_predicates import parse_cached_snapshots
     from .evaluation import _capture_metadata, _memo, _validated_snapshots, _vector
 
@@ -387,12 +388,14 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
         # representative, even if another path advertised the same digest.
         def read():
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 64 * 1024 * 1024:
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_COMPRESSED_CAPTURE_BYTES:
                 raise ReplayError("replay capture has invalid type or size")
             with path.open("rb") as stream:
                 payload = stream.read(info.st_size + 1)
             if len(payload) != info.st_size:
                 raise ReplayError("replay capture length mismatch")
+            if path.name.endswith(".brch.zlib"):
+                return decompress_capture_bytes(payload)
             return payload
 
         cache_key = (str(path), digest)
