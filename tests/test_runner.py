@@ -1346,6 +1346,52 @@ def test_generated_diagnostics_never_activate_runtime(
         assert "diagnostic-only" in record["error"]
 
 
+@pytest.mark.parametrize("status", ["initialization-shadow-capacity", "window_overflow", "timeout", "patch-not-reached"])
+def test_allow_k0_fallback_prepares_and_reuses_k0_runtime_preserving_status(
+        tmp_path, capsys, paired_contract, cache_preparation, status):
+    plan_dir, argv = cache_preparation
+    paired_contract["planner_status"] = status
+    assert main(argv + ["--allow-k0-fallback"]) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record["status"] == "finished" and record["exit_code"] == 0
+    plan_info = record["observation_plan"]
+    assert plan_info["analysis_status"] == status
+    assert plan_info["k0_fallback"] is True
+    assert plan_info["slots"] == 0
+    assert plan_info["binding"] == {"schema_version": 1, "count": 0, "plan_crc32": 0, "plan_sha256": "0" * 64}
+    saved = json.loads((plan_dir / "observation-analysis/observation-plan.json").read_text())
+    assert saved["analysis_status"] == status and saved["k0_fallback"] is True and saved["slots"] == []
+    assert (plan_dir / "prepared/manifest.json").is_file()
+
+    # Downstream --prepared-run consumer authenticates the k0_fallback preparation
+    # and skips owned binradar --generate-binradar mutation generation.
+    consumer = tmp_path / "consumer-run"
+    assert main(["--workdir", str(paired_contract["workdir"]), "--prepared-run", str(plan_dir),
+                 "--stop-after", "generation", "--output", str(consumer)]) == 0
+    consumed = json.loads(capsys.readouterr().out)
+    assert consumed["status"] == "finished"
+    assert consumed["observation_plan"]["analysis_status"] == status
+    assert consumed["observation_plan"]["k0_fallback"] is True
+    assert consumed["observation_plan"]["slots"] == 0
+    assert consumed["sources"]["binradar_run"] is None
+    assert consumed["sources"]["owns_binradar"] is False
+    assert consumed["sources"]["binradar_skipped_reason"] == "observation-k0-fallback"
+    assert consumed["replay_socket"] is None
+    stage_names = [stage["name"] for stage in consumed["attempts"][-1]["stages"]]
+    assert "binradar" not in stage_names and "ready" not in stage_names and "shutdown" not in stage_names
+
+
+def test_allow_k0_fallback_still_rejects_execution_error(tmp_path, capsys, observation_contract):
+    contract = observation_contract
+    contract["planner_status"] = "execution_error"
+    assert main(["--workdir", str(contract["workdir"]), "--stop-after", "preparation",
+                 "--allow-k0-fallback", "--output", str(tmp_path / "run")]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record["status"] == "failed"
+    assert "k0_fallback" not in record["observation_plan"]
+    assert not (tmp_path / "run/prepared").exists()
+
+
 @pytest.mark.parametrize("payload", [None, "not JSON"])
 def test_failed_planner_retains_published_diagnostic_without_suppressing_failure(
         tmp_path, capsys, observation_contract, payload):

@@ -186,7 +186,10 @@ def _selected_observation_plan(path: Path, selection: dict) -> dict:
     if plan.get("concrete_source") != {"identity_sha256": concrete["identity"]["sha256"],
                                        "minimizer_sha256": concrete["minimizer_sha256"]}:
         raise ValueError("observation plan does not bind the selected concrete producer; regenerate with --concrete-run")
-    return {"analysis_status": plan["analysis_status"], "binding": binding}
+    result = {"analysis_status": plan["analysis_status"], "binding": binding}
+    if plan.get("k0_fallback") is True:
+        result["k0_fallback"] = True
+    return result
 
 
 def _synthesis_options(args) -> None:
@@ -547,6 +550,18 @@ class Experiment:
             self.persist()
             if args.stop_after == "observations":
                 return  # A diagnostic-only analysis is reportable, never an active runtime plan.
+            if (args.allow_k0_fallback
+                    and summary["analysis_status"] not in ("ok", "no_additional_separating_slot", "execution_error")
+                    and summary["slots"] == 0):
+                fallback_plan = _read_json(source)
+                if (isinstance(fallback_plan, dict) and fallback_plan.get("slots") == []
+                        and fallback_plan.get("analysis_status") == summary["analysis_status"]):
+                    fallback_plan["k0_fallback"] = True
+                    part = source.with_suffix(".json.part")
+                    part.write_text(json.dumps(fallback_plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                    part.replace(source)
+                    record["k0_fallback"] = True
+                    self.persist()
         if args.prepared_run is not None:
             record["source"] = "prepared"
             plan_digest = args._prepared_files["observation-plan.json"]
@@ -588,6 +603,12 @@ class Experiment:
             self._prepare_observations(selection, workdir, concrete)
             if args.stop_after == "observations":
                 return None
+        if (self.record.get("observation_plan", {}).get("k0_fallback") is True
+                and mutation is not None and args.binradar_run is None):
+            mutation = None
+            self.record["sources"].update(binradar_run=None, owns_binradar=False,
+                                          binradar_skipped_reason="observation-k0-fallback")
+            self.persist()
         rea = (self.resolve_rea()
                if args.mode != "no-llm" and args.stop_after not in ("preparation", "generation") else None)
         if args.concrete_run is None:
@@ -647,7 +668,7 @@ class Experiment:
         self.health()
         if args.stop_after == "generation":
             return None
-        if args.mode == "paired":
+        if args.mode == "paired" and mutation is not None:
             from .replay import validate_status
 
             self.pinned_socket = self._owned_endpoint()
@@ -691,11 +712,13 @@ class Experiment:
 
     def _begin_arm(self, args, root, record) -> Experiment:
         self.health()
-        args.binradar_run = Path(self.record["sources"]["binradar_run"])
+        binradar_run = self.record["sources"]["binradar_run"]
+        args.binradar_run = Path(binradar_run) if binradar_run is not None else None
         args.replay_socket = self.pinned_socket
         record.update(options=_options(args), preparation_workdir=self.record["preparation_workdir"],
                       sources={**self.record["sources"], "owns_binradar": False},
-                      observation_plan=self.record["observation_plan"], replay_socket=str(args.replay_socket))
+                      observation_plan=self.record["observation_plan"],
+                      replay_socket=str(args.replay_socket) if args.replay_socket is not None else None)
         if args.prepared_run is not None:
             record["prepared_manifest_sha256"] = self.record["prepared_manifest_sha256"]
         self.record["arms"][args.mode]["status"] = "running"
@@ -709,19 +732,25 @@ class Experiment:
         owner = self.owner
         frozen = load_dataset(dataset)
         manifest = frozen.manifest
-        if manifest["sources"] != {"concrete_run": str(self.args.concrete_run.resolve()),
-                                  "binradar_run": str(self.args.binradar_run.resolve())}:
+        expected_sources = {"concrete_run": str(self.args.concrete_run.resolve())}
+        if self.args.binradar_run is not None:
+            expected_sources["binradar_run"] = str(self.args.binradar_run.resolve())
+        if manifest["sources"] != expected_sources:
             raise StageFailure("paired dataset does not bind the shared producers")
         plan = self.record["observation_plan"]
         if (manifest.get("observation") != plan["binding"] or
                 manifest["artifacts"].get("observation-plan.json", {}).get("sha256") != plan["file_sha256"]):
             raise StageFailure("paired dataset does not bind the admitted observation plan")
-        _, cases, _ = replay.validate_dataset(frozen, owner._owned_endpoint(), operation_check=self.health)
+        if owner.pinned_socket is not None:
+            _, cases, _ = replay.validate_dataset(frozen, owner._owned_endpoint(), operation_check=self.health)
+            retained = len(cases)
+        else:
+            retained = 0
         # The entire ordered case file (including capture identities), oracles,
         # cached build and observation binding must agree. Only static views differ.
         common = {k: v for k, v in manifest.items() if k not in ("analysis", "dataset_id")}
         evidence = {"sha256": hashlib.sha256(canonical(common)).hexdigest(),
-                    "cases_sha256": manifest["cases"]["sha256"], "retained_mutations": len(cases)}
+                    "cases_sha256": manifest["cases"]["sha256"], "retained_mutations": retained}
         self.record.update(dataset_id=frozen.dataset_id, paired_evidence=evidence)
         if owner.record.setdefault("paired_evidence", evidence) != evidence:
             raise StageFailure("paired datasets disagree on frozen evidence")
@@ -938,7 +967,7 @@ class Experiment:
             self.persist()
             if args.stop_after == "warm":
                 return 0
-        if self.owner is not None:
+        if self.owner is not None and self.owner.pinned_socket is not None:
             self.owner._owned_endpoint()
         return self.synthesize(dataset)
 

@@ -246,7 +246,7 @@ just post-patch paired "$w" exp.list 2
 - The `llm` and `paired` recipes explicitly pass the private `utils/taosc-llm/.env` provider file and authorize provider requests. `plan` and `no-llm` do not.
 - For individual synthesis modes, pass `--plan-observations` to run planning and synthesis in one invocation.
 - Use `--observation-timeout SECONDS` (default `1800`, max `3600`) for the total planner wall budget; pass `--observation-fault-reference HEX_PC` only when the native tracer fault PC is independently known to differ from QASAN's `selection.target.fault_addr`.
-- Only plans with `analysis_status` of `ok` or `no_additional_separating_slot` (K=0) activate; diagnostic-only failures never silently downgrade.
+- Only plans with `analysis_status` of `ok` or `no_additional_separating_slot` (K=0) activate by default; diagnostic-only failures never silently downgrade. Pass `--allow-k0-fallback` on generated planning with runtime activation (enabled by `post-patch plan`) to record explicit `k0_fallback: true` on non-fatal empty diagnostic plans (excluding `execution_error`) and build/reuse a K=0 neutral runtime while preserving the original `analysis_status` and diagnostics. Downstream runs consuming a `k0_fallback: true` plan also skip owned `binradar --generate-binradar` mutation generation (recording `sources.binradar_skipped_reason="observation-k0-fallback"`) and proceed with concrete-only dataset/synthesis.
 
 ### Common `taosc-llm-run` patterns
 

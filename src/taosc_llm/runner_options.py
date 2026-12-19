@@ -104,6 +104,8 @@ def parse_args(argv=None) -> argparse.Namespace:
                         help="total generated planner invocation seconds, positive finite <=3600 (default 1800)")
     parser.add_argument("--observation-fault-reference", type=_fault_reference,
                         help="explicit native fault PC for generated plans; default: selected concrete target PC")
+    parser.add_argument("--allow-k0-fallback", action="store_true",
+                        help="on non-fatal diagnostic-only generated plans (excluding execution_error), mark k0_fallback=true and continue with K=0 slots")
     parser.add_argument("--stop-after", choices=("observations", "preparation", "generation", "dataset", "warm", "synthesis"),
                         default="synthesis", help="observations: plan only; preparation: plan and freeze the neutral build")
     parser.add_argument("--run-prefix", type=_prefix,
@@ -176,6 +178,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     if not args.plan_observations and (args.observation_timeout is not None or args.observation_fault_reference is not None):
         parser.error("--observation-timeout and --observation-fault-reference require generated planning "
                      "(--plan-observations or --stop-after observations/preparation)")
+    if args.allow_k0_fallback and (not args.plan_observations or args.stop_after == "observations"):
+        parser.error("--allow-k0-fallback requires generated planning with runtime activation "
+                     "(--plan-observations or --stop-after preparation)")
     if args.observation_timeout is None:
         args.observation_timeout = 1800.0
     observation_workflow = args.plan_observations or args.observation_plan is not None
