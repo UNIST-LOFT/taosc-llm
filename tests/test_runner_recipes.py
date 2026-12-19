@@ -515,7 +515,7 @@ try:
         Path(args[0]).mkdir()
     elif stage == "br-gen-con":
         corpus = Path(args[0]) / "out/br-gen-con/corpus"
-        corpus.parent.mkdir(parents=True)
+        corpus.parent.mkdir(parents=True, exist_ok=True)
         corpus.write_text("fresh")
     elif stage == "binradar-select-patch":
         work, corpus, flag, patch = args
@@ -655,6 +655,169 @@ def _await(predicate, *, process=None, timeout=8):
             pytest.fail(f"campaign exited before fixture barrier: {stdout}\n{stderr}")
         time.sleep(0.01)
     pytest.fail("fixture barrier did not complete before deadline")
+
+
+@pytest.mark.parametrize('from_stage,paired', [
+    ('post-patch-plan', False), ('post-patch-plan', True),
+    ('post-patch-synthesis', False), ('post-patch-synthesis', True),
+    ('post-patch-no-llm', False), ('post-patch-llm', False), ('post-patch-paired', True),
+])
+def test_experiment_restarts_selected_subjects_without_rewriting_upstream(
+        tmp_path, experiment, from_stage, paired):
+    work, patch, old_plan = 'initial work', 'selected patch', 'old plan'
+    initial = experiment('ready', 'fixed', 'unlisted', paths=(work, patch, old_plan))
+    assert initial.returncode == 0, initial.stderr
+    previous = _campaign(tmp_path)
+    retained = [previous / name for name in ('manifest.json', 'state.json', 'events.jsonl', 'subjects.list')]
+    for subject in ('ready', 'fixed', 'unlisted'):
+        retained.extend((tmp_path / subject / work / 'out/br-gen-con/corpus',
+                         tmp_path / subject / patch / 'patch-selection.json'))
+    retained.extend(tmp_path / subject / old_plan / mode
+                    for subject in ('ready', 'unlisted') for mode in ('no-llm', 'llm'))
+    before = {path: path.read_bytes() for path in retained}
+    events_before = len(_fixture_events(tmp_path))
+    inventory = tmp_path / 'lists' / 'retry subjects.list'
+    inventory.parent.mkdir()
+    inventory.write_text('\n./ready\nfixed\nready\n')
+    # The list's own directory must not become the subject root. Exercise both
+    # relative and absolute list paths and leave the default exp.list unchanged.
+    list_arg = str(inventory if paired else inventory.relative_to(tmp_path))
+    plan = 'selected patch/out/new plan' if from_stage == 'post-patch-plan' else old_plan
+    recipe = 'experiment-taosc-llm-paired' if paired else 'experiment-taosc-llm'
+    result = subprocess.run([*experiment.just, recipe, work, patch, plan,
+                             '--from-stage', from_stage, '--exp-list', list_arg],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stdout + result.stderr
+    campaign = _campaign(tmp_path)
+    assert campaign != previous
+    assert {path: path.read_bytes() for path in retained} == before
+    manifest = json.loads((campaign / 'manifest.json').read_text())
+    assert manifest['subjects'] == ['ready', 'fixed']
+    assert manifest['exp_list'] == str(inventory) and manifest['from_stage'] == from_stage
+    assert (campaign / 'subjects.list').read_text() == 'ready\nfixed\n'
+    stages = (*_CAMPAIGN_STAGES[:4], 'post-patch-paired') if paired else _CAMPAIGN_STAGES
+    if from_stage == 'post-patch-plan':
+        ran_stages = set(stages[3:])
+    elif from_stage == 'post-patch-synthesis':
+        ran_stages = set(stages[4:])
+    else:
+        ran_stages = {from_stage}
+    skipped_stages = set(stages) - ran_stages
+    state = json.loads((campaign / 'state.json').read_text())['subjects']
+    assert all(state['ready'][stage]['status'] == 'skipped' for stage in skipped_stages)
+    assert all(state['ready'][stage]['status'] == 'ok' for stage in ran_stages)
+    assert all(cell['status'] == 'skipped' for cell in state['fixed'].values())
+    events = _fixture_events(tmp_path)[events_before:]
+    expected = ran_stages | ({'post-patch-no-llm', 'post-patch-llm'} if paired else set())
+    assert {row['stage'] for row in events} == expected
+    assert {row['subject'] for row in events} == {'ready'}
+    assert not any((campaign / stage).exists() for stage in skipped_stages)
+    status = experiment.command('status', str(campaign))
+    assert status.returncode == 0 and 'completed 2/2' in status.stdout
+    assert 'SKIPPED' in status.stdout
+
+
+def test_experiment_reentry_isolates_bad_selections_and_missing_preparation(tmp_path, experiment):
+    subjects = ('missing', 'malformed', 'array', 'unselected', 'ready')
+    experiment.prepare(*subjects)
+    for subject in subjects[1:]:
+        patch = tmp_path / subject / 'patch'
+        patch.mkdir()
+        payload = {'malformed': '{', 'array': '[]', 'unselected': '{"status":"failed","selection":"erm"}'}
+        (patch / 'patch-selection.json').write_text(payload.get(subject, '{"status":"selected","selection":"erm"}'))
+    result = experiment.command('run', 'work', 'patch', 'plan', '--from-stage', 'post-patch-plan')
+    assert result.returncode != 0
+    state = json.loads((_campaign(tmp_path) / 'state.json').read_text())['subjects']
+    for subject in subjects[:-1]:
+        assert state[subject]['post-patch-plan']['status'] == 'failed'
+        assert all(state[subject][stage]['status'] == 'blocked' for stage in _CAMPAIGN_STAGES[4:])
+    assert {row['subject'] for row in _fixture_events(tmp_path)} == {'ready'}
+    assert all(state['ready'][stage]['status'] == 'ok' for stage in _CAMPAIGN_STAGES[3:])
+    # An absent prepared run is a failed LLM job, never implicit preparation or
+    # an excuse to recreate init/corpus/selection.
+    (tmp_path / 'retry.list').write_text('ready\n')
+    count = len(_fixture_events(tmp_path))
+    failed = experiment.command('run', 'work', 'patch', 'missing-plan',
+                                '--exp-list', 'retry.list', '--from-stage', 'post-patch-llm')
+    assert failed.returncode != 0
+    assert {row['stage'] for row in _fixture_events(tmp_path)[count:]} == {'post-patch-llm'}
+    state = json.loads((_campaign(tmp_path) / 'state.json').read_text())['subjects']['ready']
+    assert state['post-patch-llm']['status'] == 'failed'
+
+
+def test_experiment_existing_plan_is_not_overwritten_or_used_after_failed_replanning(tmp_path, experiment):
+    initial = experiment('ready')
+    assert initial.returncode == 0, initial.stderr
+    plan = tmp_path / 'ready/workdir-patch/out/observations'
+    before = {p.name: p.read_bytes() for p in plan.iterdir()}
+    count = len(_fixture_events(tmp_path))
+    retry = experiment.command('run', 'workdir', 'workdir-patch', 'workdir-patch/out/observations',
+                               '--from-stage', 'post-patch-plan')
+    assert retry.returncode != 0
+    assert {p.name: p.read_bytes() for p in plan.iterdir()} == before
+    assert {row['stage'] for row in _fixture_events(tmp_path)[count:]} == {'post-patch-plan'}
+    state = json.loads((_campaign(tmp_path) / 'state.json').read_text())['subjects']['ready']
+    assert state['post-patch-plan']['status'] == 'failed'
+    assert all(state[stage]['status'] == 'blocked' for stage in _CAMPAIGN_STAGES[4:])
+
+
+def test_experiment_reentered_arms_keep_independent_failure_semantics(tmp_path, experiment):
+    initial = experiment('ready')
+    assert initial.returncode == 0, initial.stderr
+    (tmp_path / 'ready/fail-no-llm').touch()
+    retry = experiment.command('run', 'workdir', '--from-stage', 'post-patch-synthesis')
+    assert retry.returncode != 0
+    state = json.loads((_campaign(tmp_path) / 'state.json').read_text())['subjects']['ready']
+    assert state['post-patch-no-llm']['status'] == 'failed'
+    assert state['post-patch-llm']['status'] == 'ok'
+
+
+@pytest.mark.parametrize('stage', ['br-gen-con', 'binradar-select-patch'])
+def test_experiment_can_continue_completed_early_prerequisites(tmp_path, experiment, stage):
+    experiment.prepare('ready')
+    work = tmp_path / 'ready/work'
+    work.mkdir()
+    if stage == 'binradar-select-patch':
+        corpus = work / 'out/br-gen-con/corpus'
+        corpus.parent.mkdir(parents=True)
+        corpus.write_text('fresh')
+    result = experiment.command('run', 'work', 'patch', 'plan', '--from-stage', stage)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {row['stage'] for row in _fixture_events(tmp_path)} == set(_CAMPAIGN_STAGES[_CAMPAIGN_STAGES.index(stage):])
+
+
+def test_experiment_allows_replacing_existing_concrete_corpus_on_br_gen_con_reentry(tmp_path, experiment):
+    experiment.prepare('ready')
+    corpus = tmp_path / 'ready/work/out/br-gen-con/corpus'
+    corpus.parent.mkdir(parents=True)
+    corpus.write_text('stale partial concrete')
+    result = experiment.command('run', 'work', 'patch', 'plan', '--from-stage', 'br-gen-con')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert {row['stage'] for row in _fixture_events(tmp_path)} == set(_CAMPAIGN_STAGES[1:])
+    state = json.loads((_campaign(tmp_path) / 'state.json').read_text())['subjects']['ready']
+    assert state['taosc-init']['status'] == 'skipped'
+    assert all(state[stage]['status'] == 'ok' for stage in _CAMPAIGN_STAGES[1:])
+
+
+@pytest.mark.parametrize('contents', [None, '', '\n  \n', '../outside\n'])
+def test_experiment_invalid_explicit_inventory_creates_no_campaign(tmp_path, experiment, contents):
+    experiment.prepare('ready')
+    inventory = tmp_path / 'explicit.list'
+    if contents is not None:
+        inventory.write_text(contents)
+    result = experiment.command('run', 'work', 'patch', 'plan', '--exp-list', str(inventory))
+    assert result.returncode != 0
+    assert not _fixture_events(tmp_path) and not (tmp_path / 'logs').exists()
+
+
+@pytest.mark.parametrize('options', [('--from-stage', 'unknown'), ('--from-stage', 'post-patch-paired'),
+                                     ('--paired', '--from-stage', 'post-patch-no-llm'),
+                                     ('--paired', '--from-stage', 'post-patch-llm')])
+def test_experiment_invalid_stage_mode_creates_no_campaign(tmp_path, experiment, options):
+    experiment.prepare('ready')
+    result = experiment.command('run', 'work', 'patch', 'plan', *options)
+    assert result.returncode != 0
+    assert not _fixture_events(tmp_path) and not (tmp_path / 'logs').exists()
 
 
 def test_experiment_preserves_old_corpus_and_excludes_failed_plans(tmp_path, experiment):
