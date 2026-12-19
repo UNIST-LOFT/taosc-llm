@@ -104,6 +104,8 @@ let failure;
 let settledEvent = false;
 let finalAssistant;
 let reviewPhase;
+let compacting = false;
+let reviewResponses = 0;
 let outcomeWaiter;
 let feedbackRequestId;
 let synthesisRequestCount = 0;
@@ -307,7 +309,7 @@ function validateStart(frame) {
   }
   insist(typeof frame.system_prompt === 'string' && typeof frame.user_prompt === 'string' && isAbsolute(frame.private_dir));
   const p = frame.provider;
-  exactKeys(p, ['base_url', 'model', 'context_window', 'max_tokens', 'timeout_seconds', 'max_turns', 'max_tool_calls',
+  exactKeys(p, ['base_url', 'model', 'context_window', 'compaction_threshold', 'max_tokens', 'timeout_seconds', 'max_turns', 'max_tool_calls',
     'host_evaluation_timeout_seconds', 'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations']);
   insist(p.reasoning_effort === null || REASONING_EFFORTS.includes(p.reasoning_effort), 'configuration_error');
   insist(text(p.base_url) && !/[\x00-\x20\x7f]/.test(p.base_url) && text(p.model), 'configuration_error');
@@ -320,6 +322,8 @@ function validateStart(frame) {
   }
   chatEndpoint = new URL(base.href.replace(/\/$/, '') + '/chat/completions').href;
   insist([p.context_window, p.max_tokens, p.max_turns, p.max_tool_calls].every(positive), 'configuration_error');
+  insist(p.compaction_threshold === null || (positive(p.compaction_threshold) && p.compaction_threshold < p.context_window),
+    'configuration_error');
   insist([p.timeout_seconds, p.host_evaluation_timeout_seconds].every(
     seconds => positive(seconds) && seconds * 1000 <= 2147483647), 'configuration_error');
   insist(Array.isArray(frame.tools) && frame.tools.length === TOOL_NAMES.length, 'invalid_tool_schema');
@@ -577,6 +581,29 @@ async function run(frame, options, keyPromise) {
     const p = frame.provider;
     const reasoningEffort = p.reasoning_effort ?? undefined;
     const thinkingLevel = reasoningEffort ?? 'off';
+    const reserveTokens = p.compaction_threshold !== null
+      ? p.context_window - p.compaction_threshold
+      : Math.min(p.context_window - 1, Math.min(16384, Math.max(1, Math.floor(p.context_window * 0.1))));
+    const thresholdTokens = p.context_window - reserveTokens;
+    const compaction = {
+      enabled: true,
+      reserveTokens,
+      keepRecentTokens: Math.min(20000, Math.floor(thresholdTokens * 0.1)),
+    };
+    const summaryMaxTokens = Math.min(p.max_tokens, 16384);
+    const responseFailure = () => {
+      const usage = finalAssistant?.usage;
+      if (finalAssistant && (ai.isContextOverflow(finalAssistant, p.context_window) ||
+          (finalAssistant.stopReason === 'length' && usage &&
+           usage.input + usage.cacheRead + usage.output >= p.context_window * 0.99 &&
+           usage.output < p.max_tokens))) return 'context_limit';
+      return finalAssistant?.stopReason === 'length' ? 'output_limit'
+        : httpStatus >= 300 && httpStatus < 400 ? 'provider_redirect_rejected'
+        : httpStatus === 429 ? 'provider_rate_limited'
+        : httpStatus === 401 || httpStatus === 403 ? 'provider_authentication_failed'
+        : httpStatus === 400 || httpStatus === 404 || httpStatus === 422 ? 'provider_capability_rejected'
+        : 'provider_error';
+    };
     runtime.registerProvider(PROVIDER_ID, {
       baseUrl: p.base_url, api: 'openai-completions', authHeader: true,
       models: [{ id: p.model, name: p.model, input: ['text'], reasoning: reasoningEffort !== undefined,
@@ -586,20 +613,28 @@ async function run(frame, options, keyPromise) {
         compat: { supportsStore: false, supportsDeveloperRole: false, supportsReasoningEffort: reasoningEffort !== undefined, thinkingFormat: 'openai', supportsUsageInStreaming: true, maxTokensField: 'max_tokens' } }],
       streamSimple(model, context, opts) {
         if (failure) throw new SafeError(failure);
-        if (reviewPhase ? modelTurns - synthesisModelTurns >= 1 : modelTurns >= p.max_turns) {
+        // SDK compaction uses this same guarded provider, possibly twice for a split turn.
+        if (reviewPhase ? (compacting ? modelTurns - synthesisModelTurns >= 2 : reviewResponses >= 1)
+            : modelTurns >= p.max_turns) {
           stop('resource_limit'); throw new SafeError('resource_limit');
+        }
+        if (reviewPhase && !compacting) {
+          reviewResponses++;
+          // No post-review compaction or overflow retry after the one review response.
+          session.setAutoCompactionEnabled(false);
         }
         modelTurns++;
         insist(model.provider === PROVIDER_ID && model.id === p.model && model.baseUrl === p.base_url, 'model_mismatch');
-        const effort = reviewPhase ? reviewPhase.review_reasoning_effort ?? undefined : reasoningEffort;
+        const phaseEffort = reviewPhase ? reviewPhase.review_reasoning_effort ?? undefined : reasoningEffort;
+        const effort = compacting && phaseEffort && phaseEffort !== 'minimal' ? 'low' : phaseEffort;
         return chat.streamSimple(model, context, { ...opts, env: {}, fetch: guardedFetch,
-          maxTokens: reviewPhase ? reviewPhase.review_max_tokens : p.max_tokens, maxRetries: 0,
+          maxTokens: compacting ? summaryMaxTokens : reviewPhase ? reviewPhase.review_max_tokens : p.max_tokens, maxRetries: 0,
           timeoutMs: p.timeout_seconds * 1000, cacheRetention: 'none', reasoning: effort,
           onPayload(payload) {
             if (routing) payload.provider = routing;
             // Only an explicit provider effort enables the OpenAI reasoning field.
             delete payload.tool_choice;
-            if (reviewPhase) delete payload.tools;
+            if (reviewPhase || compacting) delete payload.tools;
             if (effort === undefined) delete payload.reasoning_effort;
             return payload;
           } });
@@ -614,7 +649,7 @@ async function run(frame, options, keyPromise) {
       scopedModels: [{ model, thinkingLevel }], noTools: 'builtin', tools: TOOL_NAMES,
       customTools: frame.tools.map(toolBridge), resourceLoader: emptyLoader(sdk),
       sessionManager,
-      settingsManager: sdk.SettingsManager.inMemory({ cacheWarming: 'off', compaction: { enabled: false }, retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } }),
+      settingsManager: sdk.SettingsManager.inMemory({ cacheWarming: 'off', compaction, retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } }),
     });
     session = result.session;
     nativeSession = new NativeSessionWriter(sessionManager);
@@ -622,6 +657,23 @@ async function run(frame, options, keyPromise) {
     const active = session.getActiveToolNames();
     insist(active.length === TOOL_NAMES.length && TOOL_NAMES.every(name => active.includes(name)), 'tool_isolation_error');
     unsubscribe = session.subscribe(event => {
+      if (event.type === 'compaction_start') {
+        compacting = true;
+        // At most one preparation cycle (one or two summary requests) before review.
+        if (reviewPhase) session.setAutoCompactionEnabled(false);
+      }
+      if (event.type === 'compaction_end') {
+        compacting = false;
+        nativeSession.schedule();
+        const noOpCompaction = Boolean(reviewPhase) && event.reason === 'manual' &&
+          requests.length === synthesisRequestCount &&
+          /^(?:Compaction failed: )?(Already compacted|Nothing to compact\b)/.test(event.errorMessage ?? '');
+        if (!event.result && !noOpCompaction) {
+          if (event.errorMessage) diagnosticError('adapter_error', new Error(event.errorMessage));
+          stop(event.reason === 'overflow' && finalAssistant?.stopReason !== 'stop'
+            ? responseFailure() : 'compaction_failed');
+        }
+      }
       if (event.type === 'message_end' || event.type === 'entry_appended') nativeSession.schedule();
       if (event.type === 'agent_settled') settledEvent = !event.aborted;
       if (event.type === 'message_end' && event.message.role === 'assistant') finalAssistant = event.message;
@@ -632,20 +684,14 @@ async function run(frame, options, keyPromise) {
     nativeSession.checkpoint();
     insist(!failure, failure);
     insist(settledEvent && remoteSettled() && requests.length > 0, 'provider_unsettled');
-    if (!finalAssistant || finalAssistant.stopReason !== 'stop') {
-      const code = finalAssistant?.stopReason === 'length' ? 'output_limit'
-        : httpStatus >= 300 && httpStatus < 400 ? 'provider_redirect_rejected'
-        : httpStatus === 429 ? 'provider_rate_limited'
-        : httpStatus === 401 || httpStatus === 403 ? 'provider_authentication_failed'
-        : httpStatus === 400 || httpStatus === 404 || httpStatus === 422 ? 'provider_capability_rejected'
-        : 'provider_error';
-      throw new SafeError(code);
-    }
+    if (!finalAssistant || finalAssistant.stopReason !== 'stop') throw new SafeError(responseFailure());
     const finalText = finalAssistant.content.filter(c => c.type === 'text').map(c => c.text).join('');
     insist(text(finalText), 'empty_response');
     completion = { type: 'turn_complete', final_text: finalText, remote_settled: true, tool_calls: toolCalls, model_turns: modelTurns, usage: reportedUsage(), request_count: requests.length, active_tools: active,
       provider_metadata: { provider: PROVIDER_ID, base_url: p.base_url, model: p.model,
-        ...(routing && { openrouter_routing: routing }), api: 'openai-completions', sdk_version: '1.4.0', node_version: process.versions.node, pricing: 'unknown', context_window: p.context_window, max_tokens: p.max_tokens, reasoning_effort: p.reasoning_effort, bounds_source: 'client_configuration', capability_admission: 'unverified' } };
+        ...(routing && { openrouter_routing: routing }), api: 'openai-completions', sdk_version: '1.4.0', node_version: process.versions.node, pricing: 'unknown', context_window: p.context_window, max_tokens: p.max_tokens, reasoning_effort: p.reasoning_effort, bounds_source: 'client_configuration', capability_admission: 'unverified',
+        compaction: { enabled: true, threshold_tokens: thresholdTokens, reserve_tokens: compaction.reserveTokens,
+          keep_recent_tokens: compaction.keepRecentTokens, max_tokens: summaryMaxTokens } } };
     if (frame.session_feedback) {
       // The proposal is settled, but its original in-memory session remains owned
       // until the host decides whether this is the final refinement round.
@@ -662,11 +708,28 @@ async function run(frame, options, keyPromise) {
         settledEvent = false;
         finalAssistant = undefined;
         timer = setTimeout(() => stop('timeout'), p.timeout_seconds * 1000);
+        // Pi's new-prompt check excludes the incoming prompt. Include it before
+        // the one allowed review response; use the same SDK summary machinery.
+        const contextTokens = session.getContextUsage()?.tokens ??
+          session.messages.reduce((total, message) => total + sdk.estimateTokens(message), 0);
+        const reviewTokens = sdk.estimateTokens({ role: 'user', content: review.review_prompt });
+        if (sdk.shouldCompact(contextTokens + reviewTokens, p.context_window, compaction)) {
+          try {
+            await session.compact();
+          } catch (error) {
+            if (!(requests.length === synthesisRequestCount &&
+                /^(Already compacted|Nothing to compact\b)/.test(error?.message ?? ''))) {
+              throw error;
+            }
+          }
+          insist(!failure, failure);
+        }
         await session.prompt(review.review_prompt);
         await session.waitForIdle();
         nativeSession.checkpoint();
         insist(!failure, failure);
-        insist(settledEvent && remoteSettled() && requests.length === synthesisRequestCount + 1,
+        insist(settledEvent && remoteSettled() && reviewResponses === 1 &&
+          requests.length > synthesisRequestCount && requests.length <= synthesisRequestCount + 3,
           'provider_unsettled');
         insist(finalAssistant?.stopReason !== 'length', 'feedback_output_limit');
         insist(finalAssistant?.stopReason === 'stop', 'feedback_response_error');

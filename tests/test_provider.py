@@ -111,10 +111,26 @@ def test_unsupported_routing_and_invalid_overrides(tmp_path, overrides):
     ("host_evaluation_timeout_seconds", 1.5), ("host_evaluation_timeout_seconds", 2147484),
     ("reasoning_effort", True), ("reasoning_effort", 1),
     ("reasoning_effort", []), ("reasoning_effort", "unknown"),
+    ("compaction_threshold", 0), ("compaction_threshold", -1),
+    ("compaction_threshold", True), ("compaction_threshold", 1.5),
+    ("compaction_threshold", 400000), ("compaction_threshold", 400001),
 ])
 def test_direct_api_rejects_invalid_operation_bounds(name, value):
     with pytest.raises(ProviderConfigError):
         ProviderConfig(api_key=SECRET, model=MODEL, **{name: value})
+
+
+@pytest.mark.parametrize("threshold", [400000, 499999, 500000])
+def test_compaction_threshold_respects_context_window(tmp_path, threshold):
+    path = provider_file(tmp_path, "TAOSC_LLM_CONTEXT_WINDOW=500000\n"
+                         f"TAOSC_LLM_COMPACTION_THRESHOLD={threshold}\n")
+    if threshold >= 500000:
+        with pytest.raises(ProviderConfigError, match="^invalid compaction_threshold$"):
+            load_provider(path)
+    else:
+        config = load_provider(path)
+        assert config.context_window == 500000 and config.compaction_threshold == threshold
+        assert config.public_dict()["compaction_threshold"] == threshold
 
 
 @pytest.mark.parametrize("output_tokens", [64000, 64001])

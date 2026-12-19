@@ -21,6 +21,7 @@ class ProviderConfig:
     base_url: str = "https://ollama.com/v1"
     model: str = field(kw_only=True)
     context_window: int = 400000
+    compaction_threshold: int | None = None
     max_tokens: int = 100000
     timeout_seconds: int = 3600
     host_evaluation_timeout_seconds: int = field(default=10800, kw_only=True)
@@ -56,6 +57,10 @@ class ProviderConfig:
             raise ProviderConfigError("invalid reasoning_effort")
         if self.max_tokens > self.context_window:
             raise ProviderConfigError("invalid max_tokens")
+        if self.compaction_threshold is not None and (
+                type(self.compaction_threshold) is not int
+                or not 1 <= self.compaction_threshold < self.context_window):
+            raise ProviderConfigError("invalid compaction_threshold")
         hostname = urlsplit(self.base_url).hostname
         assert hostname is not None
         hostname = hostname.rstrip(".").lower()
@@ -78,6 +83,7 @@ _FIELDS = {
     "OPENAI_MODEL": "model",
     "TAOSC_LLM_PROFILE": "profile",
     "TAOSC_LLM_REASONING_EFFORT": "reasoning_effort",
+    "TAOSC_LLM_COMPACTION_THRESHOLD": "compaction_threshold",
     **{f"TAOSC_LLM_{name.upper()}": name for name in _BOUNDS},
 }
 _PLACEHOLDERS = {"changeme", "change-me", "replace-me", "replace_me", "your-api-key",
@@ -150,7 +156,7 @@ def load_provider(path: Path, *, base_url=None, model=None) -> ProviderConfig:
     for name, value in (("base_url", base_url), ("model", model)):
         if value is not None:
             values[name] = value
-    for name in _BOUNDS:
+    for name in (*_BOUNDS, "compaction_threshold"):
         if name in values and isinstance(values[name], str):
             if not re.fullmatch(r"[0-9]+", values[name]):
                 raise ProviderConfigError(f"invalid {name}")

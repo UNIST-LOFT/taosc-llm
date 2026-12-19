@@ -92,6 +92,8 @@ def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, se
     identity = {"schema_version": 1, "context_id": context.context_id}
     return (context.initial_prompt() + "\nHost client budgets (not provider maxima): " + json.dumps(budgets)
             + ". Only test_candidate uses the separate cumulative host evaluation budget."
+            + " Automatic context summaries share max_turns and the synthesis time budget;"
+            + " summaries are fallible memory, not new evidence. Retrieve exact host details when needed."
             + " Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."
             + review + "\nHost proposal contract for THIS round: use this context_id in every tool call. "
             "Copy both fixed fields into your final JSON: " + json.dumps(identity) + ". "
@@ -350,8 +352,8 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                             or kind not in ("feedback_complete", "feedback_failed")
                             or type(frame["remote_settled"]) is not bool
                             or type(frame["request_count"]) is not int
-                            or frame["request_count"] < 0
-                            or type(frame["model_turns"]) is not int or not 0 <= frame["model_turns"] <= 1
+                            or not 0 <= frame["request_count"] <= 3
+                            or type(frame["model_turns"]) is not int or not 0 <= frame["model_turns"] <= 3
                             or type(frame["tool_calls"]) is not int or frame["tool_calls"] != 0
                             or (kind == "feedback_failed" and (
                                 not isinstance(frame["error_code"], str)

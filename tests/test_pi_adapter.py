@@ -250,6 +250,131 @@ globalThis.fetch = async (input, init) => {
 '''
 
 
+COMPACTION_PRELOAD = r'''
+import {appendFileSync} from 'node:fs';
+import {deepStrictEqual} from 'node:assert/strict';
+const mode = __MODE__;
+const effort = __REASONING_EFFORT__;
+let contextId, contextWindow, synthesisMaxTokens, synthesisCalls = 0, summaries = 0;
+const finalCall = mode === 'compact-repeat' ? 5 : 3;
+const deadlines = new Set();
+if (mode === 'compact-timeout') {
+  const schedule = globalThis.setTimeout, cancel = globalThis.clearTimeout;
+  globalThis.setTimeout = (callback, ms, ...args) => {
+    if (ms !== 30000) return schedule(callback, ms, ...args);
+    const timer = {callback: () => callback(...args), unref() {return this;}};
+    deadlines.add(timer);
+    return timer;
+  };
+  globalThis.clearTimeout = timer => {if (!deadlines.delete(timer)) cancel(timer);};
+}
+globalThis.fetch = async (input, init) => {
+  if (String(input) !== __ENDPOINT__) throw Error('unexpected endpoint');
+  const body = JSON.parse(init.body);
+  if (body.model !== __MODEL__ || body.tool_choice !== undefined) throw Error('wrong model/protocol');
+  deepStrictEqual(body.provider, __ROUTING__);
+  const text = body.messages.map(m => typeof m.content === 'string' ? m.content
+    : (m.content ?? []).map(b => b.text ?? '').join('')).join('\n');
+  const summary = text.startsWith('You are a context summarization assistant.');
+  const review = !summary && text.includes('Host review phase:');
+  contextId ??= text.match(/"context_id"\s*:\s*"(ctx-[A-Za-z0-9_-]+)"/)?.[1];
+  contextWindow ??= Number(text.match(/"context_window"\s*:\s*(\d+)/)?.[1]);
+  synthesisMaxTokens ??= body.max_tokens;
+  if (!contextId || !contextWindow) throw Error('missing host context');
+  const expectedEffort = (summary || review) && effort && effort !== 'minimal' ? 'low' : effort;
+  if (body.reasoning_effort !== (expectedEffort ?? undefined)) throw Error('wrong phase effort');
+  const expectedMax = summary ? Math.min(synthesisMaxTokens, 16384)
+    : review ? Math.min(synthesisMaxTokens, 32768) : synthesisMaxTokens;
+  if (mode === 'compact-review-nothing' && review ? (body.max_tokens < 1 || body.max_tokens > expectedMax)
+      : body.max_tokens !== expectedMax) throw Error('wrong phase output bound');
+  if ((summary || review) && body.tools !== undefined) throw Error('summary/review offered tools');
+  const kind = summary ? 'summary' : review ? 'review' : 'synthesis';
+  appendFileSync(__SESSION_PATH__ + '.requests', JSON.stringify({kind, body}) + '\n');
+  let delta, finish = 'stop', promptTokens = 11, outputTokens = 7;
+  if (summary) {
+    summaries++;
+    if (mode === 'compact-auth' || (mode === 'compact-review-fail' && synthesisCalls === finalCall)) {
+      return new Response('{"error":{"message":"private summary failure"}}', {status:401});
+    }
+    if (mode === 'compact-cancel' || mode === 'compact-timeout') {
+      return new Response(new ReadableStream({start(c) {
+        init.signal.addEventListener('abort', () => c.error(Error('summary aborted')), {once:true});
+        setImmediate(() => {
+          if (mode === 'compact-cancel') process.kill(process.pid, 'SIGTERM');
+          else for (const timer of [...deadlines]) timer.callback();
+        });
+      }}), {headers:{'content-type':'text/event-stream'}});
+    }
+    delta = {role:'assistant',content:'Compacted fixture memory ' + summaries + '. ' +
+      JSON.stringify({context_id:contextId}) + ' The host evaluated rax <= 0; consult result r1. Not repair proof.'};
+    if (mode === 'compact-length') finish = 'length';
+    if (mode === 'compact-tool') {
+      delta = {role:'assistant',tool_calls:[{index:0,id:'forbidden-summary-tool',type:'function',
+        function:{name:'test_candidate',arguments:JSON.stringify({context_id:contextId,predicate:'1'})}}]};
+      finish = 'tool_calls';
+    }
+  } else if (review) {
+    if (mode !== 'compact-review-nothing' && !text.includes('Compacted fixture memory')) throw Error('compacted history missing');
+    // Above threshold on purpose: a completed review must not trigger more summaries.
+    promptTokens = Math.ceil(contextWindow * 0.98);
+    delta = {role:'assistant',content:'# Session review\n\nUnknown evidence is not success.'};
+  } else {
+    synthesisCalls++;
+    if (mode.startsWith('compact-overflow') && (synthesisCalls === 3 ||
+        (mode === 'compact-overflow-fail' && synthesisCalls > 3))) {
+      promptTokens = Math.ceil(contextWindow * 0.995);
+      outputTokens = 0;
+      delta = {role:'assistant',content:''};
+      finish = 'length';
+    } else if (mode.startsWith('compact-limit-')) {
+      promptTokens = mode === 'compact-limit-output' ? 11
+        : mode === 'compact-limit-combined' ? Math.ceil(contextWindow * 0.98) : Math.ceil(contextWindow * 0.995);
+      outputTokens = mode === 'compact-limit-output' ? synthesisMaxTokens
+        : mode === 'compact-limit-combined' ? Math.ceil(contextWindow * 0.015)
+        : mode === 'compact-limit-zero' ? 0 : 7;
+      delta = {role:'assistant',content:''};
+      finish = 'length';
+    } else if (mode === 'compact-review-nothing') {
+      promptTokens = Math.ceil(contextWindow * 0.98);
+      delta = {role:'assistant',content:JSON.stringify({schema_version:1,context_id:contextId,
+        decision:'abstain',predicate:null,evidence_ids:[],assumptions:[],
+        reason:'Single-turn review skip fixture.'})};
+    } else if (synthesisCalls < finalCall) {
+      const name = synthesisCalls % 2 ? 'get_patch_context' : 'evaluate_predicate';
+      const args = {context_id:contextId, ...(name === 'evaluate_predicate' ? {predicate:'rax <= 0'} : {})};
+      delta = {role:'assistant',tool_calls:[{index:0,id:'compact-call-'+synthesisCalls,type:'function',
+        function:{name,arguments:JSON.stringify(args)}}]};
+      finish = 'tool_calls';
+      if (synthesisCalls % 2 === 0 && !mode.startsWith('compact-overflow')) {
+        promptTokens = mode === 'compact-explicit-threshold' ? 401000 : Math.ceil(contextWindow * 0.97);
+      }
+    } else {
+      if (!summaries || !text.includes('Compacted fixture memory')) throw Error('no summary in continuation');
+      if (text.includes('OLD_OBSERVATION_PAYLOAD')) throw Error('old tool payload was not compacted');
+      const tool = body.messages.filter(m => m.role === 'tool').at(-1);
+      const result = JSON.parse(typeof tool.content === 'string' ? tool.content : tool.content[0].text);
+      if (!result.ok || !result.result_id) throw Error('recent evaluation result missing');
+      if (mode.startsWith('compact-review')) {
+        const reserve = Math.min(contextWindow - 1, Math.min(16384, Math.max(1, Math.floor(contextWindow * 0.1))));
+        promptTokens = contextWindow - reserve - 5000;
+      }
+      delta = {role:'assistant',content:JSON.stringify({schema_version:1,context_id:contextId,
+        decision:'candidate',predicate:'rax <= 0',evidence_ids:[result.result_id],assumptions:[],
+        reason:'Offline compaction fixture only.'})};
+    }
+  }
+  const event = {id:'compact',object:'chat.completion.chunk',created:1,model:body.model,
+    choices:[{index:0,delta,finish_reason:null}]};
+  const end = {...event,choices:[{index:0,delta:{},finish_reason:finish}],
+    ...(mode === 'compact-missing-usage' && summary ? {} : {usage:{prompt_tokens:promptTokens,
+      completion_tokens:outputTokens,total_tokens:promptTokens+outputTokens,
+      prompt_tokens_details:{cached_tokens:mode.startsWith('compact-limit-') ? Math.floor(promptTokens/2) : 0}}})};
+  return new Response('data: '+JSON.stringify(event)+'\n\ndata: '+JSON.stringify(end)+'\n\ndata: [DONE]\n\n',
+    {headers:{'content-type':'text/event-stream'}});
+};
+'''
+
+
 @pytest.mark.parametrize("error_code", ["timeout", "cancelled", "host_evaluation_timeout", None])
 def test_closed_tool_result_pipe_preserves_only_valid_terminal(tmp_path, monkeypatch, error_code):
     import sys
@@ -325,7 +450,8 @@ def adapter_context(tmp_path):
 
 def provider_script(mode, *, base_url="https://example.invalid/v1", model="offline-exact-model",
                     stream_end="eof", reasoning_effort=None, session_path=None, routing=None):
-    return (PRELOAD.replace("__MODE__", json.dumps(mode))
+    source = COMPACTION_PRELOAD if mode.startswith("compact-") else PRELOAD
+    return (source.replace("__MODE__", json.dumps(mode))
             .replace("__ROUTING__", "undefined" if routing is None else json.dumps(routing))
             .replace("__ENDPOINT__", json.dumps(base_url + "/chat/completions"))
             .replace("__MODEL__", json.dumps(model))
@@ -336,7 +462,8 @@ def provider_script(mode, *, base_url="https://example.invalid/v1", model="offli
 
 def offline_adapter(root, tmp_path, mode, *, session_path=None,
                     api_key="offline-secret-for-transport", stream_end="eof", reasoning_effort=None,
-                    timeout_seconds=30, max_tokens=65536, host_evaluation_timeout_seconds=90):
+                    timeout_seconds=30, max_tokens=65536, host_evaluation_timeout_seconds=90,
+                    context_window=400000, compaction_threshold=None, max_turns=128):
     preload = tmp_path / "provider.mjs"
     preload.write_text(provider_script(mode, stream_end=stream_end, reasoning_effort=reasoning_effort,
                                        session_path=session_path))
@@ -345,7 +472,9 @@ def offline_adapter(root, tmp_path, mode, *, session_path=None,
     provider = ProviderConfig(api_key=api_key, base_url="https://example.invalid/v1",
                               model="offline-exact-model", timeout_seconds=timeout_seconds,
                               host_evaluation_timeout_seconds=host_evaluation_timeout_seconds,
-                              max_tokens=max_tokens, reasoning_effort=reasoning_effort)
+                              max_tokens=max_tokens, reasoning_effort=reasoning_effort,
+                              context_window=context_window, compaction_threshold=compaction_threshold,
+                              max_turns=max_turns)
     return command, provider
 
 
@@ -551,6 +680,167 @@ def test_openrouter_routing_covers_tools_and_review(adapter_context, tmp_path, m
     assert result["provider_metadata"].get("openrouter_routing") == routing
     assert result["session_feedback"]["type"] == "feedback_complete"
     assert result["session_feedback"]["request_count"] == 1
+
+
+@pytest.fixture
+def compact_context(adapter_context, monkeypatch):
+    context, _ = adapter_context
+    call_tool = type(context).call_tool
+
+    def with_old_observations(current, name, arguments, **kwargs):
+        result = call_tool(current, name, arguments, **kwargs)
+        if name == 'get_patch_context':
+            result = {**result, 'old_observations': 'OLD_OBSERVATION_PAYLOAD' + 'x' * 90000}
+        return result
+
+    monkeypatch.setattr(type(context), 'call_tool', with_old_observations)
+    return adapter_context
+
+
+@pytest.mark.parametrize('mode,effort,window,max_tokens', [
+    ('compact-success', None, 400000, 65536),
+    ('compact-success', 'minimal', 40000, 4096),
+    ('compact-repeat', 'max', 400000, 65536),
+    ('compact-missing-usage', None, 400000, 65536),
+])
+def test_compaction_preserves_recent_evidence_and_accounts_all_requests(
+        compact_context, tmp_path, mode, effort, window, max_tokens):
+    result, context = operation(compact_context, tmp_path, mode, reasoning_effort=effort,
+                                context_window=window, max_tokens=max_tokens)
+    assert result['type'] == 'turn_complete', result
+    assert result['remote_settled'] and result['host_checked_predicates'] == ['rax <= 0']
+    assert context.validate_proposal(result['final_text'])['predicate'] == 'rax <= 0'
+    sidecar = tmp_path / 'turn.pi.jsonl'
+    requests = native_records(Path(str(sidecar) + '.requests'))
+    summaries = [row for row in requests if row['kind'] == 'summary']
+    assert len(summaries) == (2 if mode == 'compact-repeat' else 1)
+    assert result['request_count'] == result['model_turns'] == len(requests)
+    assert result['tool_calls'] == (4 if mode == 'compact-repeat' else 2)
+    expected_reserve = min(window - 1, min(16384, max(1, window // 10)))
+    assert result['provider_metadata']['compaction']['reserve_tokens'] == expected_reserve
+    assert result['provider_metadata']['compaction']['threshold_tokens'] == window - expected_reserve
+    if mode == 'compact-missing-usage':
+        assert result['usage'] is None
+    else:
+        threshold_input = (window * 97 + 99) // 100
+        expected_input = sum(threshold_input if index % 2 else 11
+                             for index in range(result['tool_calls'])) + 11 * (len(summaries) + 1)
+        assert result['usage'] == {'scope': 'all_requests', 'input': expected_input,
+                                   'output': 7 * len(requests), 'totalTokens': expected_input + 7 * len(requests)}
+    records = native_records(sidecar)
+    checkpoints = [row for row in records if row['type'] == 'compaction']
+    assert len(checkpoints) == len(summaries)
+    assert 'OLD_OBSERVATION_PAYLOAD' in json.dumps(records)
+    loaded = load_native_session(compact_context[1], sidecar, export=True)
+    assert 'Compacted fixture memory' in json.dumps(loaded['messages'])
+    assert 'OLD_OBSERVATION_PAYLOAD' not in json.dumps(loaded['messages'])
+
+
+def test_explicit_compaction_threshold_decouples_trigger_from_context_window(compact_context, tmp_path):
+    result, context = operation(compact_context, tmp_path, 'compact-explicit-threshold',
+                                context_window=500000, compaction_threshold=400000, max_tokens=100000)
+    assert result['type'] == 'turn_complete', result
+    assert context.validate_proposal(result['final_text'])['predicate'] == 'rax <= 0'
+    compaction_meta = result['provider_metadata']['compaction']
+    assert compaction_meta == {
+        'enabled': True, 'threshold_tokens': 400000, 'reserve_tokens': 100000,
+        'keep_recent_tokens': 20000, 'max_tokens': 16384,
+    }
+    requests = native_records(Path(str(tmp_path / 'turn.pi.jsonl') + '.requests'))
+    assert len([row for row in requests if row['kind'] == 'summary']) == 1
+
+
+@pytest.mark.parametrize('mode,code,settled', [
+    ('compact-auth', 'compaction_failed', True),
+    ('compact-length', 'compaction_failed', True),
+    ('compact-tool', 'compaction_failed', True),
+    ('compact-cancel', 'cancelled', False),
+    ('compact-timeout', 'timeout', False),
+    ('compact-budget', 'resource_limit', True),
+])
+def test_compaction_failures_never_admit_summary_or_more_tools(compact_context, tmp_path, mode, code, settled):
+    result, _ = operation(compact_context, tmp_path, mode, max_turns=2 if mode == 'compact-budget' else 128)
+    assert result['type'] == 'turn_failed' and result['error_code'] == code, result
+    assert result['remote_settled'] is settled
+    assert result['request_count'] == (2 if mode == 'compact-budget' else 3)
+    frames = [row['frame'] for row in native_records(tmp_path / 'turn.jsonl')]
+    assert len([row for row in frames if row['type'] == 'tool_request']) == 2
+    assert not any(row['type'] == 'compaction' for row in native_records(tmp_path / 'turn.pi.jsonl'))
+
+
+@pytest.mark.parametrize('mode', ['compact-review', 'compact-review-fail', 'compact-review-release'])
+def test_review_compaction_has_separate_accounting_and_frozen_proposal(compact_context, tmp_path, monkeypatch, mode):
+    context, _ = compact_context
+    call_tool = type(context).call_tool
+
+    def with_recent_observations(current, name, arguments, **kwargs):
+        result = call_tool(current, name, arguments, **kwargs)
+        return {**result, 'recent_observations': 'y' * 90000} if name == 'evaluate_predicate' else result
+
+    monkeypatch.setattr(type(context), 'call_tool', with_recent_observations)
+
+    async def review(proposal):
+        assert proposal['type'] == 'turn_complete' and proposal['request_count'] == 4
+        if mode == 'compact-review-release':
+            return None
+        return FinalReview('Host review phase: frozen host result. ' + 'bounded diagnostic context ' * 2200)
+
+    result, _ = operation(compact_context, tmp_path, mode, on_complete=review, reasoning_effort='max')
+    assert result['type'] == 'turn_complete' and result['request_count'] == 4
+    assert result['host_checked_predicates'] == ['rax <= 0']
+    rows = native_records(Path(str(tmp_path / 'turn.pi.jsonl') + '.requests'))
+    if mode == 'compact-review-release':
+        assert 'session_feedback' not in result and len(rows) == 4
+        return
+    feedback = result['session_feedback']
+    assert feedback['tool_calls'] == 0 and feedback['remote_settled']
+    if mode == 'compact-review-fail':
+        assert feedback['type'] == 'feedback_failed' and feedback['error_code'] == 'compaction_failed'
+        assert feedback['request_count'] == feedback['model_turns'] == 1 and feedback['usage'] is None
+    else:
+        assert feedback['type'] == 'feedback_complete', feedback
+        assert feedback['request_count'] == feedback['model_turns'] == 2
+        assert feedback['usage'] == {'scope': 'all_requests', 'input': 392011, 'output': 14, 'totalTokens': 392025}
+        assert [row['kind'] for row in rows[4:]] == ['summary', 'review']
+        assert feedback['final_text'].startswith('# Session review')
+
+
+def test_review_skips_compaction_when_nothing_compactable(adapter_context, tmp_path):
+    async def review(proposal):
+        assert proposal['type'] == 'turn_complete' and proposal['request_count'] == 1
+        return FinalReview('Host review phase: frozen host result. ' + 'bounded diagnostic context ' * 2200)
+
+    result, _ = operation(adapter_context, tmp_path, 'compact-review-nothing',
+                          on_complete=review, reasoning_effort='max')
+    assert result['type'] == 'turn_complete' and result['request_count'] == 1
+    feedback = result['session_feedback']
+    assert feedback['type'] == 'feedback_complete', feedback
+    assert feedback['request_count'] == feedback['model_turns'] == 1
+    assert feedback['final_text'].startswith('# Session review')
+
+
+@pytest.mark.parametrize('mode', ['compact-overflow', 'compact-overflow-fail'])
+def test_context_overflow_recovery_is_once_and_accounted(compact_context, tmp_path, mode):
+    result, _ = operation(compact_context, tmp_path, mode)
+    assert result['request_count'] == 5 and result['remote_settled'], result
+    if mode == 'compact-overflow-fail':
+        assert result['type'] == 'turn_failed' and result['error_code'] == 'context_limit'
+    else:
+        assert result['type'] == 'turn_complete' and result['model_turns'] == 5
+        assert result['usage'] == {'scope': 'all_requests', 'input': 398044, 'output': 28, 'totalTokens': 398072}
+    records = native_records(tmp_path / 'turn.pi.jsonl')
+    assert len([row for row in records if row['type'] == 'compaction']) == 1
+    assert any(row['type'] == 'context_edit' for row in records)
+
+
+@pytest.mark.parametrize('mode,code', [('compact-limit-zero', 'context_limit'),
+                                      ('compact-limit-small', 'context_limit'),
+                                      ('compact-limit-combined', 'context_limit'),
+                                      ('compact-limit-output', 'output_limit')])
+def test_context_pressure_is_distinct_from_output_cap(adapter_context, tmp_path, mode, code):
+    result, _ = operation(adapter_context, tmp_path, mode)
+    assert result['type'] == 'turn_failed' and result['error_code'] == code, result
+    assert result['remote_settled'] and result['request_count'] == 1
 
 
 @pytest.mark.parametrize("stream_end", ["eof", "pending"])

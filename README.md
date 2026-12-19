@@ -384,8 +384,18 @@ from the plan and inline examples. Model tools and final proposals reject suspec
 absolute address cutoffs; use supported relations or object bounds instead. This
 heuristic is not a type guarantee and does not change the manual grammar.
 
+Pi automatically compacts long context through tool-free summaries using the same
+configured provider (`TAOSC_LLM_COMPACTION_THRESHOLD` optionally sets an explicit
+token trigger below `TAOSC_LLM_CONTEXT_WINDOW`; otherwise Pi's 16,384-token reserve
+applies). Summary requests consume the active phase's request/token/time
+budgets; original tool results remain in private native session logs. See the
+[compaction limits and recovery contract](../../agent-docs/taosc-llm/PROVIDER_AND_PI.md#automatic-context-compaction).
+No feedback payload/evidence is removed from host storage.
+
 `--session-feedback` asks for one short, tool-free critique (250 words/four bullets)
-after the verdict is frozen. The response budget includes reasoning and is capped at
+after the verdict is frozen. Its separate accounting includes up to two preparation
+summary requests plus one review response, all within the fresh review deadline.
+The response budget includes reasoning and is capped at
 `min(max_tokens, 32768)`; explicit reasoning effort above `low` is reduced for this
 review only. Unset stays unset. `feedback_output_limit` means the response was
 truncated; no partial review is saved as Markdown or used to change the candidate.

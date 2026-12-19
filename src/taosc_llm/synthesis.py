@@ -178,6 +178,7 @@ def _review_prompt(context: SynthesisContext, result: dict, round_result: dict,
             "semantic risk (especially layout-dependent constants), the decisive observation or gap, "
             "and one actionable workflow improvement. Omit unsupported findings. Observed target absence "
             "is not crash freedom, functional equivalence or FINAL. Unknown is not success. "
+            "Automatic context preparation may first use up to two tool-free summary requests within the same deadline. "
             f"Review budget: one model response, zero tool calls, {provider.timeout_seconds} seconds, "
             f"{review_max_tokens(provider)} combined reasoning/output tokens. Reserve space for the Markdown.\n"
             "Final host result:\n" + canonical(outcome).decode())
