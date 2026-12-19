@@ -470,7 +470,7 @@ uv run --project utils/taosc-llm taosc-llm-collect-results \
 
 ## Packaging & Guix
 
-Build the full local closure (checkout BinRadar 0.4.1 + `taosc-llm` 0.2.1 + Node + Pi SDK 1.4.0 + REA 6.8.0 + Ghidra 12.1):
+Build the full local closure (checkout BinRadar 0.5.0 + `taosc-llm` 0.3.0 + Node + Pi SDK 1.4.0 + REA 6.8.0 + Ghidra 12.1):
 
 ```sh
 guix build -f utils/taosc-llm/guix.scm
@@ -482,7 +482,7 @@ The local BinRadar recipe selects the three native sources from
 `resources/patches/` and installs them under `$out/share/binradar/`, independently
 of benchmark data. It does not change the Loftix channel's pinned BinRadar package.
 
-Installed console scripts in `taosc-llm` **0.2.1** (7 total):
+Installed console scripts in `taosc-llm` **0.3.0** (7 total):
 `taosc-llm-run`, `taosc-llm-no-llm`, `taosc-llm`, `taosc-llm-setup`,
 `taosc-llm-evaluate`, `taosc-llm-fixture`, and `taosc-llm-collect-results`
 (collector stays read-only without native/Pi wrappers; `binradar-select-patch` is
