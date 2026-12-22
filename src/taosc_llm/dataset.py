@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import re
 
-from binradar import binradar_config, binradar_setup, observation_plan
+from binradar import binradar_config, binradar_setup, observation_plan, qasan_execution
 from binradar import binradar_taosc_predicates as predicates
 from binradar.binradar_capture import decompress_capture_bytes, read_capture_bytes, read_compressed_capture
 
@@ -369,7 +369,7 @@ class PreparedDataset:
     def execution_environment(self) -> dict[str, str]:
         allowed = {"BINARY", "TEST_CMD", "POC_INPUT", "POC_DIR", "MEMCHECK", "PATCH_LOC", "PATCH_DEST",
                    "BRCACHE_STACK_SIZE", "BINRADAR_QEMU_EXEC_TIMEOUT", "BINRADAR_PROBE_TRACER_TIMEOUT",
-                   "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"}
+                   "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP", qasan_execution.MEMORY_KEY}
         result = {}
         for name in ("config.env", "binradar.env", "generate-concrete.env", "generate-binradar.env"):
             if name not in self.manifest["artifacts"]:
@@ -391,6 +391,7 @@ class PreparedDataset:
                     result[key] = value
         if result.get("BINARY") != self.binary or "TEST_CMD" not in result:
             raise ValueError("missing explicit execution configuration")
+        qasan_execution.Limits.from_env(result)
         for key in ("BINRADAR_QEMU_EXEC_TIMEOUT", "BINRADAR_PROBE_TRACER_TIMEOUT", "BINRADAR_FORKSERVER_CHILD_TIMEOUT_CAP"):
             if key in result:
                 import math

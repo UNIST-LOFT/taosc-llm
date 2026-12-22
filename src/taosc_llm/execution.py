@@ -292,6 +292,8 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                 'libqasan.so' in line and 'cannot be preloaded' in line
                 for line in getattr(execution, 'stderr', '').splitlines()):
             raise ExecutionUnavailable('qasan-preload-unavailable')
+        if getattr(execution, 'failure_reason', None):
+            raise ExecutionUnavailable(execution.failure_reason)
         if ((execution is not None and execution.timed_out)
                 or (probe is not None and probe.exit_info == 'timeout')):
             raise ExecutionUnavailable('timeout')
