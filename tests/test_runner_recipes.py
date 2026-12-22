@@ -15,8 +15,21 @@ import pytest
 _ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.fixture(params=["loftix", "arvo"])
+def benchmark(request):
+    return request.param
+
+
+def _copy_batch_justfile(benchmark, destination):
+    source = (_ROOT / "benchmarks" / benchmark / "Justfile").read_text()
+    destination.write_text(source.replace(
+        'import "../scripts/experiment.justfile"',
+        f'import "{_ROOT / "benchmarks/scripts/experiment.justfile"}"',
+    ))
+
+
 @pytest.fixture
-def recipe_environment(tmp_path, monkeypatch):
+def recipe_environment(tmp_path, monkeypatch, benchmark):
     if shutil.which("just") is None:
         pytest.skip("just is not installed")
     tools = tmp_path / "tools"
@@ -34,7 +47,10 @@ def recipe_environment(tmp_path, monkeypatch):
         "    os.execv(sys.executable, [sys.executable, *args[3:]])\n"
         "if len(args) < 4 or args[:2] != ['run', '--project'] or args[3] != 'taosc-llm-run':\n"
         "    raise SystemExit('unexpected uv command')\n"
-        "Path(os.environ['RUNNER_ARGUMENTS']).write_text(json.dumps(args))\n"
+        "capture = Path(os.environ['RUNNER_ARGUMENTS'])\n"
+        "capture.write_text(json.dumps(args))\n"
+        "capture.with_suffix('.env.json').write_text(json.dumps({key: os.environ.get(key) for key in "
+        "('GUIX_PACKAGE_PATH', 'BINRADAR_QASAN_QEMU', 'TAOSC_LLM_MOUNT_NAMESPACE')}))\n"
     )
     uv.chmod(0o700)
     monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ.get("PATH", os.defpath))
@@ -45,7 +61,7 @@ def recipe_environment(tmp_path, monkeypatch):
     monkeypatch.delenv("TAOSC_LLM_MOUNT_NAMESPACE", raising=False)
     subject = tmp_path / "subject"
     subject.mkdir()
-    (subject / "Justfile").write_text(f'import "{_ROOT / "benchmarks/loftix/loftix.justfile"}"\n')
+    (subject / "Justfile").write_text(f'import "{_ROOT / "benchmarks" / benchmark / f"{benchmark}.justfile"}"\n')
     selection = subject / "selected work" / "patch-selection.json"
     selection.parent.mkdir()
     selection.write_text(json.dumps({"status": "selected", "selection": "erm"}))
@@ -200,11 +216,11 @@ def test_init_retry_refuses_complete_or_saved_evidence(init_recipe_environment, 
 
 @pytest.mark.parametrize("native_exit", [1, 2])
 def test_batch_init_resumes_partial_without_overwriting_success(
-        tmp_path, init_recipe_environment, native_exit):
+        tmp_path, init_recipe_environment, native_exit, benchmark):
     if shutil.which("parallel") is None:
         pytest.skip("GNU Parallel is not installed")
     subject, _ = init_recipe_environment
-    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
+    _copy_batch_justfile(benchmark, tmp_path / "Justfile")
     guix = tmp_path / "tools/guix"
     guix.write_text(
         f"#!{sys.executable}\n"
@@ -339,6 +355,10 @@ def test_post_patch_rejects_empty_prepared_run_instead_of_unplanned_synthesis(re
 @pytest.mark.parametrize("gated", [False, True])
 def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recipe_environment, mode, gated, monkeypatch):
     subject, capture = recipe_environment
+    monkeypatch.setenv("GUIX_PACKAGE_PATH", "/temporary-overlay:/inherited-packages")
+    monkeypatch.setenv("LOFTIX_ARVO_PATH", "/arvo-packages")
+    monkeypatch.setenv("BINRADAR_QASAN_QEMU", "/overlay/bin/afl-qemu-trace")
+    monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "1" if gated else "0")
     if gated:
         monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOTS", "3")
         monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOT_DIR", str(subject.parent / "slots"))
@@ -351,7 +371,12 @@ def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recip
     args = json.loads(capture.read_text())
     assert args[args.index("--mode") + 1] == mode
     assert args[args.index("--prepared-run") + 1] == "saved plan"
-    assert not {"--observation-plan", "--plan-observations", "--concrete-run", "--mount-namespace"}.intersection(args)
+    assert not {"--observation-plan", "--plan-observations", "--concrete-run"}.intersection(args)
+    assert ("--mount-namespace" in args) == gated
+    environment = json.loads(capture.with_suffix('.env.json').read_text())
+    assert environment["GUIX_PACKAGE_PATH"].split(":")[:2] == ["/temporary-overlay", "/inherited-packages"]
+    assert environment["BINRADAR_QASAN_QEMU"] == "/overlay/bin/afl-qemu-trace"
+    assert environment["TAOSC_LLM_MOUNT_NAMESPACE"] is None
     assert args[args.index("--run-prefix") + 1] == "post-patch-" + mode
     for option in ("--rea", "--provider-env", "--session-feedback", "--pi-sdk-root"):
         assert (option in args) == (mode in ("llm", "paired"))
@@ -372,12 +397,12 @@ def test_invalid_namespace_setting_never_launches_a_producer(recipe_environment,
     assert not capture.exists()
 
 
-def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_environment, monkeypatch):
+def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_environment, monkeypatch, benchmark):
     monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "1")
     if shutil.which("parallel") is None:
         pytest.skip("GNU Parallel is not installed")
     subject, capture = recipe_environment
-    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
+    _copy_batch_justfile(benchmark, tmp_path / "Justfile")
     single = tmp_path / "fixed" / "selected work"
     single.mkdir(parents=True)
     (single / "patch-selection.json").write_text(json.dumps({"status": "selected", "selection": "single"}))
@@ -397,11 +422,11 @@ def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_envir
 
 
 def test_batch_post_patch_preserves_planning_timeout_environment(
-        tmp_path, recipe_environment, monkeypatch):
+        tmp_path, recipe_environment, monkeypatch, benchmark):
     if shutil.which("parallel") is None:
         pytest.skip("GNU Parallel is not installed")
     subject, capture = recipe_environment
-    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
+    _copy_batch_justfile(benchmark, tmp_path / "Justfile")
     (tmp_path / "subjects.list").write_text(subject.name + "\n")
     monkeypatch.setenv("TAOSC_LLM_OBSERVATION_TIMEOUT", "180")
     result = subprocess.run(
@@ -547,7 +572,7 @@ finally:
 
 
 @pytest.fixture
-def experiment(tmp_path, monkeypatch):
+def experiment(tmp_path, monkeypatch, benchmark):
     if shutil.which("just") is None:
         pytest.skip("just is required")
     monkeypatch.setenv("BINRADAR_EXPERIMENT_JOBS", "4")
@@ -555,9 +580,9 @@ def experiment(tmp_path, monkeypatch):
     monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOT_DIR", str(tmp_path / "llm slots"))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(_ROOT / "utils/taosc-llm/src"),
                        str(_ROOT), os.environ.get("PYTHONPATH", ""))))
-    (tmp_path / "loftix").mkdir()
+    (tmp_path / benchmark).mkdir()
     (tmp_path / "scripts").mkdir()
-    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "loftix/Justfile")
+    _copy_batch_justfile(benchmark, tmp_path / benchmark / "Justfile")
     for name in ("experiment.py", "experiment_monitor.py"):
         shutil.copyfile(_ROOT / "benchmarks/scripts" / name, tmp_path / "scripts" / name)
     worker = tmp_path / "fixture-subject.py"
@@ -580,7 +605,7 @@ def experiment(tmp_path, monkeypatch):
     gates = set()
 
     class Campaign:
-        just = ["just", "--justfile", str(tmp_path / "loftix/Justfile"),
+        just = ["just", "--justfile", str(tmp_path / benchmark / "Justfile"),
                 "--working-directory", str(tmp_path)]
 
         def prepare(self, *subjects, settings=None, input_text=None):
@@ -1208,10 +1233,10 @@ def test_paired_experiment_does_not_reuse_failed_init_or_plan(tmp_path, experime
             assert row["stage"] != "post-patch-paired"
 
 
-def test_batch_run_timestamped_logs_resume_and_extract(tmp_path):
+def test_batch_run_timestamped_logs_resume_and_extract(tmp_path, benchmark):
     if shutil.which("just") is None or shutil.which("parallel") is None:
         pytest.skip("just and GNU Parallel are required")
-    shutil.copyfile(_ROOT / "benchmarks/loftix/Justfile", tmp_path / "Justfile")
+    _copy_batch_justfile(benchmark, tmp_path / "Justfile")
     for line in (tmp_path / "Justfile").read_text(encoding="utf-8").splitlines():
         if not line.lstrip().startswith("#") and "parallel " in line:
             assert " -k" not in line and "--keep-order" not in line
