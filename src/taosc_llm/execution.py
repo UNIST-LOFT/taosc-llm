@@ -368,7 +368,8 @@ def execute_original(dataset, case: dict, directory: Path) -> dict:
 
 
 # Bump only for incompatible parser, execution or oracle semantics.
-CACHE_VERSION = 1
+# Version 2 preserves the subject's input suffix; v1 observations may differ.
+CACHE_VERSION = 2
 
 
 def execution_identity() -> dict:

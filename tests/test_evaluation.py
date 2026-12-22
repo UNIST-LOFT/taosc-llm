@@ -284,6 +284,44 @@ def test_qasan_library_change_invalidates_owned_neutral_cache(dataset, tmp_path,
     assert row.get('outcome') is None
 
 
+@pytest.mark.parametrize('predicate', ['0', '1'])
+def test_pre_suffix_execution_cache_is_not_reused(dataset, tmp_path, monkeypatch, predicate):
+    from taosc_llm import execution
+
+    current = execution.execution_identity()
+    monkeypatch.setattr(evaluation, 'execution_identity',
+                        lambda: {**current, 'cache_version': 1})
+    normal = True
+    calls = []
+
+    def collect(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        return capture(ds, descriptor=descriptor,
+                       branches=(int(descriptor != 'p0'),), normal=normal)
+
+    monkeypatch.setattr(evaluation, 'execute_capture', collect)
+    root = tmp_path / 'cache'
+    old = evaluation.evaluate_dataset(dataset, predicate, cache_dir=root)
+    assert old['cases'][0]['outcome']['outcome'] == 'normal'
+    old_calls = list(calls)
+    monkeypatch.setattr(evaluation, 'execution_identity', lambda: dict(current))
+    offline = evaluation.evaluate_dataset(dataset, predicate, cache_dir=root, execute=False)
+    row = offline['cases'][0]
+    assert row['status'] == row['neutral_baseline']['status'] == 'unavailable'
+    assert row.get('outcome') is None
+    assert calls == old_calls
+
+    normal = False
+    fresh = evaluation.evaluate_dataset(dataset, predicate, cache_dir=root)
+    assert fresh['cases'][0]['status'] == 'reject_same_crash'
+    assert fresh['cases'][0]['neutral_baseline']['source'] == 'executed'
+    fresh_calls = list(calls)
+    reused = evaluation.evaluate_dataset(dataset, predicate, cache_dir=root, execute=False)
+    assert reused['cases'][0]['status'] == 'reject_same_crash'
+    assert reused['cases'][0]['source'] == 'cache'
+    assert calls == fresh_calls
+
+
 def test_owned_cache_reused_offline_and_environment_invalidates(dataset, tmp_path, monkeypatch):
     calls = []
     def run(ds, case, descriptor, directory):

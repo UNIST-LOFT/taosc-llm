@@ -522,8 +522,7 @@ def test_search_cli_binds_stall_on_resume(prepared, tmp_path, monkeypatch, capfd
     assert result["limits"] == limits.to_dict()
 
 
-@pytest.mark.parametrize('legacy', [False, True])
-def test_source_edits_preserve_session_and_saved_evaluation(prepared, tmp_path, monkeypatch, legacy):
+def test_source_edits_preserve_session_and_saved_evaluation(prepared, tmp_path, monkeypatch):
     runtime = {'cache_version': execution.CACHE_VERSION, 'qemu': 'fixture', 'qasan_library': 'lib'}
     monkeypatch.setattr(module, 'execution_identity', lambda: dict(runtime))
     monkeypatch.setattr(evaluation, 'execution_identity', lambda: dict(runtime))
@@ -534,27 +533,14 @@ def test_source_edits_preserve_session_and_saved_evaluation(prepared, tmp_path, 
     directory = tmp_path / 'search'
     def identity():
         return module.session_identity(prepared, limits, workers=1, replay_socket=None)
-    initial = identity()
     result = offline_result(prepared, tmp_path / 'cache')
-    if legacy:
-        for key in ('session_version', 'collector', 'evaluator'):
-            del initial[key]
-        initial['implementation'] = {'evaluation.py': '1' * 64, 'no_llm/observation_atoms.py': '2' * 64}
-        initial['atom_policy_implementation'] = '2' * 64
-        old = initial['runtime']
-        del old['cache_version']
-        old.update({name: '3' * 64 for name in ('execution', 'verifier', 'native', 'predicates')})
-        with prepared.validation() as view:
-            context = {**evaluation._execution_context(view), 'runtime': old, 'evaluator': '1' * 64}
-        result['candidate_id'] = evaluation._digest({'base': context, 'descriptor': result['descriptor']})
-    with Journal(directory, initial) as journal:
+    with Journal(directory, identity()) as journal:
         backend = Backend(prepared, journal, limits)
         with prepared.validation() as view:
             reference = journal.store(backend._preserve(result, view))
         journal.append('baseline', {'result': reference})
         source.write_text('# unrelated edit')
-        if not legacy:
-            assert backend.load(reference)['cases'][0]['case_id'] == 'function:2'
+        assert backend.load(reference)['cases'][0]['case_id'] == 'function:2'
     header = (directory / 'identity.json').read_bytes()
     with Journal(directory, identity(), resume=True) as journal:
         backend = Backend(prepared, journal, limits)
@@ -567,6 +553,31 @@ def test_source_edits_preserve_session_and_saved_evaluation(prepared, tmp_path, 
     with pytest.raises(ValueError, match='journal identity mismatch'):
         with Journal(directory, identity(), resume=True):
             pytest.fail('changed QASAN binary admitted')
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_pre_suffix_execution_journal_cannot_resume(prepared, tmp_path, monkeypatch, legacy):
+    runtime = execution.execution_identity()
+    monkeypatch.setattr(module, 'execution_identity', lambda: dict(runtime))
+    limits = SearchLimits(search_policy='stratified-v2')
+    current = module.session_identity(prepared, limits, workers=1, replay_socket=None)
+    previous = deepcopy(current)
+    previous['runtime']['cache_version'] = 1
+    if legacy:
+        for key in ('session_version', 'collector', 'evaluator'):
+            del previous[key]
+        previous['implementation'] = {'evaluation.py': '1' * 64, 'no_llm/observation_atoms.py': '2' * 64}
+        previous['atom_policy_implementation'] = '2' * 64
+        del previous['runtime']['cache_version']
+        previous['runtime'].update({name: '3' * 64 for name in ('execution', 'verifier', 'native', 'predicates')})
+    directory = tmp_path / 'search'
+    with Journal(directory, previous) as journal:
+        journal.append('baseline', {'result': journal.store(offline_result(prepared, tmp_path / 'cache'))})
+    header = (directory / 'identity.json').read_bytes()
+    with pytest.raises(ValueError, match='journal identity mismatch'):
+        with Journal(directory, current, resume=True):
+            pytest.fail('pre-suffix execution evidence admitted')
+    assert (directory / 'identity.json').read_bytes() == header
 
 
 def test_stratified_identity_binds_atom_version(prepared, monkeypatch):

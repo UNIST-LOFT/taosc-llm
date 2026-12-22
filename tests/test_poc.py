@@ -120,26 +120,47 @@ def test_missing_original_is_collected_once_and_runtime_bound(tmp_path, monkeypa
     assert calls == ['system:861']
 
 
-def test_legacy_original_reuse_still_binds_runtime(tmp_path, monkeypatch):
+@pytest.mark.parametrize('legacy', [False, True])
+def test_pre_suffix_original_cache_requires_fresh_observation(tmp_path, monkeypatch, legacy):
+    from taosc_llm import execution
+
     dataset = prepared(tmp_path / 'dataset', matches=(861,), recorded=False)
     cache = tmp_path / 'cache'
-    runtime = {'qemu': 'native', 'cache_version': 1}
+    runtime = execution.execution_identity()
     monkeypatch.setattr(poc, 'execution_identity', lambda: dict(runtime))
     monkeypatch.setattr(poc, 'execute_original', no_execution)
+    monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
     case = dataset.case('system:861')
     root = cache / 'poc-v1' / evaluation._digest(dataset.dataset_id)
     root.mkdir(parents=True)
-    old = {key: '3' * 64 for key in ('execution', 'predicates', 'native', 'verifier')}
+    old = {**runtime, 'cache_version': 1}
+    if legacy:
+        del old['cache_version']
+        old.update({key: '3' * 64 for key in ('execution', 'predicates', 'native', 'verifier')})
     identity = {'dataset': dataset.dataset_id, 'artifacts': dataset.manifest['artifacts'],
                 'input': case['input_sha256'], 'family': dataset.patch_format,
                 'environment': dataset.execution_environment(),
-                'runtime': {**old, 'qemu': 'native'}, 'collector': '4' * 64}
-    record = {'artifact_sha256': dataset.manifest['artifacts']['fixture.orig']['sha256'], 'outcome': ORIGINAL}
-    (root / (evaluation._digest(identity) + '.json')).write_text(json.dumps({
+                'runtime': old, 'collector': '4' * 64 if legacy else poc.COLLECTOR_VERSION}
+    record = {'artifact_sha256': dataset.manifest['artifacts']['fixture.orig']['sha256'],
+              'outcome': {'outcome': 'normal', 'oracle': 'qasan-main-v2', 'fault_valid': False}}
+    old_path = root / (evaluation._digest(identity) + '.json')
+    old_path.write_text(json.dumps({
         'identity': identity, 'record': record, 'record_digest': evaluation._digest(record)}))
-    assert poc.poc_observation(dataset, cache_dir=cache, execute=False)['original']['outcome'] == ORIGINAL
-    runtime['qemu'] = 'changed'
+    old_bytes = old_path.read_bytes()
     assert poc.poc_observation(dataset, cache_dir=cache, execute=False)['original']['outcome'] is None
+
+    calls = []
+    def original(ds, case, directory):
+        calls.append(case['id'])
+        return {**record, 'outcome': dict(ORIGINAL)}
+
+    monkeypatch.setattr(poc, 'execute_original', original)
+    fresh = poc.poc_observation(dataset, cache_dir=cache, execute=True)['original']
+    assert fresh['source'] == 'executed' and fresh['outcome'] == ORIGINAL
+    reused = poc.poc_observation(dataset, cache_dir=cache, execute=False)['original']
+    assert reused['source'] == 'cache' and reused['outcome'] == ORIGINAL
+    assert calls == ['system:861']
+    assert old_path.read_bytes() == old_bytes
 
 
 def test_owned_original_record_tamper_cannot_forge_observation(tmp_path, monkeypatch):
