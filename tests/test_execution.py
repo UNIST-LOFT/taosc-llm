@@ -86,7 +86,8 @@ def test_each_execution_owns_runner_cwd_env_input_and_capture_channels(tmp_path,
 
 def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, monkeypatch):
     dataset = FixtureDataset(tmp_path)
-    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
+    case_file = (tmp_path / 'input').rename(tmp_path / 'input.zip')
+    case = {'input_path': case_file.name, 'input_sha256': sha256(case_file)}
     observed = []
     class Runner(PrivateQemuRunner):
         def load_instruction_map(self, binary):
@@ -96,6 +97,7 @@ def test_original_observation_runs_orig_without_neutral_state_channel(tmp_path, 
         def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
             assert Path(binary).name == 'fixture.orig'
             assert not capture_cached
+            assert Path(input_file).name == '.evaluation-input.zip'
             assert Path(binary).read_bytes() == dataset.artifact('fixture.orig').read_bytes()
             assert Path(input_file).read_bytes() == b'input'
             assert 'TEST_PROVIDER_SECRET' not in base_env
@@ -143,6 +145,9 @@ def staged_dataset(tmp_path):
     from test_preparation import preparation_inputs
 
     config, work, run = preparation_inputs(tmp_path)
+    (work / 'poc').rename(work / 'poc.pdf')
+    for env in (config, work / 'generate-concrete.env', work / 'generate-binradar.env'):
+        env.write_text(env.read_text().replace('POC_INPUT=poc', 'POC_INPUT=poc.pdf'))
     patch = (work / 'patch-location').read_text()
     with config.open('a') as stream:
         stream.write(f'PATCH_LOC={patch}\nBRCACHED_E9_EXCLUDE_RANGES=0x700000000000-0x700000001000\n')
@@ -168,6 +173,7 @@ def test_session_reuses_only_clean_private_artifacts(tmp_path, staged_dataset, m
             assert (work / 'fixture.brcached').exists() == capture_cached
             assert not Path(binary).samefile(dataset.artifact(Path(binary).name))
             assert base_env['HOME'] == base_env['TMPDIR'] == self.dir
+            assert Path(input_file) == work / '.evaluation-input.pdf'
             assert Path(input_file).read_bytes() == b'case bytes'
             Path(input_file).write_bytes(b'guest output')
             seen.last = self, base_env, Path(binary), Path(binary).stat()
@@ -185,7 +191,7 @@ def test_session_reuses_only_clean_private_artifacts(tmp_path, staged_dataset, m
                 execution.execute_original(view, case, root)
             else:
                 assert execution.execute_capture(view, case, 'p0', root)['complete']
-            assert not (seen.last[2].parent / '.evaluation-input').exists()
+            assert not (seen.last[2].parent / '.evaluation-input.pdf').exists()
             return seen.last
 
         def pair():
@@ -226,7 +232,7 @@ def test_session_discards_stale_or_failed_worker(tmp_path, staged_dataset, monke
     owned = tmp_path / 'owned'
     outside = tmp_path / 'outside'
     outside.mkdir()
-    sentinel = outside / '.evaluation-input'
+    sentinel = outside / '.evaluation-input.pdf'
     sentinel.write_bytes(b'untouched')
     seen = []
 

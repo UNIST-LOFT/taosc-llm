@@ -18,7 +18,7 @@ from binradar.binradar_taosc_predicates import (
     validate_predicate_observations,
 )
 from binradar.native_exec import (
-    ExecutionUnavailable, PrivateQemuRunner, native_environment, sha256,
+    ExecutionUnavailable, PrivateQemuRunner, native_environment, safe_input_suffix, sha256,
 )
 
 from binradar.binradar_capture import encode_capture_bytes
@@ -99,6 +99,7 @@ class _Workspace:
         self.temporary = tempfile.TemporaryDirectory(prefix='execution-', dir=directory)
         self.scratch = Path(self.temporary.name)
         self.work = self.scratch / 'work'
+        self.input_file = self.work / '.evaluation-input'
 
     def close(self):
         if self.scratch.is_symlink() or not self.scratch.is_dir():
@@ -149,7 +150,7 @@ class _Workspace:
                 after = path.lstat()
                 if after.st_mode != before.st_mode or not os.path.samestat(after, before):
                     return False
-            (self.work / '.evaluation-input').unlink()
+            self.input_file.unlink()
             return True
         except OSError:
             return False
@@ -256,7 +257,9 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         artifact_hash = dataset.manifest['artifacts'][binary.name]['sha256']
 
         pie = _is_pie(binary)
-        input_file = work / '.evaluation-input'
+        input_suffix = safe_input_suffix(settings.get('POC_INPUT')) or safe_input_suffix(case.get('input_path'))
+        workspace.input_file = work / f'.evaluation-input{input_suffix}'
+        input_file = workspace.input_file
         if getattr(dataset, '_inventory', None) is not None:
             # The session owns the frozen sources. A fresh inode still isolates
             # guest writes; neither source nor copy needs another digest pass.
