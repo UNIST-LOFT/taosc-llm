@@ -285,7 +285,37 @@ def selection_objective(evaluation: dict | None) -> dict:
     return _objective(evaluation, selection_case_sets(evaluation))
 
 
-def collect_metrics(evaluation: dict | None, *, candidate_present: bool) -> dict:
+def _report_projection(evaluation: dict | None, reports: list[tuple[str, dict]] | None,
+                       *, cases: bool) -> dict:
+    result = {prefix + 'target_normal': None if reports is None else 0
+              for prefix in ('', 'system_', 'function_')}
+    result['case_rows'] = []
+    if reports is None:
+        return result
+    for case, (domain, report) in zip(evaluation['cases'], reports):
+        original = _object(report, 'original_baseline')
+        baseline = (original if original.get('applicable', domain == 'system')
+                    else _object(report, 'neutral_baseline'))
+        baseline_outcome = baseline.get('outcome', 'unknown')
+        candidate = _object(report, 'candidate')
+        outcome = candidate.get('outcome', 'unknown')
+        if baseline_outcome == 'target_crash' and outcome == 'normal':
+            result['target_normal'] += 1
+            result[domain + '_target_normal'] += 1
+        if cases and report:
+            reason = candidate.get('reason')
+            result['case_rows'].append({
+                'case_id': case.get('case_id', report.get('case_id')), 'domain': domain,
+                'baseline': baseline_outcome, 'outcome': outcome,
+                'branch': normal_branch_comparison(report),
+                'activation': _object(report, 'activation').get('status', 'unknown'),
+                'reason': reason if isinstance(reason, str) else '',
+            })
+    return result
+
+
+def collect_metrics(evaluation: dict | None, *, candidate_present: bool,
+                    report: bool = False, cases: bool = False) -> dict:
     """Return ordered overall/system/function metrics from saved reports only.
 
     ``None`` means no evaluation is available (null counters); ``cases=[]`` is
@@ -301,6 +331,9 @@ def collect_metrics(evaluation: dict | None, *, candidate_present: bool) -> dict
     count is the complement of that denominator across all cases.
     ``candidate_capture_incomplete`` counts missing/invalid/partial captures;
     a complete trapped capture is instead recorded by ``predicate_traps``.
+    ``report=True`` also projects target-to-normal counts and, with ``cases``,
+    lightweight case rows from these same validated reports. Default fields and
+    their order remain unchanged.
     """
     if type(candidate_present) is not bool:
         raise ValueError('candidate_present must be boolean')
@@ -311,4 +344,6 @@ def collect_metrics(evaluation: dict | None, *, candidate_present: bool) -> dict
     for domain in ('system', 'function'):
         selected = None if reports is None else [row for row in reports if row[0] == domain]
         result.update({domain + '_' + key: value for key, value in _summarize(selected, candidate_present).items()})
+    if report:
+        result.update(_report_projection(evaluation, reports, cases=cases))
     return result

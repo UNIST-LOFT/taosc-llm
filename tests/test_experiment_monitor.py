@@ -12,14 +12,16 @@ import subprocess
 import sys
 import termios
 import time
+from http.client import HTTPConnection
 from pathlib import Path
+from threading import Thread
+from urllib.parse import urlencode
 
 import pytest
 
-
+_SCRIPTS = Path(__file__).resolve().parents[3] / "benchmarks/scripts"
 _SPEC = importlib.util.spec_from_file_location(
-    "experiment_monitor_under_test",
-    Path(__file__).resolve().parents[3] / "benchmarks/scripts/experiment_monitor.py",
+    "experiment_monitor_under_test", _SCRIPTS / "experiment_monitor.py",
 )
 monitor = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(monitor)
@@ -402,6 +404,155 @@ def test_interactive_watch_restores_terminal_and_preserves_running_campaign(tmp_
     finally:
         os.close(master)
         os.close(slave)
+
+
+@pytest.fixture
+def dashboard(monkeypatch):
+    monkeypatch.syspath_prepend(str(_SCRIPTS))
+    web = importlib.import_module('experiment_web')
+
+    servers = []
+
+    def start(root):
+        server = web._Server(str(root), INDEPENDENT, ('127.0.0.1', 0))
+        thread = Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        servers.append((server, thread))
+
+        def get(path, expected=200, **params):
+            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=3)
+            try:
+                connection.request('GET', path + ('?' + urlencode(params) if params else ''))
+                response = connection.getresponse()
+                body = response.read().decode()
+                assert response.status == expected, body
+                return response.headers, body
+            finally:
+                connection.close()
+        return get
+
+    yield start
+    for server, thread in servers:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_web_pins_latest_and_only_switches_to_named_campaigns(tmp_path, dashboard):
+    root, _, state = make_campaign(tmp_path)
+    latest = tmp_path / 'latest'
+    latest.symlink_to(root)
+    get = dashboard(latest)
+    other, _, _ = make_campaign(tmp_path / 'other', stages=INDEPENDENT, subjects=('new/subject',))
+    other = other.rename(tmp_path / 'new run')
+    latest.unlink()
+    latest.symlink_to(other)
+    assert get('/', 303)[0]['Location'] == '/?run=campaign'
+    assert 'project/subject' in get('/dashboard')[1]
+    assert 'new run' in get('/runs')[1]
+    assert 'new/subject' in get('/', run=other.name)[1]
+    for run in ('latest', '..', str(other), '../new run'):
+        get('/dashboard', 400, run=run)
+    state.update(status='completed', finished=990)
+    state['subjects']['project/subject'][PAIRED[-1]].update(status='ok', finished=990)
+    save(root / 'state.json', state)
+    _, page = get('/dashboard')
+    assert 'COMPLETED' in page and '0:01:30' in page and 'hx-trigger="every' not in page
+
+
+def test_web_history_disambiguates_same_id_and_keeps_local_views_local(tmp_path, dashboard):
+    launch = tmp_path / 'benchmarks'
+    joint, manifest, _ = make_campaign(launch / 'logs/experiment-taosc-llm', subjects=('arvo/same',))
+    save(joint / 'manifest.json', dict(manifest, cohorts=['arvo'], workdir='joint work'))
+    local, manifest, _ = make_campaign(launch / 'arvo/logs/experiment-taosc-llm', subjects=('same',))
+    save(local / 'manifest.json', dict(manifest, workdir='old & <work>'))
+    archive, _, state = make_campaign(launch / 'loftix/logs/old/experiment-taosc-llm')
+    save(archive / 'state.json', dict(state, workdir='archived'))
+    get = dashboard(joint)
+    _, menu = get('/runs', view='patches')
+    assert 'joint work' in menu and 'old &amp; &lt;work&gt;' in menu
+    assert menu.count('aria-current="true"') == 1
+    assert '/patches?run=arvo%2Fcampaign' in menu and '/patches?run=loftix%2Fold%2Fcampaign' in menu
+    _, page = get('/', run='arvo/campaign')
+    assert 'old &amp; &lt;work&gt;' in page and 'arvo/same' not in page
+    assert 'name="run" value="arvo/campaign"' in page
+    assert 'archived' in get('/patches', run='loftix/old/campaign')[1]
+    get('/dashboard', 400, run='arvo/../campaign')
+    get('/dashboard', 400, run='loftix/old/latest')
+    local_get = dashboard(local)
+    assert 'joint work' not in local_get('/runs')[1]
+    local_get('/', 400, run='loftix/old/campaign')
+
+
+def test_patch_type_filter_keeps_undecided_rows_and_combines_with_results(tmp_path, dashboard):
+    root, _, state = make_campaign(tmp_path, subjects=('fixed/a', 'erm/b', 'pending/c', 'resumed/d'))
+    for name, status, choice in [('fixed/a', 'ok', 'single'), ('erm/b', 'ok', 'erm'),
+                                 ('pending/c', 'queued', None), ('resumed/d', 'skipped', None)]:
+        cells = state['subjects'][name]
+        cells['binradar-select-patch'] = {'status': status, 'selection': choice}
+        if name in ('fixed/a', 'pending/c'):
+            cells[PAIRED[-1]] = {'status': 'skipped' if choice else 'blocked'}
+    save(root / 'state.json', state)
+    get = dashboard(root)
+    _, page = get('/patches', run=root.name)
+    assert 'fixed/a' not in page and '3/3 rows loaded' in page
+    assert 'value="hide" selected>Hide Single' in page
+    _, all_types = get('/patches', run=root.name, selection='all')
+    assert 'fixed/a' in all_types and 'erm/b' in all_types
+    assert all(name in page for name in ('erm/b', 'pending/c', 'resumed/d'))
+    _, active = get('/patches', run=root.name, selection='hide', filter='active')
+    assert 'erm/b' in active and 'resumed/d' in active and 'pending/c' not in active
+    _, single = get('/patches', run=root.name, selection='single')
+    assert 'fixed/a' in single and 'erm/b' not in single and 'pending/c' not in single
+    _, detail = get('/patches', run=root.name, selection='hide', subject='erm/b')
+    assert 'selection=hide' in detail and '← Subjects' in detail
+    get('/patches', 400, run=root.name, selection='invalid')
+
+
+def test_web_combined_selection_stays_pinned_and_escapes_log_content(tmp_path, dashboard):
+    subject = 'loftix/a & <b>'
+    root, manifest, state = make_campaign(tmp_path, subjects=('arvo/same', subject))
+    save(root / 'manifest.json', dict(manifest, cohorts=['arvo', 'loftix']))
+    cell = state['subjects'][subject][PAIRED[-1]]
+    cell.update(status='failed', exit=7, error='<b>unavailable</b>', finished=960)
+    save(root / 'state.json', state)
+    log = tmp_path / 'local.err'
+    log.write_bytes(b'old\n' + b'x' * 70000 + b'\n<script>bad</script>\xff')
+    (root / PAIRED[-1]).mkdir()
+    (root / PAIRED[-1] / 'loftix_a & <b>.err').symlink_to(log)
+    get = dashboard(root)
+    params = {'subject': subject, 'stage': PAIRED[-1], 'stream': 'stderr'}
+    headers, body = get('/dashboard', cohort='loftix', status='failed', q='A &', **params)
+    assert 'arvo/same' not in body and 'loftix/a &amp; &lt;b&gt;' in body
+    assert 'exit=7' in body and '&lt;b&gt;unavailable&lt;/b&gt;' in body
+    assert 'old\n' not in body and '&lt;script&gt;bad&lt;/script&gt;�' in body
+    assert 'subject=loftix%2Fa+%26+%3Cb%3E' in headers['HX-Replace-Url']
+    log.write_text(''.join(f'line {i}\n' for i in range(101)))
+    headers, tail = get('/log', **params)
+    assert headers['Content-Type'].startswith('text/plain')
+    assert 'line 0\n' not in tail and 'line 1\n' in tail and tail.endswith('line 100')
+    assert 'No log available' in get('/log', **dict(params, stream='stdout'))[1]
+    for change in ({'subject': 'a & <b>'}, {'stage': '../other'}, {'stream': 'state.json'}):
+        get('/log', 400, **(params | change))
+
+
+def test_web_elapsed_sort_uses_parallel_span_and_owner_loss_stops_polling(tmp_path, dashboard):
+    root, _, state = make_campaign(tmp_path, stages=INDEPENDENT, subjects=('short', 'long'))
+    cells = state['subjects']['long']
+    cells[INDEPENDENT[0]]['started'] = 800
+    cells[INDEPENDENT[-2]].update(status='running', started=930)
+    cells[INDEPENDENT[-1]]['progress_file'] = str(progress(root / 'phase', 'wait_llm'))
+    save(root / 'state.json', state)
+    get = dashboard(root)
+    _, page = get('/dashboard', sort='longest')
+    assert page.index('>long<') < page.index('>short<') and '0:03:20' in page
+    assert 'WAIT_LLM' in page and 'hx-trigger="every 2s"' in page
+    _, page = get('/dashboard', sort='shortest', pause='1')
+    assert page.index('>long<') > page.index('>short<') and 'hx-trigger="every' not in page
+    state.pop('pid')
+    save(root / 'state.json', state)
+    _, page = get('/dashboard')
+    assert 'UNKNOWN' in page and 'WAIT_LLM' not in page and 'hx-trigger="every' not in page
 
 
 def test_ctrl_c_watch_and_log_return_cleanly(tmp_path, monkeypatch):

@@ -3,11 +3,12 @@ import csv
 import hashlib
 import io
 import json
+from pathlib import Path
 
 import pytest
 
 from taosc_llm.collect_results import (
-    RunSpec, collect_all, collect_run, discover_runs, main, write_output,
+    RunSpec, collect_all, collect_report, collect_run, discover_runs, main, write_output,
 )
 
 
@@ -806,3 +807,220 @@ def test_collector_detects_changed_selected_single_evidence(tmp_path, name):
     assert row["collection_status"] == "collection_error"
     assert "checksum mismatch" in row["collection_error"]
     assert row["predicate"] is None and row["artifact_kind"] == "single-patch"
+
+
+def test_saved_report_projects_target_to_normal_not_all_target_fixes(tmp_path):
+    cases = [
+        case(0, baseline='normal', original='target_crash', comparison='equal'),
+        case(1, baseline='normal', original='target_crash', outcome='other_crash'),
+        case(2, baseline='target_crash', original='unknown'),
+        case(3, baseline='target_crash', original='normal'),
+        case(0, domain='function', baseline='normal', original='target_crash'),
+        case(1, domain='function', baseline='target_crash', original='normal'),
+        case(2, domain='function', baseline='normal', original='target_crash'),
+    ]
+    cases[1]['report']['candidate']['reason'] = 'saved-other-crash'
+    cases[4]['report']['candidate']['artifact_sha256'] = 'unrelated-artifact'
+    cases[6]['report']['original_baseline']['applicable'] = True
+    root = manual(tmp_path / 'saved', cases=cases)
+    spec = RunSpec('package/subject', root)
+    legacy = collect_run(spec)
+    summary = collect_report(spec)
+    report = collect_report(spec, cases=True)
+    assert {key: report[key] for key in legacy} == legacy
+    assert {key: summary[key] for key in legacy} == legacy
+    assert report['target_fixed'] == 4
+    assert report['target_normal'] == 3
+    assert report['system_target_normal'] == 1
+    assert report['function_target_normal'] == 2
+    assert summary['case_rows'] == []
+    assert report['dependencies'] == ()
+    assert report['case_rows'] == [
+        {'case_id': 'system:0', 'domain': 'system', 'baseline': 'target_crash',
+         'outcome': 'normal', 'branch': 'equal', 'activation': 'fired', 'reason': ''},
+        {'case_id': 'system:1', 'domain': 'system', 'baseline': 'target_crash',
+         'outcome': 'other_crash', 'branch': 'different', 'activation': 'fired',
+         'reason': 'saved-other-crash'},
+        {'case_id': 'system:2', 'domain': 'system', 'baseline': 'unknown',
+         'outcome': 'normal', 'branch': 'unavailable', 'activation': 'fired', 'reason': ''},
+        {'case_id': 'system:3', 'domain': 'system', 'baseline': 'normal',
+         'outcome': 'normal', 'branch': 'unavailable', 'activation': 'fired', 'reason': ''},
+        {'case_id': 'function:0', 'domain': 'function', 'baseline': 'normal',
+         'outcome': 'normal', 'branch': 'unavailable', 'activation': 'fired', 'reason': ''},
+        {'case_id': 'function:1', 'domain': 'function', 'baseline': 'target_crash',
+         'outcome': 'normal', 'branch': 'unavailable', 'activation': 'fired', 'reason': ''},
+        {'case_id': 'function:2', 'domain': 'function', 'baseline': 'target_crash',
+         'outcome': 'normal', 'branch': 'different', 'activation': 'fired', 'reason': ''},
+    ]
+
+
+def test_saved_report_erm_metadata_does_not_change_collector_or_cli(tmp_path):
+    root = provider(tmp_path / 'runner', selected=2)
+    path = root / 'run.json'
+    record = json.loads(path.read_text())
+    metadata = {'patch_format': 'ERM generic', 'patch_location': '0x401000',
+                'patch_destination': '0x401010'}
+    record['patch_selection'] = {'selection': 'erm', **metadata}
+    save(path, record)
+    before = path.read_bytes()
+    spec = RunSpec('package/subject', root)
+    legacy = collect_run(spec)
+    report = collect_report(spec, cases=True)
+    assert {key: report[key] for key in metadata} == metadata
+    assert all(legacy[key] is None for key in metadata)
+    assert {key: report[key] for key in legacy if key not in metadata} == {
+        key: value for key, value in legacy.items() if key not in metadata}
+    assert report['dependencies'] == (root / 'result' / 'candidates' / '2' / 'evaluation.json',)
+    output = tmp_path / 'collector.json'
+    assert main(['--run-dir', str(root), '--format', 'json', '--output', str(output)]) == 0
+    cli = json.loads(output.read_text())['rows'][0]
+    assert set(cli) == set(legacy)
+    assert all(cli[key] is None for key in metadata)
+    assert not {'target_normal', 'system_target_normal', 'function_target_normal',
+                'case_rows', 'dependencies'} & cli.keys()
+    assert path.read_bytes() == before
+
+
+def test_saved_report_reads_selected_evaluation_once_and_ignores_history(tmp_path, monkeypatch):
+    root = provider(tmp_path / 'runner', selected=2)
+    selected = root / 'result' / 'candidates' / '2' / 'evaluation.json'
+    forbidden = {
+        root / 'result' / 'run.json', root / 'synthesis.json',
+        root / 'result' / 'candidates' / '1' / 'evaluation.json',
+        root / 'result' / 'candidates' / '3' / 'evaluation.json',
+    }
+    for path in forbidden:
+        save(path, {'unrelated': 'must not be opened'})
+    reads = []
+    original = Path.read_bytes
+    def read_bytes(path):
+        assert path not in forbidden
+        reads.append(path)
+        return original(path)
+    monkeypatch.setattr(Path, 'read_bytes', read_bytes)
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert report['collection_error'] is None
+    assert report['target_normal'] == 1
+    assert report['dependencies'] == (selected,)
+    assert reads == [root / 'run.json', selected]
+
+
+@pytest.mark.parametrize('evidence', ['missing', 'corrupt', 'invalid-cases'])
+def test_saved_report_failed_selected_llm_keeps_dependency_and_no_cases(tmp_path, evidence):
+    root = provider(tmp_path / 'runner')
+    selected = root / 'result' / 'candidates' / '1' / 'evaluation.json'
+    if evidence == 'missing':
+        selected.unlink()
+    elif evidence == 'corrupt':
+        selected.write_text('{bad json')
+    else:
+        save(selected, evaluation(cases=[case(), case()]))
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert report['collection_status'] == 'collection_error'
+    assert report['target_normal'] is None
+    assert report['system_target_normal'] is None
+    assert report['function_target_normal'] is None
+    assert report['case_rows'] == []
+    assert report['dependencies'] == (selected,)
+
+
+@pytest.mark.parametrize('broken', [None, 'result-missing', 'result-corrupt',
+                                    'evaluation-missing', 'evaluation-corrupt'])
+def test_saved_report_no_llm_tracks_selected_payloads_even_when_broken(tmp_path, broken):
+    root = tmp_path / 'runner'
+    journal = root / 'result'
+    reference = no_llm(journal, runner=True)
+    selected = journal / reference['path']
+    record = json.loads((root / 'run.json').read_text())
+    result = Path(record['synthesis']['result_record'])
+    if broken is not None:
+        path = result if broken.startswith('result-') else selected
+        if broken.endswith('-missing'):
+            path.unlink()
+        else:
+            path.write_bytes(b'{}')
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert result in report['dependencies']
+    if broken is None or broken.startswith('evaluation-'):
+        assert report['dependencies'] == (result, selected)
+    else:
+        assert report['dependencies'] == (result,)
+    if broken is None:
+        assert report['collection_error'] is None
+        assert report['target_normal'] == 1
+        assert [row['case_id'] for row in report['case_rows']] == ['system:0', 'system:1']
+    else:
+        assert report['collection_status'] == 'collection_error'
+        assert report['target_normal'] is None
+        assert report['case_rows'] == []
+
+
+def test_saved_report_journal_dependencies_cover_scanned_segments_not_old_payloads(tmp_path):
+    root = tmp_path / 'journal'
+    reference = no_llm(root)
+    first = root / 'segments' / '00000001.jsonl'
+    selected_result = json.loads(first.read_text().splitlines()[0])['data']['result']
+    old = store(root, {'unrelated': 'historical-payload'})
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert report['collection_error'] is None
+    assert report['target_normal'] == 1
+    assert {root / 'segments', first, root / 'segments' / '00000002.jsonl',
+            root / selected_result['path'], root / reference['path']} <= set(report['dependencies'])
+    assert root / old['path'] not in report['dependencies']
+    assert all(isinstance(path, Path) for path in report['dependencies'])
+
+
+def test_saved_report_recoverable_runner_gap_keeps_counts_but_not_case_rows(tmp_path):
+    root = tmp_path / 'missing-runner'
+    manual(root / 'result')
+    spec = RunSpec('subject', root)
+    legacy = collect_run(spec)
+    report = collect_report(spec, cases=True)
+    assert {key: report[key] for key in legacy} == legacy
+    assert report['collection_status'] == 'collection_error'
+    assert report['target_normal'] == 1
+    assert report['case_rows'] == []
+    assert root / 'result' / 'run.json' in report['dependencies']
+
+
+def test_saved_report_single_keeps_fixed_artifact_checks_without_predicate_metrics(tmp_path):
+    root = tmp_path / 'single'
+    selected_single(root)
+    spec = RunSpec('subject', root)
+    legacy = collect_run(spec)
+    report = collect_report(spec, cases=True)
+    assert {key: report[key] for key in legacy} == legacy
+    assert report['target_normal'] is None
+    assert report['system_target_normal'] is None
+    assert report['function_target_normal'] is None
+    assert report['case_rows'] == []
+    assert report['dependencies'] == (root / 'patch-selection.json',
+                                      root / 'fixture.brpatched', root / 'evaluation.json')
+    (root / 'fixture.brpatched').write_bytes(b'tampered')
+    failed = collect_report(spec, cases=True)
+    assert failed['collection_status'] == 'collection_error'
+    assert 'checksum mismatch' in failed['collection_error']
+    assert root / 'fixture.brpatched' in failed['dependencies']
+    assert failed['case_rows'] == []
+
+
+def test_saved_report_empty_unknown_and_rejected_evidence_are_not_normal_repairs(tmp_path):
+    absent = tmp_path / 'absent'
+    save(absent / 'run.json', {'provider': {}, 'rounds': [], 'status': 'abstained'})
+    empty = manual(tmp_path / 'empty', cases=[])
+    unknown = manual(tmp_path / 'unknown', cases=[case(outcome='unknown')])
+    unobserved = manual(tmp_path / 'unobserved', cases=[{'case_id': 'system:0', 'domain': 'system'}])
+    trapped_case = case(baseline='normal', original='target_crash')
+    trapped_case['report']['activation']['status'] = 'trapped'
+    trapped = manual(tmp_path / 'trapped', cases=[trapped_case])
+    for root, count, ids in ((absent, None, []), (empty, 0, []),
+                             (unknown, 0, ['system:0']), (unobserved, 0, []),
+                             (trapped, 1, ['system:0'])):
+        report = collect_report(RunSpec('subject', root), cases=True)
+        assert report['collection_error'] is None
+        assert report['target_normal'] == count
+        assert [row['case_id'] for row in report['case_rows']] == ids
+        if root == trapped:
+            assert report['final_admission'] == 'rejected-predicate-trap'
+            assert report['case_rows'][0]['activation'] == 'trapped'
+            assert report['case_rows'][0]['branch'] == 'unavailable'

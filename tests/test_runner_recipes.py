@@ -491,7 +491,7 @@ def progress(phase, status="running"):
         path = Path(destination)
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps({"pid": os.getpid(), "updated_at": time.time(),
-            "run_directory": str(Path.cwd()), "mode": "paired", "status": status, "phase": phase}))
+            "run_directory": str(Path.cwd()), "mode": mode, "status": status, "phase": phase}))
         temporary.replace(path)
 
 def wait_gate(name):
@@ -503,19 +503,21 @@ def wait_gate(name):
                 raise RuntimeError(f"fixture gate timed out: {gate}")
             time.sleep(0.01)
 
-def paired(plan):
-    global stage
+def synthesis_slot():
     from taosc_llm.llm_slots import LlmSlots
     pool = LlmSlots(Path(os.environ["BINRADAR_EXPERIMENT_LLM_SLOT_DIR"]),
                     int(os.environ["BINRADAR_EXPERIMENT_LLM_SLOTS"]))
+    progress("wait_llm")
+    return pool.acquire(lambda: None)
+
+def paired(plan):
+    global stage
     (plan / "mutation-owner").write_text(str(os.getpid()))
     pair_stage = stage
     try:
         for mode in ("no-llm", "llm"):
             stage = "post-patch-" + mode
-            if mode == "llm":
-                progress("wait_llm")
-            with pool.acquire(lambda: None) if mode == "llm" else nullcontext():
+            with synthesis_slot() if mode == "llm" else nullcontext():
                 progress(mode.replace("-", "_"))
                 event("start")
                 try:
@@ -564,8 +566,15 @@ try:
             paired(plan)
         else:
             assert plan.is_dir()
-            (plan / stage.removeprefix("post-patch-")).touch()
-            assert not Path("fail-" + stage.removeprefix("post-patch-")).exists()
+            if mode == "llm":
+                progress("llm:warm")
+                wait_gate("warm")
+            with synthesis_slot() if mode == "llm" else nullcontext():
+                if mode == "llm":
+                    progress("llm")
+                    wait_gate("synthesis")
+                (plan / mode).touch()
+                assert not Path("fail-" + mode).exists()
 finally:
     event("end")
 '''
@@ -577,6 +586,7 @@ def experiment(tmp_path, monkeypatch, benchmark):
         pytest.skip("just is required")
     monkeypatch.setenv("BINRADAR_EXPERIMENT_JOBS", "4")
     monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_JOBS", "2")
+    monkeypatch.delenv("BINRADAR_EXPERIMENT_LLM_SLOTS", raising=False)
     monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOT_DIR", str(tmp_path / "llm slots"))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(_ROOT / "utils/taosc-llm/src"),
                        str(_ROOT), os.environ.get("PYTHONPATH", ""))))
@@ -938,6 +948,52 @@ def test_experiment_streams_subjects_with_shared_and_independent_caps(tmp_path, 
     assert (manifest["jobs"], manifest["llm_jobs"]) == (2, 1)
 
 
+@pytest.mark.parametrize('combined,runners,capacity', [(False, 10, 3), (True, 4, 1)])
+def test_experiment_llm_preparation_overlaps_bounded_synthesis(tmp_path, experiment, combined, runners, capacity):
+    stage = 'post-patch-llm'
+    paths = ['--from-stage', stage]
+    names = [f'job-{i}' for i in range(runners + 1)]
+    env = dict(os.environ, BINRADAR_EXPERIMENT_LLM_JOBS='', BINRADAR_EXPERIMENT_LLM_SLOTS='')
+    if combined:
+        env.update(BINRADAR_EXPERIMENT_LLM_JOBS='2', BINRADAR_EXPERIMENT_LLM_SLOTS='2')
+        paths.extend(['--combined', '--exp-list', 'exp.list', '--llm-jobs', str(runners), '--llm-slots', str(capacity)])
+        suites = ('loftix', 'arvo')
+        names = [f'{suites[i % 2]}/{name}' for i, name in enumerate(names)]
+    for name in names:
+        patch = tmp_path / name / 'workdir-patch'
+        (patch / 'out/observations').mkdir(parents=True)
+        (patch / 'patch-selection.json').write_text('{"status":"selected","selection":"erm"}')
+    settings = {name: {'gates': {'synthesis': 'release-synthesis'}} for name in names}
+    settings[names[0]]['gates']['warm'] = 'release-warm'
+    process = experiment.start(*names, paths=paths, env=env, settings=settings)
+    _await(lambda: len(_fixture_events(tmp_path)) >= runners, process=process)
+    campaign = _campaign(tmp_path)
+    state = json.loads((campaign / 'state.json').read_text())['subjects']
+    assert state[names[-1]][stage]['status'] == 'queued'
+    progress = [Path(state[name][stage]['progress_file']) for name in names[:-1]]
+
+    def phases():
+        return sorted(json.loads(path.read_text())['phase'] for path in progress if path.exists())
+
+    # Hold one runner before admission: synthesis can fill every slot without it.
+    _await(lambda: phases() == ['llm'] * capacity + ['llm:warm'] + ['wait_llm'] * (runners - capacity - 1),
+           process=process)
+    (tmp_path / 'release-warm').touch()
+    _await(lambda: phases() == ['llm'] * capacity + ['wait_llm'] * (runners - capacity), process=process)
+    views = [campaign]
+    if combined:
+        views.extend(_campaign(tmp_path / suite) for suite in suites)
+    for view in views:
+        manifest = json.loads((view / 'manifest.json').read_text())
+        assert (manifest['llm_jobs'], manifest['llm_slots']) == (runners, capacity)
+    status = experiment.command('status', str(campaign))
+    assert f'llm={capacity}, wait_llm={runners - capacity}' in status.stdout
+    (tmp_path / 'release-synthesis').touch()
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 0, stdout + stderr
+    assert all((tmp_path / name / 'workdir-patch/out/observations/llm').exists() for name in names)
+
+
 def test_experiment_combined_shared_budget_and_local_views(tmp_path, experiment, benchmark):
     # Exercise the actual parent recipes and both local views with overlapping names.
     other = 'arvo' if benchmark == 'loftix' else 'loftix'
@@ -1178,6 +1234,7 @@ def test_experiment_empty_input_never_launches_subjects(tmp_path, experiment):
 @pytest.mark.parametrize("option,variable", [
     ("--jobs", "BINRADAR_EXPERIMENT_JOBS"),
     ("--llm-jobs", "BINRADAR_EXPERIMENT_LLM_JOBS"),
+    ("--llm-slots", "BINRADAR_EXPERIMENT_LLM_SLOTS"),
 ])
 def test_experiment_invalid_job_limits_never_launch_subjects(
         tmp_path, experiment, limit, option, variable):
@@ -1241,22 +1298,30 @@ def test_experiment_interrupt_escalates_or_force_kills_stubborn_jobs(tmp_path, e
 def test_experiment_empty_env_defaults_and_varying_llm_jobs_share_slot_dir(tmp_path, experiment):
     env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="", BINRADAR_EXPERIMENT_LLM_JOBS="",
                BINRADAR_EXPERIMENT_LLM_SLOT_DIR="")
-    result = experiment("ready", paths=("w0", "p0", "p0/plan"), env=env, paired=True)
+    # Inspect the default namespace without taking a slot from a live campaign.
+    result = experiment("fixed", paths=("w-fixed",), env=env, paired=True)
     assert result.returncode == 0, result.stderr
-    assert not (tmp_path / "slot-0").exists() and not (tmp_path / "capacity").exists()
+    manifest = json.loads((_campaign(tmp_path) / 'manifest.json').read_text())
+    assert manifest['llm_slot_dir'] == f'/tmp/binradar-llm-slots-{os.getuid()}'
     shared = tmp_path / "shared-slots"
+    result = experiment("ready", paths=("w0", "p0", "p0/plan", "--llm-slot-dir", str(shared)), env=env, paired=True)
+    assert result.returncode == 0, result.stderr
+    assert (shared / 'slot-0').is_file() and not (tmp_path / 'slot-0').exists()
     for idx, llm_jobs in enumerate(("2", "4"), 1):
         env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="4", BINRADAR_EXPERIMENT_LLM_JOBS=llm_jobs,
-                   BINRADAR_EXPERIMENT_LLM_SLOT_DIR=str(shared))
+                   BINRADAR_EXPERIMENT_LLM_SLOTS=str(idx), BINRADAR_EXPERIMENT_LLM_SLOT_DIR=str(shared))
         result = experiment("ready", paths=(f"w{idx}", f"p{idx}", f"p{idx}/plan"), env=env, paired=True)
         assert result.returncode == 0, result.stderr
+        manifest = json.loads((_campaign(tmp_path) / 'manifest.json').read_text())
+        assert (manifest['llm_jobs'], manifest['llm_slots']) == (int(llm_jobs), idx)
     assert not (shared / "capacity").exists()
 
 
 def test_paired_experiment_only_limits_llm_synthesis_and_reports_waiters(tmp_path, experiment):
     names = tuple(f"project/pair {number}" for number in range(5))
     settings = {name: {"gates": {"post-patch-llm": "release-paired-llm"}} for name in names}
-    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="6", BINRADAR_EXPERIMENT_LLM_JOBS="3")
+    env = dict(os.environ, BINRADAR_EXPERIMENT_JOBS="6", BINRADAR_EXPERIMENT_LLM_JOBS="1",
+               BINRADAR_EXPERIMENT_LLM_SLOTS="3")
     process = experiment.start(*names, settings=settings, env=env, paired=True)
 
     def ready():
@@ -1270,7 +1335,7 @@ def test_paired_experiment_only_limits_llm_synthesis_and_reports_waiters(tmp_pat
     assert manifest["mode"] == "paired"
     assert manifest["stages"] == [*_CAMPAIGN_STAGES[:4], "post-patch-paired"]
     assert manifest["llm_slot_dir"] == str(tmp_path / "llm slots")
-    assert manifest["llm_jobs"] == 3
+    assert (manifest["llm_jobs"], manifest["llm_slots"]) == (1, 3)
     state = json.loads((campaign / "state.json").read_text())
 
     def phases():

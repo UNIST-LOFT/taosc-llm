@@ -226,11 +226,15 @@ Defaults: `workdir`,
 `WORKDIR-patch`, `PATCHDIR/out/observations`, relative to each subject. This
 streams each subject through init, concrete generation, selection and ERM
 preparation without waiting for slower subjects. Preparation releases independent
-`no-llm` and `llm` jobs. The campaign-wide limits are 50 active non-LLM jobs and
-3 LLM jobs, configurable with `BINRADAR_EXPERIMENT_JOBS` and
-`BINRADAR_EXPERIMENT_LLM_JOBS`. It authorizes provider calls. Failed subjects drop
-out at each handoff; any failure makes the overall exit nonzero. It does not run
-`paired` or FINAL. Read-only views work from either cohort or `benchmarks/`:
+`no-llm` and `llm` jobs. The campaign defaults to `--jobs 50` ordinary jobs,
+`--llm-jobs 10` independent LLM runners, and `--llm-slots 3` simultaneous LLM
+syntheses. Explicit flags override `BINRADAR_EXPERIMENT_JOBS`,
+`BINRADAR_EXPERIMENT_LLM_JOBS` and `BINRADAR_EXPERIMENT_LLM_SLOTS`, respectively.
+Resident startup, dataset preparation and warming can overlap other runners'
+syntheses. `WAIT_LLM` holds a runner and its resident but not a synthesis slot.
+To reproduce the old coupled limit N, pass `--llm-jobs N --llm-slots N`.
+The campaign authorizes provider calls. Failed subjects drop out at each handoff;
+any failure makes the overall exit nonzero. It does not run `paired` or FINAL. Read-only views work from either cohort or `benchmarks/`:
 
 - `just experiment-status [RUN]` prints one snapshot and exits. A `*` on PLAN
   marks explicit K=0 fallback; reasons are listed separately, not inside the table.
@@ -240,6 +244,24 @@ out at each handoff; any failure makes the overall exit nonzero. It does not run
   The detail area shows the selected subject's phase, fallback reason or failure.
   `q` or Ctrl-C restores the shell without stopping any jobs. Redirected watch
   output is plain text, not a full-screen display.
+- `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` serves the same snapshot at
+  `http://127.0.0.1:8080/` by default. `--bind 0.0.0.0` exposes the history and logs
+  on all IPv4 interfaces without authentication. **History** lists run IDs and
+  workdirs, including both cohorts when served from `benchmarks/`. Use search, filters and
+  elapsed sorting; click a stage for the last 100 lines (up to 64 KiB) of stdout
+  or stderr. Live updates stop on completion or owner loss. Ctrl-C stops only the
+  viewer. Python's standard library and bundled HTMX suffice; no CDN or build.
+  **Patches** reads the exact saved runner directories from that campaign, not
+  the newest numbered runs. **Hide Single** is the initial and Reset setting;
+  **All patch types** and **Single only** remain available. **Copy TSV** copies
+  the current filtered and sorted overview or the subject comparison for Google
+  Sheets. **Copy page TSV** copies only the displayed case page. Sort by either
+  arm's rates and counts. The table shows both predicates inline and
+  distinguishes checkpoints and rejected diagnostics. Open a subject for publication
+  and verification status, then **Inspect cases** for observations.
+  Independent arms are shown without deltas. Paired deltas require finished,
+  matching evidence and eligible candidates; displayed denominators can differ.
+  Single selections show native diagnostics, not ERM scores.
 - `just experiment-log SUBJECT [STAGE [RUN]]` follows stdout and stderr.
 
 `RUN` defaults to `latest` under `logs/experiment-taosc-llm/` and is resolved once.
@@ -247,14 +269,15 @@ Use `--from-stage` with a filtered `--exp-list` to retry affected subjects;
 reuse only compatible prerequisites and choose fresh output paths.
 
 Use `just experiment-taosc-llm-paired [WORKDIR [PATCHDIR [PLAN]]]` instead for one
-shared mutation resident per subject, with no-LLM followed by LLM. Up to 50
-subject-stage jobs run concurrently; only the LLM synthesis subprocess acquires
-a shared pool slot (default 3). Mutation, no-LLM, static preparation and warming
-remain outside that limit. `experiment-taosc-llm-paired-tmp` applies the same
+shared mutation resident per subject, with no-LLM followed by LLM. Pairs use
+`--jobs` for their entire lifetime, not `--llm-jobs`. Only the LLM synthesis
+subprocess acquires a shared pool slot (`--llm-slots`, default 3). Mutation,
+no-LLM, static preparation and warming remain outside that limit. `experiment-taosc-llm-paired-tmp` applies the same
 temporary QASAN overlay as `experiment-taosc-llm-tmp`. These authorize provider
 calls and require fresh paths. Waiting pairs retain resident memory and an outer
-job slot; the monitor shows `WAIT_LLM`. All new campaign LLM jobs share the local
-pool. Other clients and hosts are not covered. After a failure start a fresh
+job slot; the monitor shows `WAIT_LLM`. Use the same `--llm-slot-dir` and
+`--llm-slots` across simultaneous campaigns for a consistent shared cap. Other
+clients and hosts are not covered. After a failure start a fresh
 pair; do not splice results from different residents.
 
 For existing selections, use the separate batch stages instead. Skip `plan`
@@ -463,6 +486,19 @@ SESSION=/absolute/path/to/run/trials/1/turn-1.pi.jsonl
 ---
 
 ## Result collection
+
+For the web dashboard, `taosc_llm.collect_results.collect_report(spec, cases=False)`
+adds `target_normal` counts, saved ERM location/format, source dependencies and
+optional lightweight `case_rows` to the Python result. CLI fields are unchanged.
+For all, system or function cases, **Target removed** divides `target_fixed` by
+`target_baselines` (including unobserved outcomes in the denominator). **Target →
+normal** uses the same denominator but counts only normal candidate outcomes.
+**Branch match** is the share of `branch_comparable` actual vectors with no
+regression; equality does not imply normal termination or semantic equivalence.
+**Known outcomes** is `candidate_known / candidate_total`: normal, target-crash
+and other-crash outcomes count as known. Unknowns (e.g. timeouts) count only in
+the denominator. This measures coverage, not success. Missing scores and zero
+denominators show `N/A`.
 
 `taosc-llm-collect-results` (`python -m taosc_llm.collect_results`) aggregates
 saved runs without loading datasets, running targets, or needing credentials:

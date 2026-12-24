@@ -71,7 +71,14 @@ def _decode(raw: bytes, source: Path) -> dict:
     return value
 
 
-def _read_json(path: Path) -> dict:
+def _consult(path: Path, dependencies: list[Path] | None) -> Path:
+    if dependencies is not None:
+        dependencies.append(path)
+    return path
+
+
+def _read_json(path: Path, dependencies: list[Path] | None = None) -> dict:
+    _consult(path, dependencies)
     return _decode(path.read_bytes(), path)
 
 
@@ -162,7 +169,7 @@ def _compact(record: dict) -> dict:
     return result
 
 
-def _payload_path(root: Path, reference: dict) -> Path:
+def _payload_path(root: Path, reference: dict, dependencies: list[Path] | None = None) -> Path:
     if not isinstance(reference, dict):
         raise ValueError("invalid journal payload reference")
     name, digest = reference.get("path"), reference.get("sha256")
@@ -174,15 +181,16 @@ def _payload_path(root: Path, reference: dict) -> Path:
     match = _PAYLOAD.fullmatch(name) if isinstance(name, str) else None
     if not match or match[1] != digest:
         raise ValueError("invalid journal payload path or checksum")
-    path = root / name
+    path = _consult(root / name, dependencies)
     if (root.is_symlink() or (root / "payloads").is_symlink() or path.is_symlink()
             or not stat.S_ISREG(path.stat().st_mode)):
         raise ValueError(f"unsafe journal payload: {path}")
     return path
 
 
-def _load_payload(root: Path, reference: dict) -> tuple[dict, Path]:
-    path = _payload_path(root, reference)
+def _load_payload(root: Path, reference: dict,
+                  dependencies: list[Path] | None = None) -> tuple[dict, Path]:
+    path = _payload_path(root, reference, dependencies)
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != reference["sha256"]:
         raise ValueError(f"journal payload checksum mismatch: {path}")
@@ -200,14 +208,15 @@ def _result_reference(root: Path, result_path: Path) -> dict:
     return {"path": relative, "sha256": match[1]}
 
 
-def _journal_result(root: Path) -> tuple[dict, Path]:
+def _journal_result(root: Path, dependencies: list[Path] | None = None) -> tuple[dict, Path]:
     """Find the last saved result event without opening a live Journal."""
-    segments = root / "segments"
+    segments = _consult(root / "segments", dependencies)
     if segments.is_symlink():
         raise ValueError("unsafe journal segments directory")
     paths = sorted((p for p in segments.iterdir()
                     if re.fullmatch(r"[0-9]{8}\.jsonl", p.name)), reverse=True)
     for path in paths:
+        _consult(path, dependencies)
         selected = None
         if path.is_symlink():
             raise ValueError(f"unsafe journal segment: {path}")
@@ -226,7 +235,7 @@ def _journal_result(root: Path) -> tuple[dict, Path]:
                     raise ValueError(f"malformed journal result event: {path}")
                 selected = data["result"]
         if selected is not None:
-            return _load_payload(root, selected)
+            return _load_payload(root, selected, dependencies)
     raise ValueError(f"no saved final result in journal: {root}")
 
 
@@ -280,19 +289,21 @@ def _apply_metadata(row: dict, summary: dict) -> None:
         row["legacy_quality"] = quality.get("status") if isinstance(quality, dict) else quality
 
 
-def _collect_selected(row: dict, summary: dict, result_root: Path) -> None:
+def _collect_selected(row: dict, summary: dict, result_root: Path, *,
+                      report: bool = False, cases: bool = False,
+                      dependencies: list[Path] | None = None) -> None:
     _apply_metadata(row, summary)
     evaluation = None
     source = None
     if row["mode"] == "no-llm":
         if summary.get("result_record") is not None:
             path = _path(summary["result_record"], result_root)
-            summary, _ = _load_payload(result_root, _result_reference(result_root, path))
+            summary, _ = _load_payload(result_root, _result_reference(result_root, path), dependencies)
             if summary.get("engine") != "taosc-llm-no-llm":
                 raise ValueError("result_record does not identify a no-LLM result")
             _apply_metadata(row, summary)
         if row["predicate"] is not None:
-            evaluation, source = _load_payload(result_root, summary.get("evaluation"))
+            evaluation, source = _load_payload(result_root, summary.get("evaluation"), dependencies)
     elif row["mode"] == "llm":
         selected = summary.get("selected_round")
         if selected is not None:
@@ -302,7 +313,7 @@ def _collect_selected(row: dict, summary: dict, result_root: Path) -> None:
             source = result_root / "run.json"
             if evaluation is None:
                 source = result_root / "candidates" / str(selected) / "evaluation.json"
-                evaluation = _read_json(source)
+                evaluation = _read_json(source, dependencies)
             predicate = evaluation.get("predicate")
             if not isinstance(predicate, str) or not predicate:
                 raise ValueError("selected candidate evaluation has no predicate")
@@ -343,19 +354,22 @@ def _collect_selected(row: dict, summary: dict, result_root: Path) -> None:
     candidate_present = (row['predicate'] is not None
                          and admission['status'] == 'eligible'
                          and summary.get('status') not in ('no_candidate', 'reject_predicate_trap'))
-    row.update(collect_metrics(evaluation, candidate_present=candidate_present))
+    row.update(collect_metrics(evaluation, candidate_present=candidate_present,
+                               report=report, cases=cases))
     if evaluation is not None and row["legacy_quality"] is None:
         quality = evaluation.get("quality")
         if isinstance(quality, dict):
             row["legacy_quality"] = quality.get("status")
 
 
-def _selected_reference(root: Path, reference: dict) -> Path:
+def _selected_reference(root: Path, reference: dict,
+                        dependencies: list[Path] | None = None) -> Path:
     if not isinstance(reference, dict) or not isinstance(reference.get("path"), str):
         raise ValueError("selected artifact requires a relative path and checksum")
     relative = Path(reference["path"])
     if relative.is_absolute() or not relative.parts or any(part in (".", "..") for part in relative.parts):
         raise ValueError("unsafe selected artifact path")
+    _consult(root / relative, dependencies)
     path = root
     for part in relative.parts:
         path = path / part
@@ -370,7 +384,8 @@ def _selected_reference(root: Path, reference: dict) -> Path:
     return path
 
 
-def _collect_single(row: dict, record: dict, workdir: Path) -> None:
+def _collect_single(row: dict, record: dict, workdir: Path,
+                    dependencies: list[Path] | None = None) -> None:
     selection = record.get("patch_selection", record)
     publication = selection.get("publication")
     # Read-only historical reporting is not admission to resume or execute a selection.
@@ -396,18 +411,20 @@ def _collect_single(row: dict, record: dict, workdir: Path) -> None:
                final_observed=verification.get("final_observed", False))
     # This is a fixed artifact, not a cached predicate with invented captures.
     row.update(collect_metrics(None, candidate_present=True))
-    _selected_reference(workdir, artifact)
-    evaluation = _selected_reference(workdir, selection.get("evaluation"))
+    _selected_reference(workdir, artifact, dependencies)
+    evaluation = _selected_reference(workdir, selection.get("evaluation"), dependencies)
     row["evaluation_source"] = str(evaluation)
 
 
-def collect_run(spec: RunSpec) -> dict:
-    """Reduce one selected evaluation to scalars; failures cannot erase other rows."""
+def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) -> dict:
     row = dict.fromkeys(COLUMNS)
     row.update(subject=spec.subject, run=spec.directory.name,
                run_directory=str(spec.directory), mode="unknown", lifecycle="unknown",
                collection_status="collected", collection_error=None)
-    row.update(collect_metrics(None, candidate_present=False))
+    row.update(collect_metrics(None, candidate_present=False, report=report))
+    dependencies = [] if report else None
+    if report:
+        row['dependencies'] = ()
     if spec.problem is not None:
         row["collection_status"] = spec.problem
         if spec.problem == "unsupported":
@@ -416,19 +433,23 @@ def collect_run(spec: RunSpec) -> dict:
         else:
             row["collection_error"] = spec.detail
         return row
+    root = spec.directory
+    record_path = root / "run.json"
     try:
-        root = spec.directory
-        record_path = root / "run.json"
         if record_path.is_file():
             record = _read_json(record_path)
             runner = record.get("engine") == "taosc-llm-run"
             row.update(mode=_mode(record), lifecycle=record.get("status", "unknown"),
                        exit_code=record.get("exit_code"), run_error=record.get("error"))
             _apply_metadata(row, record)
-            if isinstance(record.get("patch_selection"), dict) and record["patch_selection"].get("selection") == "single":
-                _collect_single(row, record, _path(record.get("selection_workdir"), root))
+            selection = record.get("patch_selection")
+            if isinstance(selection, dict) and selection.get("selection") == "single":
+                _collect_single(row, record, _path(record.get("selection_workdir"), root), dependencies)
                 return row
             if runner:
+                if report and isinstance(selection, dict) and selection.get('selection') == 'erm':
+                    for key in ('patch_format', 'patch_location', 'patch_destination'):
+                        row[key] = selection.get(key)
                 result_root = _path(record["result_directory"], root) if record.get("result_directory") else root / "result"
                 summary = record.get("synthesis")
                 if summary is not None and not isinstance(summary, dict):
@@ -440,12 +461,12 @@ def collect_run(spec: RunSpec) -> dict:
                     pass
                 elif row["mode"] == "no-llm" and summary is not None and summary.get("result_record"):
                     pass
-                elif (result_root / "run.json").is_file():
-                    summary = _compact(_read_json(result_root / "run.json"))
+                elif _consult(result_root / "run.json", dependencies).is_file():
+                    summary = _compact(_read_json(result_root / "run.json", dependencies))
                 elif record.get("synthesis_result"):
-                    summary = _compact(_read_json(_path(record["synthesis_result"], root)))
-                elif (result_root / "segments").is_dir():
-                    summary, _ = _journal_result(result_root)
+                    summary = _compact(_read_json(_path(record["synthesis_result"], root), dependencies))
+                elif _consult(result_root / "segments", dependencies).is_dir():
+                    summary, _ = _journal_result(result_root, dependencies)
                 elif summary is None:
                     # Generation/dataset/warm stops and operational failures can have
                     # no synthesis at all. A completed synthesis requires its
@@ -476,21 +497,21 @@ def collect_run(spec: RunSpec) -> dict:
                 elif status in ("prepared", "refining"):
                     row["lifecycle"] = "running"
                 del record
-        elif (root / "patch-selection.json").is_file():
-            selected = _read_json(root / "patch-selection.json")
+        elif _consult(root / "patch-selection.json", dependencies).is_file():
+            selected = _read_json(root / "patch-selection.json", dependencies)
             row.update(mode="single", lifecycle="selected", verified=False,
                        binradar_verification="not_run")
-            _collect_single(row, selected, root)
+            _collect_single(row, selected, root, dependencies)
             return row
-        elif (root / "segments").is_dir():
-            summary, _ = _journal_result(root)
+        elif _consult(root / "segments", dependencies).is_dir():
+            summary, _ = _journal_result(root, dependencies)
             result_root = root
             row.update(mode="no-llm", lifecycle="recorded")
-        elif (root / "result" / "run.json").is_file():
+        elif _consult(root / "result" / "run.json", dependencies).is_file():
             # Preserve a recoverable candidate but report the missing runner
             # lifecycle instead of inventing a completed experiment.
             result_root = root / "result"
-            summary = _compact(_read_json(result_root / "run.json"))
+            summary = _compact(_read_json(result_root / "run.json", dependencies))
             row["mode"] = _mode(summary)
             row["collection_status"] = "collection_error"
             row["collection_error"] = f"runner record not found: {record_path}"
@@ -500,14 +521,37 @@ def collect_run(spec: RunSpec) -> dict:
             row["mode"] = _mode(summary)
         if row["mode"] == "unknown":
             raise ValueError("unrecognized saved synthesis layout or mode")
-        _collect_selected(row, summary, result_root)
+        _collect_selected(row, summary, result_root, report=report, cases=cases,
+                          dependencies=dependencies)
     except Exception as error:
         row.update(collection_status="collection_error",
                    collection_error=f"{type(error).__name__}: {error}")
         row.update(collect_metrics(None, candidate_present=(row["predicate"] is not None
                                                           or row["selected_round"] is not None
-                                                          or row["artifact_kind"] == "single-patch")))
+                                                          or row["artifact_kind"] == "single-patch"),
+                                   report=report))
+    finally:
+        if report:
+            row['dependencies'] = tuple(dict.fromkeys(dependencies))
+            if row['collection_status'] != 'collected':
+                row['case_rows'] = []
     return row
+
+
+def collect_run(spec: RunSpec) -> dict:
+    """Reduce one selected evaluation to scalars; failures cannot erase other rows."""
+    return _collect_run(spec)
+
+
+def collect_report(spec: RunSpec, *, cases: bool = False) -> dict:
+    """Project saved evidence for Python consumers without changing collector output.
+
+    Dependencies exclude this run's ``run.json`` and include consulted missing
+    sources. Single artifacts retain their existing null predicate metrics.
+    Case rows contain saved diagnostic outcomes, including rejected candidates;
+    unauthenticated branch comparisons are always unavailable.
+    """
+    return _collect_run(spec, report=True, cases=cases)
 
 
 def collect_all(specs: list[RunSpec], jobs: int = 1) -> list[dict]:
