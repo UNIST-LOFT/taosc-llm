@@ -1,8 +1,17 @@
 """Saved campaign diagnostics only; no providers, subjects, or tail processes."""
 
+import fcntl
 import importlib.util
 import json
 import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
 from pathlib import Path
 
 import pytest
@@ -190,11 +199,63 @@ def test_plan_fallback_annotation_preserves_job_and_completion_status(tmp_path, 
     before = (root / "state.json").read_bytes()
     assert monitor.display(str(root), INDEPENDENT) == 0
     output = capsys.readouterr().out
-    assert f"{status.upper()} [K0 FALLBACK: window_overflow]" in row(output)
+    assert f"{status.upper()}*" in row(output)
+    assert "window_overflow" not in row(output)
+    assert "K0 FALLBACK (*):\n  project/subject: window_overflow" in output
     assert f"post-patch-plan: {status}=1" in output
     assert f"completed {int(status == 'ok')}/1" in output
     assert f"failed {int(status == 'failed')}/1" in output
     assert (root / "state.json").read_bytes() == before
+
+
+def test_narrow_status_preserves_last_stage_and_separates_fallback(tmp_path):
+    subject = "arvo/libdwarf/oss-fuzz-42525052"
+    root, manifest, state = make_campaign(tmp_path, subjects=(subject,), stages=INDEPENDENT)
+    save(root / "post-patch-plan/arvo_libdwarf_oss-fuzz-42525052", {
+        "observation_plan": {"analysis_status": "native_reference_unavailable", "k0_fallback": True},
+    })
+    state["subjects"][subject][INDEPENDENT[-1]]["progress_file"] = str(progress(root / "phase", "wait_llm"))
+    frame = monitor._snapshot(root, manifest, state, INDEPENDENT, {})
+    for width in (60, 80, 120):
+        text = monitor._text(frame, width)
+        header, rule, line = text.split("\n\n")[1].splitlines()[:3]
+        assert max(map(len, (header, rule, line))) <= width
+        assert "25052" in line and "OK*" in line and "W:" in line
+        assert "native_reference_unavailable" not in line
+        assert f"{subject}: native_reference_unavailable" in text
+
+
+def test_watch_selection_follows_subject_across_resort_and_filters(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(_SPEC.origin).parent))
+    import experiment_watch as watch
+
+    subjects = ("arvo/same", "loftix/same", "arvo/third")
+    root, manifest, state = make_campaign(tmp_path, subjects=subjects)
+    save(root / "post-patch-plan/loftix_same", {
+        "observation_plan": {"k0_fallback": True, "analysis_status": "native_reference_unavailable"},
+    })
+    view = watch._View()
+    fallbacks = {}
+    frame = monitor._snapshot(root, manifest, state, PAIRED, fallbacks)
+    view.update(frame)
+    view.key("j", frame, 2)
+    state["subjects"]["loftix/same"][PAIRED[-1]] = {"status": "failed", "exit": 2}
+    frame = monitor._snapshot(root, manifest, state, PAIRED, fallbacks)
+    view.update(frame)
+    assert view.index == 2 and view.rows[view.index].subject == "loftix/same"
+    for key in ("b", "f"):
+        view.key(key, frame, 2)
+        assert [r.subject for r in view.rows] == ["loftix/same"]
+        assert view.rows[0].failures == ["post-patch-paired: exit=2"]
+    view.key("r", frame, 2)
+    assert [r.subject for r in view.rows] == ["arvo/same", "arvo/third"]
+    for key in "/THIRD\n":
+        view.key(key, frame, 2)
+    assert [r.subject for r in view.rows] == ["arvo/third"]
+    view.key("f", frame, 2)
+    assert not view.rows
+    view.key("a", frame, 2)
+    assert {r.subject for r in view.rows} == set(subjects)
 
 
 @pytest.mark.parametrize("plan,status", [
@@ -297,6 +358,50 @@ def test_log_pins_latest_and_stage_symlink_and_keeps_missing_stderr(tmp_path, mo
     monkeypatch.setattr(monitor.subprocess, "call", tail)
     assert monitor.log("project/subject", PAIRED[-1], str(latest), INDEPENDENT) == 0
     assert commands[0][5:] == [str(first / "project_subject"), str(first / "project_subject.err")]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_interactive_watch_restores_terminal_and_preserves_running_campaign(tmp_path, interrupt):
+    root, _, _ = make_campaign(tmp_path)
+    save(root / "post-patch-plan/project_subject", {
+        "observation_plan": {"k0_fallback": True, "analysis_status": "native_reference_unavailable"},
+    })
+    before = (root / "state.json").read_bytes()
+    master, slave = pty.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 16, 80, 0, 0))
+        original = termios.tcgetattr(slave)
+        command = [sys.executable, str(Path(_SPEC.origin).with_name("experiment.py")), "watch", str(root)]
+        with subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                              env=dict(os.environ, TERM="xterm-256color")) as process:
+            try:
+                output = bytearray()
+                deadline = time.monotonic() + 5
+
+                def expect(text):
+                    while text not in output:
+                        remaining = deadline - time.monotonic()
+                        assert remaining > 0 and select.select([master], [], [], remaining)[0], output
+                        output.extend(os.read(master, 65536))
+
+                expect(b"native_reference_unavailable")
+                assert b"\x1b[?1049h" in output and b"OK*" in output
+                os.write(master, b" ")
+                expect(b"PAUSED")
+                if interrupt:
+                    process.send_signal(signal.SIGINT)
+                else:
+                    os.write(master, b"q")
+                expect(b"\x1b[?1049l")
+                assert process.wait(timeout=3) == 0
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        assert termios.tcgetattr(slave) == original
+        assert (root / "state.json").read_bytes() == before
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def test_ctrl_c_watch_and_log_return_cleanly(tmp_path, monkeypatch):

@@ -583,7 +583,7 @@ def experiment(tmp_path, monkeypatch, benchmark):
     (tmp_path / benchmark).mkdir()
     (tmp_path / "scripts").mkdir()
     _copy_batch_justfile(benchmark, tmp_path / benchmark / "Justfile")
-    for name in ("experiment.py", "experiment_monitor.py"):
+    for name in ("experiment.py", "experiment_monitor.py", "experiment_watch.py"):
         shutil.copyfile(_ROOT / "benchmarks/scripts" / name, tmp_path / "scripts" / name)
     worker = tmp_path / "fixture-subject.py"
     worker.write_text(_EXPERIMENT_SUBJECT)

@@ -1,8 +1,8 @@
 # taosc-llm
 
 Prepared-evidence ERM predicate synthesizer (`ERM generic` and `ERM CWE-805`)
-built on top of **BinRadar >= 0.4.0**. It supports three synthesis modes on the
-same cached runtime (`BRCH v3`):
+built on top of **BinRadar >= 0.5.1**. It supports three synthesis modes on the
+same cached runtime (BRCH v4 writes; v3 and v4 reads):
 
 - **`no-llm`** *(default)* — deterministic host-side search (no LLM, no REA/Ghidra required)
 - **`llm`** — iterative refinement via an isolated Pi SDK 1.4.0 session with 7 restricted read/evaluate tools
@@ -183,8 +183,8 @@ after dataset preparation and warming, outside the synthesis/provider timeout,
 and retains its live resident. Slot ownership spans the whole synthesis child,
 including local tool work and review, and its supervised descendant cleanup.
 `--progress-file FILE` publishes host-only diagnostic phases, including
-`wait_llm`; it neither changes the frozen pair nor certifies completion. See the
-[provider scheduling boundary](../../agent-docs/taosc-llm/PROVIDER_AND_PI.md#scheduling-and-settlement).
+`wait_llm`; it neither changes the frozen pair nor certifies completion. Slots limit
+local workers, not remote requests still in flight after a timeout.
 
 The coordinator's `run.json` records shared stages and `arms`. Numbered runs use
 `PREFIX-NNNNN`, `PREFIX-no-llm-NNNNN` and `PREFIX-llm-NNNNN` under `out/`;
@@ -209,7 +209,8 @@ just post-patch paired "$w"
 
 For a **fresh** `exp.list` campaign from `benchmarks/loftix/` or `benchmarks/arvo/`,
 use `just experiment-taosc-llm [WORKDIR [PATCHDIR [PLAN]]]`. Run the same command
-from `benchmarks/` for [both cohorts with one job budget](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#combined-loftix-and-arvo-campaign).
+from `benchmarks/` to interleave both cohorts under one shared job budget.
+In that mode, prefix subjects in `--exp-list` with `loftix/` or `arvo/`.
 Defaults: `workdir`,
 `WORKDIR-patch`, `PATCHDIR/out/observations`, relative to each subject. This
 streams each subject through init, concrete generation, selection and ERM
@@ -218,9 +219,21 @@ preparation without waiting for slower subjects. Preparation releases independen
 3 LLM jobs, configurable with `BINRADAR_EXPERIMENT_JOBS` and
 `BINRADAR_EXPERIMENT_LLM_JOBS`. It authorizes provider calls. Failed subjects drop
 out at each handoff; any failure makes the overall exit nonzero. It does not run
-`paired` or FINAL. `just experiment-status`, `just experiment-watch` and
-`just experiment-log SUBJECT [STAGE [RUN]]` provide read-only progress and logs.
-See the [campaign log and recovery contract](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#campaign-progress-and-logs).
+`paired` or FINAL. Read-only views work from either cohort or `benchmarks/`:
+
+- `just experiment-status [RUN]` prints one snapshot and exits. A `*` on PLAN
+  marks explicit K=0 fallback; reasons are listed separately, not inside the table.
+- `just experiment-watch [RUN]` follows the same run every second until it ends.
+  In a terminal use arrows or `j`/`k`, PgUp/PgDn and Home/End to select a subject.
+  Use `r` running, `f` failed, `b` fallback, `/` search, `a` reset, Space pause.
+  The detail area shows the selected subject's phase, fallback reason or failure.
+  `q` or Ctrl-C restores the shell without stopping any jobs. Redirected watch
+  output is plain text, not a full-screen display.
+- `just experiment-log SUBJECT [STAGE [RUN]]` follows stdout and stderr.
+
+`RUN` defaults to `latest` under `logs/experiment-taosc-llm/` and is resolved once.
+Use `--from-stage` with a filtered `--exp-list` to retry affected subjects;
+reuse only compatible prerequisites and choose fresh output paths.
 
 Use `just experiment-taosc-llm-paired [WORKDIR [PATCHDIR [PLAN]]]` instead for one
 shared mutation resident per subject, with no-LLM followed by LLM. Up to 50
@@ -230,8 +243,8 @@ remain outside that limit. `experiment-taosc-llm-paired-tmp` applies the same
 temporary QASAN overlay as `experiment-taosc-llm-tmp`. These authorize provider
 calls and require fresh paths. Waiting pairs retain resident memory and an outer
 job slot; the monitor shows `WAIT_LLM`. All new campaign LLM jobs share the local
-pool, not account traffic from other clients/hosts. See the [paired campaign
-limits and recovery](../../agent-docs/info/EXPERIMENT_SCRIPTS.md#fresh-paired-loftix-experiment).
+pool. Other clients and hosts are not covered. After a failure start a fresh
+pair; do not splice results from different residents.
 
 For existing selections, use the separate batch stages instead. Skip `plan`
 when reusing a completed preparation. From `benchmarks/loftix/` across `exp.list`:
@@ -390,9 +403,8 @@ Pi automatically compacts long context through tool-free summaries using the sam
 configured provider (`TAOSC_LLM_COMPACTION_THRESHOLD` optionally sets an explicit
 token trigger below `TAOSC_LLM_CONTEXT_WINDOW`; otherwise Pi's 16,384-token reserve
 applies). Summary requests consume the active phase's request/token/time
-budgets; original tool results remain in private native session logs. See the
-[compaction limits and recovery contract](../../agent-docs/taosc-llm/PROVIDER_AND_PI.md#automatic-context-compaction).
-No feedback payload/evidence is removed from host storage.
+budgets. Compaction shortens model context without deleting original tool
+results or feedback from private host logs.
 
 `--session-feedback` asks for one short, tool-free critique (250 words/four bullets)
 after the verdict is frozen. Its separate accounting includes up to two preparation
