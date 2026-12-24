@@ -1087,10 +1087,18 @@ class SearchEngine:
         if (saved is None or not score.covered or score.target_failures or score.regressions
                 or draft is not None and draft["attempt"] is not None):
             return None
+        if score.complete(self.population):
+            return None
+        # Further candidate evaluations cannot resolve baseline gaps.
+        admitted_solved = (self.population.crashes <= score.covered and not score.ignored
+                           and score.known_normals == self.population.normals)
+        if admitted_solved:
+            return "partial-evidence-stalled" if self.limits.partial_stall_evaluations > 0 else None
+
         age = len(self.state["processed_evaluations"]) - saved["selected_at"]
         partial = 0 < self.limits.partial_stall_evaluations <= age
         objective = 0 < self.limits.objective_stall_evaluations <= age
-        if not (partial or objective) or score.complete(self.population):
+        if not (partial or objective):
             return None
 
         # Zero targets and regressions cannot improve on any shared subset in

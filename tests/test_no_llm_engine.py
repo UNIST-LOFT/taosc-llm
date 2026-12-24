@@ -1489,6 +1489,30 @@ def test_incomplete_coverage_never_becomes_minimum_or_permanent_exclusion(tmp_pa
         assert not engine._observed_goals_met()
 
 
+@pytest.mark.parametrize("patience,budget,termination,spent", [
+    (32, 3, "partial-evidence-stalled", 2),
+    (0, 3, "evaluation-budget-reached", 3),
+    (32, 2, "evaluation-budget-reached", 2),
+])
+def test_only_baseline_gaps_remain_after_clean_repair(tmp_path, finite_grammar, patience, budget, termination, spent):
+    finite_grammar("rax * rax >= 4", "rax < 0", "rax > 0")
+    limits = SearchLimits(max_evaluations=budget, partial_stall_evaluations=patience, max_factors=1)
+    with Journal(tmp_path / "gap", limits.to_dict()) as journal:
+        backend = FiniteExecution(journal, limits)
+        baseline = backend.baseline()
+        baseline["cases"][2]["report"]["neutral_baseline"].update(outcome="unknown", reason="oracle-unavailable")
+        backend.baseline_ref = journal.store(baseline)
+        result = SearchEngine(backend).run()
+        assert result["termination"] == termination
+        assert backend.evaluations == spent
+        score = result["score"]
+        assert score["coverage"] == "partial"
+        assert score["domains"]["system"]["baseline_gaps"] == 1
+        assert score["covered"] == ["system:0", "system:4"]
+        assert score["known_normals"] == ["system:1", "system:3"]
+        assert not score["target_failures"] and not score["branch_regressions"] and not score["ignored"]
+
+
 class PartialExecution(PartitionExecution):
     cases = (((2,), "target_crash", True), ((0,), "normal", True), ((100,), "target_crash", True))
 

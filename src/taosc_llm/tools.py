@@ -511,7 +511,7 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 from .evaluation import evaluate_dataset
                 candidate = _candidate(dataset, args["predicate"],
                                        observation_count=dataset.observation_binding()["count"])
-                repeated = name == 'test_candidate' and candidate.expression in context._results.host_predicates
+                host_evaluated = candidate.expression in context._results.host_predicates
                 encoded = []
                 evaluation = evaluate_dataset(dataset, candidate.expression, workers=context.workers, _encoded=encoded.append,
                     execute=name == "test_candidate", cache_dir=context.cache_dir or context.run_dir / "cache",
@@ -520,7 +520,9 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 if operation_check is not None:
                     operation_check()
                 result = _result(dataset, evaluation, check=operation_check)
-                if repeated:
+                if host_evaluated and name == 'evaluate_predicate':
+                    result['host_evaluated'] = True
+                elif host_evaluated:
                     result['warning'] = ('This predicate was already evaluated. Use get_candidate_result with its '
                                          'result_id for unchanged incumbents. This call followed host execution policy: '
                                          'only authenticated full-vector-equivalent concrete captures are reused; '

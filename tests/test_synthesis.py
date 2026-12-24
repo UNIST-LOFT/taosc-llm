@@ -632,6 +632,98 @@ def quality_round(*, repaired=(), normals=(), branches=(), misses=(), missing=()
             "evaluation": {"cases": rows, "quality": summarize_quality(row["report"] for row in rows)}}
 
 
+@pytest.mark.parametrize('ending', ['resource_limit', 'cancelled', 'abstained'])
+def test_best_host_checkpoint_survives_before_first_final_proposal(tmp_path, monkeypatch, ending):
+    context = prepare_context(make_dataset(tmp_path / 'dataset'), run_dir=tmp_path / 'run')
+    provider = ProviderConfig(api_key='offline-only', base_url='https://example.invalid/v1', model='offline')
+    monkeypatch.setattr(synthesis, 'adapter_command', lambda _: ['not-executed'])
+    path = context.run_dir / 'checkpoint.json'
+    best = quality_round(repaired=('t1',), misses=('t2',), normals=('n1',))['evaluation']
+    best.update(evaluation_mode='host', predicate='rax <= 0')
+
+    async def model(current, *args):
+        def retain(expression, mode='host', **facets):
+            report = quality_round(**facets)['evaluation']
+            report.update(evaluation_mode=mode, predicate=expression)
+            return current._results.retain(current, report)
+
+        retain('0', mode='offline', repaired=('t1', 't2'), normals=('n1',))
+        retain('1', missing=('t1', 't2', 'n1'))
+        retain('rax / rbx', repaired=('t1',), traps=('t2',), normals=('n1',))
+        assert not path.exists()
+        retain('rax < 0', misses=('t1', 't2'), normals=('n1',))
+        handle = current._results.retain(current, best)
+        saved = path.read_bytes()
+        assert json.loads(saved)['result_id'] == current._results.checksum(handle)
+        # Ties, evidence loss, a worse target count and known traps cannot replace it.
+        retain('rax < 1', repaired=('t1',), misses=('t2',), normals=('n1',))
+        retain('rax < 2', repaired=('t1',), missing=('t2', 'n1'))
+        retain('rax < 3', misses=('t1', 't2'), normals=('n1',))
+        retain('rax / rcx', repaired=('t1', 't2'), traps=('n1',))
+        assert path.read_bytes() == saved
+        if ending == 'resource_limit':
+            raise RuntimeError('Pi operation failed: resource_limit')
+        if ending == 'cancelled':
+            raise asyncio.CancelledError()
+        return terminal(current, proposal(current, decision='abstain', predicate=None), [])
+
+    monkeypatch.setattr(synthesis, '_model_round', model)
+    if ending == 'abstained':
+        result = asyncio.run(synthesis.synthesize_context(context, provider))
+        assert result['status'] == 'abstained'
+    else:
+        error = RuntimeError if ending == 'resource_limit' else asyncio.CancelledError
+        with pytest.raises(error):
+            asyncio.run(synthesis.synthesize_context(context, provider))
+    saved = json.loads(path.read_bytes())
+    run = json.loads((context.run_dir / 'run.json').read_bytes())
+    assert saved['predicate'] == 'rax <= 0' and saved['evaluation'] == best
+    assert saved['objective']['candidate_target_crashes'] == 1
+    assert saved['admission']['status'] == 'eligible'
+    assert saved['verified'] is False and saved['binradar_verification'] == 'not_run'
+    assert saved['publication_status'] == 'not_published'
+    assert run['checkpoint']['result_id'] == saved['result_id']
+    assert run['checkpoint']['path'] == 'checkpoint.json'
+    assert 'candidate' not in run and 'selected_round' not in run
+    assert not (context.run_dir / 'candidate.json').exists()
+    assert run['status'] == {'resource_limit': 'infrastructure_error',
+                             'cancelled': 'cancelled', 'abstained': 'abstained'}[ending]
+
+
+def test_checkpoint_storage_failure_keeps_previous_best_and_aborts(tmp_path, monkeypatch):
+    context = prepare_context(make_dataset(tmp_path / 'dataset'), run_dir=tmp_path / 'run')
+    provider = ProviderConfig(api_key='offline-only', base_url='https://example.invalid/v1', model='offline')
+    monkeypatch.setattr(synthesis, 'adapter_command', lambda _: ['not-executed'])
+    write = synthesis._write_private
+    fail_checkpoint = False
+
+    def write_private(path, *parts):
+        if fail_checkpoint and path.name == 'checkpoint.json':
+            raise OSError('fixture storage full')
+        return write(path, *parts)
+
+    async def model(current, *args):
+        nonlocal fail_checkpoint
+        previous = quality_round(misses=('target',), normals=('normal',))['evaluation']
+        previous.update(evaluation_mode='host', predicate='rax < 0')
+        current._results.retain(current, previous)
+        fail_checkpoint = True
+        improved = quality_round(repaired=('target',), normals=('normal',))['evaluation']
+        improved.update(evaluation_mode='host', predicate='rax <= 0')
+        current._results.retain(current, improved)
+        pytest.fail('checkpoint persistence failure must abort the synthesis attempt')
+
+    monkeypatch.setattr(synthesis, '_write_private', write_private)
+    monkeypatch.setattr(synthesis, '_model_round', model)
+    with pytest.raises(RuntimeError, match='persist evaluated candidate checkpoint'):
+        asyncio.run(synthesis.synthesize_context(context, provider))
+    saved = json.loads((context.run_dir / 'checkpoint.json').read_bytes())
+    run = json.loads((context.run_dir / 'run.json').read_bytes())
+    assert saved['predicate'] == run['checkpoint']['predicate'] == 'rax < 0'
+    assert run['status'] == 'infrastructure_error' and run['error_type'] == 'RuntimeError'
+    assert 'candidate' not in run
+
+
 def compare_rounds(previous, candidate):
     return synthesis.compare_selection(synthesis.selection_case_sets(previous['evaluation']),
                                        synthesis.selection_case_sets(candidate['evaluation']))

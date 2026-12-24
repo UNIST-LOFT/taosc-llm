@@ -22,6 +22,8 @@ Clause = tuple[str, ...]
 _FORMATS = ("ERM generic", "ERM CWE-805")
 _CWE_LITERAL_THRESHOLD = re.compile(r" (?:==|!=|<=?|>=?) [0-9]+\)$")
 _REGISTERS = tuple(predicates.REGISTER_TO_VAR)
+_GENERIC_REGISTERS = tuple(reg for reg in _REGISTERS if reg not in ("rsp", "rbp"))
+_GENERIC_INDICES = tuple(predicates.REGISTER_TO_VAR[reg] for reg in _GENERIC_REGISTERS)
 _COMPARISONS = ("==", "!=", "<", ">=", ">", "<=")
 _BINARY = ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>")
 _MIN64 = -(1 << 63)
@@ -86,21 +88,21 @@ def _thresholds(constants: tuple[tuple[str, ...], ...], indices: tuple[int, ...]
         for operator in _COMPARISONS:
             for index in indices:
                 if turn < len(constants[index]):
-                    yield f"{_REGISTERS[index]} {operator} {constants[index][turn]}"
+                    yield f"{_GENERIC_REGISTERS[index]} {operator} {constants[index][turn]}"
 
 
 def _relations() -> Iterator[str]:
-    for distance in range(1, len(_REGISTERS)):
+    for distance in range(1, len(_GENERIC_REGISTERS)):
         for operator in _COMPARISONS:
-            for index, register in enumerate(_REGISTERS):
-                other = _REGISTERS[(index + distance) % len(_REGISTERS)]
+            for index, register in enumerate(_GENERIC_REGISTERS):
+                other = _GENERIC_REGISTERS[(index + distance) % len(_GENERIC_REGISTERS)]
                 yield f"{register} {operator} {other}"
 
 
 def _unary_operands() -> Iterator[str]:
     for turn in range(len(_COMPARISONS)):
         for operation in ("~", "-", "+"):
-            for index, register in enumerate(_REGISTERS):
+            for index, register in enumerate(_GENERIC_REGISTERS):
                 operator = _COMPARISONS[(index + turn) % len(_COMPARISONS)]
                 yield f"({operation}{register}) {operator} 0"
 
@@ -110,9 +112,9 @@ def _binary_operands(constants: tuple[tuple[str, ...], ...], depth: int) -> Iter
     # small budgets contain arithmetic, division/remainder traps, bitwise and
     # shifts.  Both register-register and register-constant forms participate.
     for turn in range(6 * len(_BINARY)):
-        for index, register in enumerate(_REGISTERS):
+        for index, register in enumerate(_GENERIC_REGISTERS):
             operation = _BINARY[(index + turn) % len(_BINARY)]
-            other = _REGISTERS[(index + 1 + turn // 2) % len(_REGISTERS)]
+            other = _GENERIC_REGISTERS[(index + 1 + turn // 2) % len(_GENERIC_REGISTERS)]
             constant = constants[index][turn % len(constants[index])]
             right = other if turn % 2 == 0 else constant
             operand = f"({register} {operation} {right})"
@@ -127,21 +129,22 @@ def _binary_operands(constants: tuple[tuple[str, ...], ...], depth: int) -> Iter
 
 
 def _generic_atoms(snapshots: list[predicates.CachedSnapshot], depth: int, check=None) -> Iterator[str]:
-    observed: list[dict[int, None]] = [{} for _ in _REGISTERS]
+    observed: list[dict[int, None]] = [{} for _ in _GENERIC_REGISTERS]
     varying_set = set()
     for turn, state in enumerate(snapshots):
         if check is not None and turn % 256 == 0:
             check()
-        for index, value in enumerate(state.registers):
+        for index, position in enumerate(_GENERIC_INDICES):
+            value = state.registers[position]
             if len(observed[index]) < 24:
                 observed[index].setdefault(predicates.wrap64(value), None)
-            if value != snapshots[0].registers[index]:
+            if value != snapshots[0].registers[position]:
                 varying_set.add(index)
-        if len(varying_set) == len(_REGISTERS) and all(len(pool) == 24 for pool in observed):
+        if len(varying_set) == len(_GENERIC_REGISTERS) and all(len(pool) == 24 for pool in observed):
             break
     constants = tuple(_constants(pool) for pool in observed)
-    varying = tuple(index for index in range(len(_REGISTERS)) if index in varying_set)
-    fixed = tuple(index for index in range(len(_REGISTERS)) if index not in varying_set)
+    varying = tuple(index for index in range(len(_GENERIC_REGISTERS)) if index in varying_set)
+    fixed = tuple(index for index in range(len(_GENERIC_REGISTERS)) if index not in varying_set)
     streams = [_thresholds(constants, varying), _thresholds(constants, fixed), _relations()]
     if depth >= 2:
         streams.extend([_unary_operands(), _binary_operands(constants, 2)])

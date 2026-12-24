@@ -111,11 +111,14 @@ let feedbackRequestId;
 let synthesisRequestCount = 0;
 let synthesisModelTurns = 0;
 let toolCalls = 0;
+let budgetNudged = false;
 let modelTurns = 0;
 let serial = 0;
 let timer;
 let providerDeadline;
 let hostRemainingMs;
+let lastHostEvalMs = 0;
+const hostTestedPredicates = new Set();
 let inputBuffer = Buffer.alloc(0);
 const pending = new Map();
 const usedIds = new Set();
@@ -498,40 +501,125 @@ function beginEvaluation() {
     clearTimeout(timer);
     if (failure) return;
     const now = performance.now();
-    hostRemainingMs -= now - started;
+    const elapsed = now - started;
+    lastHostEvalMs = Math.max(0, elapsed);
+    hostRemainingMs -= elapsed;
     if (hostRemainingMs <= 0) { stop('host_evaluation_timeout'); return; }
     providerDeadline = now + remaining;
     timer = setTimeout(() => stop('timeout'), Math.ceil(remaining));
   };
 }
 
+function chargeToolCall() {
+  if (reviewPhase) { stop('feedback_tool_forbidden'); return false; }
+  if (toolCalls >= start.provider.max_tool_calls) { stop('resource_limit'); return false; }
+  toolCalls++;
+  return true;
+}
+function toolBudget() {
+  const p = start.provider;
+  const limit = p.host_evaluation_timeout_seconds;
+  const remaining = Math.max(0, Math.round(hostRemainingMs / 1000));
+  const budget = {
+    tool_calls: { used: toolCalls, remaining: p.max_tool_calls - toolCalls, limit: p.max_tool_calls },
+    model_turns: { used: modelTurns, remaining: p.max_turns - modelTurns, limit: p.max_turns },
+    host_evaluation_seconds: { used: Math.max(0, limit - remaining), remaining, limit },
+  };
+  if (!budgetNudged && (toolCalls >= Math.ceil(p.max_tool_calls * 0.8) ||
+      modelTurns >= Math.ceil(p.max_turns * 0.8) ||
+      (hostRemainingMs < limit * 1000 && hostRemainingMs <= limit * 1000 * 0.2))) {
+    budgetNudged = true;
+    budget.nudge = 'At least 80% of a tool, model-turn or host evaluation budget is used. Stop broad exploration; use the best tested candidate and finish within the remaining budget. If none is suitable, abstain. Do not invent a tested result or final proposal.';
+  }
+  return budget;
+}
+function addToolBudget(result) {
+  // This event precedes SDK tool-result message construction, including schema
+  // and prepareArguments errors that never reach execute(). Keep host feedback
+  // unchanged in the protocol journal; the native/model reply adds the budget.
+  let feedback;
+  if (result.content?.length === 1 && result.content[0].type === 'text') {
+    try { feedback = JSON.parse(result.content[0].text); } catch {}
+  }
+  if (!object(feedback)) feedback = { ok: false, error: { code: 'invalid_arguments',
+    message: result.content?.filter(c => c.type === 'text').map(c => c.text).join('\n') ?? '' } };
+  result.content = [{ type: 'text', text: JSON.stringify({ ...feedback, budget: toolBudget() }) }];
+}
+function needsHostEvaluation(result) {
+  const counts = result.objective;
+  return result.ok === true && result.mode === 'offline' &&
+    result.admission?.status === 'eligible' && result.admission.predicate_traps === 0 &&
+    object(counts) && Number.isSafeInteger(counts.candidate_known) && counts.candidate_known >= 0 &&
+    Number.isSafeInteger(counts.candidate_unknown) && counts.candidate_unknown > counts.candidate_known;
+}
+function automaticHostDecision(result) {
+  const p = start.provider;
+  if (!needsHostEvaluation(result) || toolCalls >= p.max_tool_calls) {
+    return { run: false, skipReason: null };
+  }
+  if (result.host_evaluated === true ||
+      (typeof result.predicate === 'string' && hostTestedPredicates.has(result.predicate))) {
+    return { run: false, skipReason: 'already_host_evaluated' };
+  }
+  if (p.max_tool_calls >= 10 && toolCalls >= Math.ceil(p.max_tool_calls * 0.8)) {
+    return { run: false, skipReason: 'tool_budget_wrap_up' };
+  }
+  if (hostRemainingMs <= p.host_evaluation_timeout_seconds * 1000 * 0.25 ||
+      (lastHostEvalMs > 0 && lastHostEvalMs * 3 > hostRemainingMs)) {
+    return { run: false, skipReason: 'host_evaluation_budget_low' };
+  }
+  return { run: true, skipReason: null };
+}
+async function dispatchTool(name, args, signal) {
+  if (failure || signal?.aborted) throw new SafeError(failure ?? 'cancelled');
+  let requestId;
+  do { requestId = `tool-${++serial}`; } while (usedIds.has(requestId));
+  usedIds.add(requestId);
+  const evaluation = name === 'test_candidate';
+  const resume = evaluation ? beginEvaluation() : undefined;
+  let result;
+  try {
+    result = await new Promise((resolveResult, reject) => {
+      const onAbort = () => { pending.delete(requestId); reject(new SafeError('cancelled')); };
+      const clean = () => signal?.removeEventListener('abort', onAbort);
+      pending.set(requestId, { resolve: resolveResult, reject, clean, evaluation });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      emit({ type: 'tool_request', request_id: requestId, context_id: start.context_id, tool: name, arguments: args });
+    });
+  } finally { resume?.(); }
+  if (failure) throw new SafeError(failure);
+  if (evaluation && result.ok === true && typeof result.predicate === 'string') {
+    hostTestedPredicates.add(result.predicate);
+  }
+  return result;
+}
 function toolBridge(tool) {
   return {
     ...tool, label: tool.name, executionMode: 'sequential',
     prepareArguments: args => prepareArguments(tool, args),
     async execute(_id, args, signal) {
       if (reviewPhase) { stop('feedback_tool_forbidden'); throw new SafeError('feedback_tool_forbidden'); }
-      if (failure || signal?.aborted) throw new SafeError('cancelled');
-      if (++toolCalls > start.provider.max_tool_calls) { stop('resource_limit'); throw new SafeError('resource_limit'); }
+      if (failure || signal?.aborted) throw new SafeError(failure ?? 'cancelled');
       if (!conforms(args, tool.parameters) || args.context_id !== start.context_id) {
         return { content: [{ type: 'text', text: JSON.stringify({ error_code: 'invalid_arguments' }) }], details: {} };
       }
-      let requestId;
-      do { requestId = `tool-${++serial}`; } while (usedIds.has(requestId));
-      usedIds.add(requestId);
-      const evaluation = tool.name === 'test_candidate';
-      const resume = evaluation ? beginEvaluation() : undefined;
-      let result;
-      try {
-        result = await new Promise((resolveResult, reject) => {
-          const onAbort = () => { pending.delete(requestId); reject(new SafeError('cancelled')); };
-          const clean = () => signal?.removeEventListener('abort', onAbort);
-          pending.set(requestId, { resolve: resolveResult, reject, clean, evaluation });
-          signal?.addEventListener('abort', onAbort, { once: true });
-          emit({ type: 'tool_request', request_id: requestId, context_id: start.context_id, tool: tool.name, arguments: args });
-        });
-      } finally { resume?.(); }
-      if (failure) throw new SafeError(failure);
+      let result = await dispatchTool(tool.name, args, signal);
+      if (tool.name === 'evaluate_predicate') {
+        const { run, skipReason } = automaticHostDecision(result);
+        if (run) {
+          // A separate, charged dispatch with the same deadlines as an explicit test.
+          if (!chargeToolCall()) throw new SafeError(failure);
+          const host = await dispatchTool('test_candidate', args, signal);
+          result = { ...result, automatic_host_evaluation: {
+            label: 'Automatic host evaluation (separate test_candidate; not offline inference)',
+            tool: 'test_candidate', reason: 'Offline unknown outcomes exceed known outcomes', result: host,
+            host_result_id: typeof host?.result_id === 'string' ? host.result_id : null,
+            usage_note: 'For get_case/list_cases host candidate witnesses use automatic_host_evaluation.result.result_id, not the outer offline result_id.',
+          } };
+        } else if (skipReason !== null) {
+          result = { ...result, automatic_host_evaluation_skipped: skipReason };
+        }
+      }
       return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {} };
     },
   };
@@ -634,7 +722,9 @@ async function run(frame, options, keyPromise) {
             if (routing) payload.provider = routing;
             // Only an explicit provider effort enables the OpenAI reasoning field.
             delete payload.tool_choice;
-            if (reviewPhase || compacting) delete payload.tools;
+            const finalNoTools = !reviewPhase && !compacting &&
+              (toolCalls >= p.max_tool_calls || modelTurns >= p.max_turns);
+            if (reviewPhase || compacting || finalNoTools) delete payload.tools;
             if (effort === undefined) delete payload.reasoning_effort;
             return payload;
           } });
@@ -657,6 +747,8 @@ async function run(frame, options, keyPromise) {
     const active = session.getActiveToolNames();
     insist(active.length === TOOL_NAMES.length && TOOL_NAMES.every(name => active.includes(name)), 'tool_isolation_error');
     unsubscribe = session.subscribe(event => {
+      if (event.type === 'tool_execution_start') chargeToolCall();
+      if (event.type === 'tool_execution_end' && !reviewPhase) addToolBudget(event.result);
       if (event.type === 'compaction_start') {
         compacting = true;
         // At most one preparation cycle (one or two summary requests) before review.

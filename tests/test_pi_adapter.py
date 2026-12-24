@@ -47,7 +47,9 @@ if (mode.startsWith('release-invalid')) {
     return write(data, ...args);
   };
 }
-const budget = mode.startsWith('budget-');
+const hostSeconds = mode === 'auto-slow' ? [26] : mode === 'auto-low' ? [25,18,14,10,7,6]
+  : mode === 'auto-quarter' ? [25,18,14,10,8] : [];
+const budget = mode.startsWith('budget-') || mode === 'auto-timeout' || hostSeconds.length > 0;
 const twoEvaluations = ['budget-node', 'budget-python'].includes(mode);
 if (mode === 'feedback-deadline' || budget) {
   // Advance the operation clocks at protocol boundaries, independent of SDK
@@ -76,7 +78,10 @@ if (mode === 'feedback-deadline' || budget) {
   process.stdin.on('data', data => {
     // An uncleared synthesis deadline would fail before review admission.
     if (data.toString().includes('"type":"host_outcome"')) expireDeadlines();
-    if (budget && (count === 2 || twoEvaluations) && data.toString().includes('"type":"tool_result"')) {
+    if (mode === 'auto-timeout' && data.toString().includes('"mode":"host"')) expireDeadlines(90001);
+    if (hostSeconds.length && data.toString().includes('"mode":"host"')) {
+      expireDeadlines(hostSeconds[count - 1] * 1000);
+    } else if (!hostSeconds.length && budget && (count === 2 || twoEvaluations) && data.toString().includes('"type":"tool_result"')) {
       expireDeadlines(60000);
     }
   });
@@ -194,12 +199,35 @@ globalThis.fetch = async (input, init) => {
     ? [message.content] : (message.content ?? []).map(part => part.text ?? ''))
     .map(text => text.match(/"context_id"\s*:\s*"(ctx-[A-Za-z0-9_-]+)"/)?.[1]).find(Boolean);
   if (!context) throw Error('scoped JSON context missing');
+  if (mode.startsWith('calls-') && count > 1) {
+    const reply = body.messages.filter(message => message.role === 'tool').at(-1);
+    const feedback = JSON.parse(typeof reply.content === 'string' ? reply.content : reply.content[0].text);
+    if (feedback.budget.tool_calls.used !== count - 1 || feedback.budget.tool_calls.remaining < 0 ||
+        feedback.budget.model_turns.used !== count - 1) throw Error('stale or missing attempt budget');
+    const final = feedback.budget.tool_calls.remaining === 0 || feedback.budget.model_turns.remaining === 1;
+    if (final !== (body.tools === undefined)) throw Error('wrong final-turn tool availability');
+  }
   const chunk = (delta, finish=null) => 'data: ' + JSON.stringify({id:'offline',object:'chat.completion.chunk',created:1,
     model:body.model,choices:[{index:0,delta,finish_reason:finish}],
     ...(finish ? {usage:{prompt_tokens:11,completion_tokens:7,total_tokens:18}} : {})}) + '\n\n';
   const spacedPredicate = ' \t rax  <=\n 0  ';
   let data;
-  if (mode === 'misplaced-filter' && count <= 4) {
+  const repeatedCalls = Number(mode.match(/^calls-(\d+)/)?.[1] ?? 0);
+  const autoTurns = mode === 'auto-repeat' ? 2 : mode === 'auto-wrap' ? 8 : hostSeconds.length + 1;
+  if (mode.startsWith('auto-') && count <= autoTurns) {
+    const lookup = mode === 'auto-wrap' && count < autoTurns;
+    const predicate = hostSeconds.length ? 'rax <= ' + count : spacedPredicate;
+    const args = lookup ? {context_id:context} : {context_id:context,predicate};
+    data = chunk({role:'assistant',tool_calls:[{index:0,id:'offline-auto-'+count,type:'function',
+      function:{name:lookup ? 'get_patch_context' : 'evaluate_predicate',arguments:JSON.stringify(args)}}]});
+    data += chunk({},'tool_calls') + 'data: [DONE]\n\n';
+  } else if (count <= repeatedCalls) {
+    const args = {context_id:context};
+    const name = mode.endsWith('-invalid') ? 'unknown_tool' : 'get_patch_context';
+    data = chunk({role:'assistant',tool_calls:[{index:0,id:'repeat-'+count,type:'function',
+      function:{name,arguments:JSON.stringify(args)}}]});
+    data += chunk({},'tool_calls') + 'data: [DONE]\n\n';
+  } else if (mode === 'misplaced-filter' && count <= 4) {
     const register = {hit:'any',op:'ne',register:'rdx',value:'2'};
     const args = {context_id:context,domain:'all',filters:{baseline_outcome:'normal'},register,cursor:null};
     if (count === 2) args.filters.register = {...register,op:'eq'};
@@ -212,7 +240,7 @@ globalThis.fetch = async (input, init) => {
     data = chunk({role:'assistant',content:'{malformed'},'stop') + 'data: [DONE]\n\n';
   } else if (mode === 'missing-finish') data = chunk({role:'assistant',content:'incomplete'}) + 'data: [DONE]\n\n';
   else if (mode === 'truncated') data = chunk({role:'assistant',content:'incomplete'},'stop');
-  else if (count <= 2 && mode !== 'abstain' && !mode.startsWith('release-')) {
+  else if (count <= 2 && mode !== 'abstain' && !mode.startsWith('release-') && !mode.startsWith('auto-') && !mode.startsWith('calls-')) {
     const slots = mode === 'slots';
     const name = budget && (twoEvaluations || count === 2) ? 'test_candidate'
       : count === 1 ? (slots ? 'get_case' : 'get_patch_context') : 'evaluate_predicate';
@@ -463,7 +491,7 @@ def provider_script(mode, *, base_url="https://example.invalid/v1", model="offli
 def offline_adapter(root, tmp_path, mode, *, session_path=None,
                     api_key="offline-secret-for-transport", stream_end="eof", reasoning_effort=None,
                     timeout_seconds=30, max_tokens=65536, host_evaluation_timeout_seconds=90,
-                    context_window=400000, compaction_threshold=None, max_turns=128):
+                    context_window=400000, compaction_threshold=None, max_turns=128, max_tool_calls=256):
     preload = tmp_path / "provider.mjs"
     preload.write_text(provider_script(mode, stream_end=stream_end, reasoning_effort=reasoning_effort,
                                        session_path=session_path))
@@ -474,7 +502,7 @@ def offline_adapter(root, tmp_path, mode, *, session_path=None,
                               host_evaluation_timeout_seconds=host_evaluation_timeout_seconds,
                               max_tokens=max_tokens, reasoning_effort=reasoning_effort,
                               context_window=context_window, compaction_threshold=compaction_threshold,
-                              max_turns=max_turns)
+                              max_turns=max_turns, max_tool_calls=max_tool_calls)
     return command, provider
 
 
@@ -490,6 +518,213 @@ def operation(adapter_context, tmp_path, mode, *, journal=None, on_complete=None
 
 def native_records(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def tool_replies(directory):
+    return [json.loads(row['message']['content'][0]['text'])
+            for row in native_records(directory / 'turn.pi.jsonl')
+            if row.get('type') == 'message' and row['message']['role'] == 'toolResult']
+
+
+@pytest.mark.parametrize('limit', [5, 6, 7])
+def test_pi_tool_budget_rounded_boundary_and_single_nudge(adapter_context, tmp_path, limit):
+    result, _ = operation(adapter_context, tmp_path, f'calls-{limit}', max_tool_calls=limit,
+                          host_evaluation_timeout_seconds=10800)
+    assert result['type'] == 'turn_complete' and result['tool_calls'] == limit
+    replies = tool_replies(tmp_path)
+    threshold = (4 * limit + 4) // 5
+    for used, reply in enumerate(replies, 1):
+        assert reply['budget']['tool_calls'] == {'used': used, 'remaining': limit - used, 'limit': limit}
+        assert reply['budget']['model_turns'] == {'used': used, 'remaining': 128 - used, 'limit': 128}
+        assert reply['budget']['host_evaluation_seconds'] == {'used': 0, 'remaining': 10800, 'limit': 10800}
+        assert ('nudge' in reply['budget']) == (used == threshold)
+    assert 'best tested candidate' in replies[threshold - 1]['budget']['nudge']
+    assert replies[-1]['budget']['tool_calls']['remaining'] == 0
+
+
+def test_pi_turn_budget_nudges_once_before_tool_free_submission(adapter_context, tmp_path):
+    result, _ = operation(adapter_context, tmp_path, 'calls-9', max_turns=10)
+    assert result['type'] == 'turn_complete' and result['model_turns'] == 10
+    assert [r['budget']['model_turns']['used'] for r in tool_replies(tmp_path) if 'nudge' in r['budget']] == [8]
+
+
+@pytest.mark.parametrize('invalid', [False, True])
+def test_pi_tool_budget_stops_valid_and_invalid_requests(adapter_context, tmp_path, invalid):
+    mode = 'calls-3-invalid' if invalid else 'calls-3'
+    result, _ = operation(adapter_context, tmp_path, mode, max_tool_calls=2)
+    assert result['type'] == 'turn_failed' and result['error_code'] == 'resource_limit'
+    frames = [row['frame'] for row in native_records(tmp_path / 'turn.jsonl')]
+    assert len([frame for frame in frames if frame['type'] == 'tool_request']) == (0 if invalid else 2)
+    replies = tool_replies(tmp_path)
+    assert [reply['budget']['tool_calls']['used'] for reply in replies[:2]] == [1, 2]
+    assert replies[1]['budget']['tool_calls']['remaining'] == 0
+    if invalid:
+        assert all(not reply['ok'] and reply['error']['code'] == 'invalid_arguments' for reply in replies)
+
+
+def test_pi_attempt_budgets_reset_and_review_stays_tool_free(adapter_context, tmp_path):
+    async def review(proposal):
+        return FinalReview('Host review phase: frozen host outcome. Markdown only; no tools.')
+
+    for index in range(2):
+        directory = tmp_path / str(index)
+        directory.mkdir()
+        result, _ = operation(adapter_context, directory, 'calls-5', max_tool_calls=6, on_complete=review)
+        assert result['type'] == 'turn_complete' and result['tool_calls'] == 5
+        assert result['session_feedback']['tool_calls'] == 0
+        assert result['session_feedback']['model_turns'] == 1
+        replies = tool_replies(directory)
+        assert [reply['budget']['tool_calls']['used'] for reply in replies] == [1, 2, 3, 4, 5]
+        assert sum('nudge' in reply['budget'] for reply in replies) == 1
+        frames = [row['frame'] for row in native_records(directory / 'turn.jsonl')]
+        outcome = next(i for i, frame in enumerate(frames) if frame['type'] == 'host_outcome')
+        assert not any(frame['type'] == 'tool_request' for frame in frames[outcome:])
+
+
+@pytest.mark.parametrize('known,unknown,admission,ok,mode,limit,host_ok,escalates', [
+    (0, 3, 'eligible', True, 'offline', 2, True, True),
+    (1, 2, 'eligible', True, 'offline', 2, True, True),
+    (0, 3, 'eligible', True, 'offline', 2, False, True),
+    (3, 0, 'eligible', True, 'offline', 2, True, False),
+    (1, 1, 'eligible', True, 'offline', 2, True, False),
+    (0, 0, 'eligible', True, 'offline', 2, True, False),
+    (0, 3, 'rejected-predicate-trap', True, 'offline', 2, True, False),
+    (0, 3, 'eligible-known-trap', True, 'offline', 2, True, False),
+    (0, 3, 'missing', True, 'offline', 2, True, False),
+    (0, 3, 'eligible', False, 'offline', 2, True, False),
+    (0, 3, 'eligible', True, 'host', 2, True, False),
+    (0, 3, 'eligible', True, 'offline', 1, True, False),
+])
+def test_pi_automatic_host_evaluation_is_separate_and_charged(
+        adapter_context, tmp_path, monkeypatch, known, unknown, admission, ok, mode, limit, host_ok, escalates):
+    context, _ = adapter_context
+    calls = []
+    offline = {'context_id': context.context_id, 'ok': ok, 'mode': mode, 'predicate': 'rax <= 0',
+               'objective': {'candidate_known': known, 'candidate_unknown': unknown},
+               'admission': {'status': 'eligible' if admission == 'eligible-known-trap' else admission,
+                             'predicate_traps': 0 if admission == 'eligible' else 1}}
+    if admission == 'missing':
+        del offline['admission']
+    host = {'context_id': context.context_id, 'ok': host_ok, 'mode': 'host', 'predicate': 'rax <= 0',
+            'objective': {'candidate_known': 2, 'candidate_unknown': 1}}
+
+    def call_tool(current, name, arguments, *, operation_check=None):
+        if operation_check:
+            operation_check()
+        calls.append((name, arguments))
+        return offline if name == 'evaluate_predicate' else host
+
+    monkeypatch.setattr(type(context), 'call_tool', call_tool)
+    result, _ = operation(adapter_context, tmp_path, 'auto-result', max_tool_calls=limit)
+    assert result['type'] == 'turn_complete', result
+    assert result['tool_calls'] == (2 if escalates else 1)
+    assert [name for name, _ in calls] == (['evaluate_predicate', 'test_candidate'] if escalates
+                                         else ['evaluate_predicate'])
+    requested = {'context_id': context.context_id, 'predicate': ' \t rax  <=\n 0  '}
+    assert all(arguments == requested for _, arguments in calls)
+    frames = [row['frame'] for row in native_records(tmp_path / 'turn.jsonl')]
+    assert [frame['tool'] for frame in frames if frame['type'] == 'tool_request'] == [name for name, _ in calls]
+    assert [frame['result'] for frame in frames if frame['type'] == 'tool_result'] == ([offline, host] if escalates else [offline])
+    reply, = tool_replies(tmp_path)
+    budget = reply.pop('budget')
+    assert budget['tool_calls'] == {'used': len(calls), 'remaining': limit - len(calls), 'limit': limit}
+    assert ('nudge' in budget) == (len(calls) >= (4 * limit + 4) // 5)
+    if escalates:
+        automatic = reply.pop('automatic_host_evaluation')
+        assert automatic['result'] == host and automatic['tool'] == 'test_candidate'
+        assert automatic['host_result_id'] is None
+        assert 'Automatic host evaluation' in automatic['label'] and 'not offline inference' in automatic['label']
+    else:
+        assert 'automatic_host_evaluation' not in reply
+    assert reply == offline  # Unknowns and offline provenance are unchanged.
+
+
+@pytest.mark.parametrize('mode,reason,used,host_calls', [
+    ('auto-repeat', 'already_host_evaluated', 0, 1),
+    ('auto-prior', 'already_host_evaluated', 0, 0),
+    ('auto-wrap', 'tool_budget_wrap_up', 0, 0),
+    ('auto-slow', 'host_evaluation_budget_low', 26, 1),
+    ('auto-quarter', 'host_evaluation_budget_low', 75, 5),
+    ('auto-low', 'host_evaluation_budget_low', 80, 6),
+])
+def test_pi_offline_skip_keeps_host_budget(adapter_context, tmp_path, monkeypatch, mode, reason, used, host_calls):
+    context, _ = adapter_context
+    calls = []
+
+    def call_tool(current, name, arguments, *, operation_check=None):
+        calls.append(name)
+        response = {'context_id': current.context_id, 'ok': True}
+        if name != 'get_patch_context':
+            response.update(predicate=arguments['predicate'].strip(),
+                            mode='host' if name == 'test_candidate' else 'offline',
+                            objective={'candidate_known': 0, 'candidate_unknown': 2},
+                            admission={'status': 'eligible', 'predicate_traps': 0})
+        if mode == 'auto-prior':
+            response['host_evaluated'] = True
+        return response
+
+    monkeypatch.setattr(type(context), 'call_tool', call_tool)
+    result, _ = operation(adapter_context, tmp_path, mode, max_tool_calls=10 if mode == 'auto-wrap' else 32,
+                          host_evaluation_timeout_seconds=100)
+    assert result['type'] == 'turn_complete' and result['tool_calls'] == len(calls)
+    assert calls.count('test_candidate') == host_calls
+    replies = tool_replies(tmp_path)
+    last = replies[-1]
+    assert last['mode'] == 'offline' and 'automatic_host_evaluation' not in last
+    assert last['automatic_host_evaluation_skipped'] == reason
+    assert last['budget']['host_evaluation_seconds'] == {'limit': 100, 'used': used, 'remaining': 100 - used}
+    if mode == 'auto-low':
+        assert [r['budget']['host_evaluation_seconds']['used'] for r in replies if 'nudge' in r['budget']] == [80]
+
+
+@pytest.mark.parametrize('host_clock', ['node', 'python'])
+def test_pi_automatic_host_timeout_propagates_without_retry(adapter_context, tmp_path, monkeypatch, host_clock):
+    from types import SimpleNamespace
+    from taosc_llm import bridge
+    context, _ = adapter_context
+    calls = []
+    now = 0
+    if host_clock == 'python':
+        monkeypatch.setattr(bridge, 'time', SimpleNamespace(monotonic=lambda: now))
+
+    def call_tool(current, name, arguments, *, operation_check=None):
+        nonlocal now
+        calls.append(name)
+        if host_clock == 'python' and name == 'test_candidate':
+            now += 91
+        return {'context_id': current.context_id, 'ok': True, 'predicate': 'rax <= 0',
+                'mode': 'offline' if name == 'evaluate_predicate' else 'host',
+                'objective': {'candidate_known': 0, 'candidate_unknown': 2},
+                'admission': {'status': 'eligible', 'predicate_traps': 0}}
+
+    monkeypatch.setattr(type(context), 'call_tool', call_tool)
+    result, _ = operation(adapter_context, tmp_path, 'auto-timeout', max_tool_calls=2)
+    assert result['type'] == 'turn_failed' and result['error_code'] == 'host_evaluation_timeout'
+    assert calls == ['evaluate_predicate', 'test_candidate']
+    assert result['request_count'] == 1
+
+
+def test_standalone_offline_tool_never_executes(tmp_path, monkeypatch):
+    from test_context_tools import make_dataset
+    from taosc_llm import evaluation
+    context = prepare_context(make_dataset(tmp_path / 'dataset'), run_dir=tmp_path / 'run',
+                              replay_socket=tmp_path / 'must-not-open.sock')
+    evaluate = evaluation.evaluate_dataset
+    calls = []
+
+    def offline_only(dataset, predicate, *, execute, replay_socket, **kwargs):
+        calls.append(execute)
+        assert execute is False and replay_socket is None
+        return evaluate(dataset, predicate, execute=execute, replay_socket=replay_socket, **kwargs)
+
+    monkeypatch.setattr(evaluation, 'evaluate_dataset', offline_only)
+    response = context.call_tool('evaluate_predicate', {'context_id': context.context_id, 'predicate': 'rax <= 0'})
+    assert response['ok'] and response['mode'] == 'offline'
+    assert response['objective']['candidate_unknown'] > response['objective']['candidate_known']
+    assert calls == [False] and 'automatic_host_evaluation' not in response
+    report = evaluate(context.dataset, 'rax <= 0', execute=False,
+                      replay_socket=context.replay_socket, cache_dir=context.run_dir / 'cache')
+    assert report['evaluation_mode'] == 'offline'
 
 
 def assert_error_body(directory, expected, *, status, request_index=1, complete=True):
@@ -555,7 +790,7 @@ def test_host_checks_only_successful_exact_predicate_response(adapter_context, t
     monkeypatch.setattr(type(context), "call_tool", call_tool)
     result, _ = operation(adapter_context, tmp_path, "tools")
     assert result["type"] == "turn_complete"
-    assert result["host_checked_predicates"] == []
+    assert result["host_checked_predicates"] == (["rax <= 0"] if ok else [])
 
 
 @pytest.mark.parametrize("session_feedback", [False, True])
@@ -565,7 +800,7 @@ def test_synthesis_exact_whitespace_and_callback_accounting(adapter_context, tmp
     from taosc_llm import evaluation, synthesis
 
     context, root = adapter_context
-    command, provider = offline_adapter(root, tmp_path, "spacing-exact" if exact else "spacing-canonical")
+    command, provider = offline_adapter(root, tmp_path, "spacing-exact" if exact else "spacing-canonical", max_tool_calls=2)
     monkeypatch.setattr(synthesis, "adapter_command", lambda _: command)
     original_evaluate = evaluation.evaluate_dataset
     requested = " \t rax  <=\n 0  "
@@ -715,7 +950,11 @@ def test_compaction_preserves_recent_evidence_and_accounts_all_requests(
     summaries = [row for row in requests if row['kind'] == 'summary']
     assert len(summaries) == (2 if mode == 'compact-repeat' else 1)
     assert result['request_count'] == result['model_turns'] == len(requests)
-    assert result['tool_calls'] == (4 if mode == 'compact-repeat' else 2)
+    assert result['tool_calls'] == (5 if mode == 'compact-repeat' else 3)
+    if mode == 'compact-repeat':
+        repeated = tool_replies(tmp_path)[-1]
+        assert repeated['host_evaluated'] is True
+        assert repeated['automatic_host_evaluation_skipped'] == 'already_host_evaluated'
     expected_reserve = min(window - 1, min(16384, max(1, window // 10)))
     assert result['provider_metadata']['compaction']['reserve_tokens'] == expected_reserve
     assert result['provider_metadata']['compaction']['threshold_tokens'] == window - expected_reserve
@@ -724,7 +963,7 @@ def test_compaction_preserves_recent_evidence_and_accounts_all_requests(
     else:
         threshold_input = (window * 97 + 99) // 100
         expected_input = sum(threshold_input if index % 2 else 11
-                             for index in range(result['tool_calls'])) + 11 * (len(summaries) + 1)
+                             for index in range(4 if mode == 'compact-repeat' else 2)) + 11 * (len(summaries) + 1)
         assert result['usage'] == {'scope': 'all_requests', 'input': expected_input,
                                    'output': 7 * len(requests), 'totalTokens': expected_input + 7 * len(requests)}
     records = native_records(sidecar)
@@ -764,7 +1003,7 @@ def test_compaction_failures_never_admit_summary_or_more_tools(compact_context, 
     assert result['remote_settled'] is settled
     assert result['request_count'] == (2 if mode == 'compact-budget' else 3)
     frames = [row['frame'] for row in native_records(tmp_path / 'turn.jsonl')]
-    assert len([row for row in frames if row['type'] == 'tool_request']) == 2
+    assert len([row for row in frames if row['type'] == 'tool_request']) == 3
     assert not any(row['type'] == 'compaction' for row in native_records(tmp_path / 'turn.pi.jsonl'))
 
 
@@ -889,6 +1128,8 @@ def test_pi_relocates_only_unambiguous_filters_before_schema_validation(tmp_path
                     for block in message['content'] if block['type'] == 'toolCall')
     assert 'register' in original and 'register' not in original['filters']
     assert sum(message.get('isError', False) for message in messages) == 3
+    assert terminal['tool_calls'] == 4
+    assert [reply['budget']['tool_calls']['used'] for reply in tool_replies(tmp_path)] == [1, 2, 3, 4]
 
 
 def test_pi_retrieves_high_slot_and_submits_evaluated_expression(tmp_path, monkeypatch):
@@ -915,7 +1156,7 @@ def test_pi_continues_after_actual_offline_result_reference(adapter_context, tmp
     result, context = operation(adapter_context, tmp_path, "results")
     assert result["type"] == "turn_complete"
     assert result["request_count"] == 4
-    assert result["tool_calls"] == 3
+    assert result["tool_calls"] == 4
     assert result["remote_settled"] is True
     assert context._results
     assert all(item["verified"] is False for item in context._results.values())
@@ -950,7 +1191,14 @@ def test_pi_continues_after_actual_offline_result_reference(adapter_context, tmp
     assert all(call["arguments"]["context_id"] == context.context_id for call in calls)
     host_results = [record["frame"]["result"] for record in native_records(tmp_path / "turn.jsonl")
                     if record["direction"] == "host" and record["frame"]["type"] == "tool_result"]
-    assert [json.loads(reply["content"][0]["text"]) for reply in replies] == host_results
+    model_results = [json.loads(reply["content"][0]["text"]) for reply in replies]
+    assert [reply.pop('budget')['tool_calls']['used'] for reply in model_results] == [1, 3, 4]
+    automatic = model_results[1].pop('automatic_host_evaluation')
+    assert automatic['tool'] == 'test_candidate' and 'not offline inference' in automatic['label']
+    assert automatic['result'] == host_results[2]
+    assert automatic['host_result_id'] == host_results[2]['result_id'] != model_results[1]['result_id']
+    assert 'automatic_host_evaluation.result.result_id' in automatic['usage_note']
+    assert model_results == [host_results[0], host_results[1], host_results[3]]
     assert {reply["result_id"] for reply in host_results if "result_id" in reply} == set(context._results)
     private_ids = [key.removeprefix("r:") for key in context._references if key.startswith("r:")]
     assert all(result_id not in json.dumps(replies) for result_id in private_ids)
@@ -1429,7 +1677,7 @@ def test_feedback_failure_never_overwrites_proposal(adapter_context, tmp_path, m
     assert result["host_checked_predicates"] == ["rax <= 0"]
     assert result["session_feedback"]["type"] == "feedback_failed"
     frames = [entry["frame"] for entry in native_records(tmp_path / "turn.jsonl")]
-    assert len([frame for frame in frames if frame["type"] == "tool_request"]) == 2
+    assert len([frame for frame in frames if frame["type"] == "tool_request"]) == 3
 
 
 def test_feedback_deadline_is_fresh_after_host_work(adapter_context, tmp_path):

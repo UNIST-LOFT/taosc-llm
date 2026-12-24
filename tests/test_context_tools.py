@@ -389,6 +389,18 @@ def test_old_result_ids_retrieve_independent_reports_without_retaining_objects(c
     assert stream.closed
 
 
+def test_host_checkpoint_failure_is_fatal_without_changing_offline_execution(context):
+    def fail_checkpoint(current, evaluation, encoded, handle):
+        assert evaluation['evaluation_mode'] == 'host'
+        assert current._results[handle] == evaluation
+        raise RuntimeError('failed to persist evaluated candidate checkpoint')
+
+    context._results._on_host_evaluation = fail_checkpoint
+    assert query(context, 'evaluate_predicate', predicate='0')['ok']
+    with pytest.raises(RuntimeError, match='persist evaluated candidate checkpoint'):
+        query(context, 'test_candidate', predicate='0')
+
+
 def test_expired_result_write_keeps_only_previously_issued_handles(context):
     first = query(context, 'evaluate_predicate', predicate='0')
     before = context._results._stream.tell()
@@ -542,7 +554,7 @@ def _observation_cache_bytes():
 
 
 def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_register=False, alloc_sites=False,
-                        clamps=None, stack=b'', typed_slots=False):
+                        clamps=None, stack=b'', typed_slots=False, customize_hit=None):
     """Authenticated schema-3/BRCH-v3 evidence; no native/provider execution."""
     import struct
     family = 'ERM generic' if clamps is None else 'ERM CWE-805'
@@ -594,6 +606,8 @@ def observation_context(tmp_path, monkeypatch, *, late_hit=False, differing_regi
             status[62] = 2
             registers = [0] * 16
             registers[15] = number if differing_register else 0
+            if customize_hit is not None:
+                customize_hit(number, hit, registers, status, values)
             flags = predicates.CACHED_SNAPSHOT_FLAG_HAS_OBS
             pairs = b''
             if clamps is not None:
@@ -729,6 +743,73 @@ def test_read_tools_open_only_selected_captures_including_result_contrasts(tmp_p
     context._evaluations.close()
     (dataset.root / 'obs-0.brch').write_bytes(b'changed witness')
     assert query(context, 'get_candidate_result', result_id=result_id)['error']['code'] == 'backend_error'
+
+
+@pytest.mark.parametrize('cwe', [False, True])
+def test_corpus_separation_hints_use_safe_case_extrema_and_validity(tmp_path, monkeypatch, cwe):
+    from taosc_llm.presentation import corpus_separation_hints
+
+    def customize(number, hit, registers, status, values):
+        registers[predicates.REGISTER_TO_VAR['r15']] = 10 if number else 30
+        registers[predicates.REGISTER_TO_VAR['rsp']] = 1000 + number
+        registers[predicates.REGISTER_TO_VAR['rbp']] = 2000 + number
+        registers[predicates.REGISTER_TO_VAR['r10']] = 8835212096 if hit == 2 else number
+        values[58] = 700 + number  # pointer metadata, even without an address-like literal
+        values[59] = 8835212096 if hit == 2 else 600 + number
+        values[12] = 500 + number
+        status[9] = 2 if not number or hit < 3 else 0
+        status[13] = 2 if number and hit == 1 else 0
+        values[13] = 0
+        values[9] = 42 if not status[9] else 0
+
+    clamps = [[(500, 502)] + [(0, 0)] * 255] * 4 if cwe else None
+    context = observation_context(tmp_path, monkeypatch, typed_slots=True, clamps=clamps, customize_hit=customize)
+    hints = context.projection['corpus_separation_hints']
+    with context.dataset.validation() as dataset:
+        assert hints == corpus_separation_hints(dataset)
+        filtered = corpus_separation_hints(dataset, address_like=('o12', 'o13', 'o61'), max_hints=1)
+        one = corpus_separation_hints(dataset, max_samples=1)
+    assert one['sampled_cases'] == 1 and one['operands'] == []
+    assert hints['sampled_targets'] == hints['sampled_normals'] == 1
+    operands = {entry['operand']: entry for entry in hints['operands']}
+    assert list(operands) == (['o13', 'o61', 'o9', 'r15'] if cwe else ['o12', 'o13', 'o61', 'o9', 'r15'])
+    assert operands['o13']['direction_hint'] == 'more_valid_on_targets'
+    assert filtered['operands'] == [operands['o9']]
+    assert operands['o9'] == {'operand': 'o9', 'kind': 'slot', 'separation_score': 1.0,
+        'target_valid_cases': 0, 'normal_valid_cases': 1, 'target_min': None, 'target_max': None,
+        'normal_min': '42', 'normal_max': '42', 'direction_hint': 'more_invalid_on_targets'}
+    assert operands['r15']['direction_hint'] == 'higher_on_targets'
+    assert operands['o61']['direction_hint'] == ('higher_on_targets' if cwe else 'lower_on_targets')
+    assert operands['o61']['target_min'] == str(1 << 63 if cwe else -(1 << 63))
+    for private in ('8835212096', '/private/', '0xabcdef', 'c' * 64, 'function:', 'clamp'):
+        assert private not in json.dumps(hints)
+
+
+def test_corpus_separation_reaches_late_target_outside_inline_window(tmp_path, monkeypatch):
+    context = observation_context(tmp_path, monkeypatch, late_hit=True)
+    dataset = context.dataset
+    target, normal = dataset.cases()
+    rows = [{**(target if i == 299 else normal), 'id': f'function:{i}',
+             'source': {'case_id': i, 'run': '/private/source-run'}} for i in reversed(range(300))]
+    # A small second domain gets its full quota; its original-only outcomes
+    # cannot count as neutral controls. The remaining places go to functions.
+    rows.extend({'domain': 'system', 'id': f'system:{i}', 'capture': None, 'source': {},
+                 'observation': {'outcome': 'normal'}, 'input_path': None, 'input_sha256': None}
+                for i in range(3))
+    raw = b''.join(canonical(row) + b'\n' for row in rows)
+    (dataset.root / 'cases.jsonl').write_bytes(raw)
+    manifest = dataset.manifest
+    manifest['cases']['sha256'] = digest(raw)
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = digest(canonical(manifest))
+    (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
+    projection = prepare_context(load_dataset(dataset.root), run_dir=tmp_path / 'late').projection
+    assert not projection['examples']['crash']
+    hints = projection['corpus_separation_hints']
+    assert (hints['sampled_cases'], hints['sampled_targets'], hints['sampled_normals']) == (256, 1, 252)
+    slot, = hints['operands']
+    assert slot['operand'] == 'o61' and slot['separation_score'] == 1.0
+    assert slot['target_min'] == str(-(1 << 63)) and slot['target_max'] == '0'
 
 
 def test_bound_slot_inventory_and_distinguishing_benign_example(tmp_path, monkeypatch):
@@ -881,7 +962,11 @@ def test_repeated_incumbent_warns_without_weakening_execution_policy(context, mo
     offline = query(context, 'evaluate_predicate', predicate='0')
     first = query(context, 'test_candidate', predicate='0')
     repeated = query(context, 'test_candidate', predicate=' 0 ')
-    assert offline['ok'] and first['ok'] and repeated['ok'] and calls == [False, True, True]
+    rechecked = query(context, 'evaluate_predicate', predicate=' 0 ')
+    assert offline['ok'] and first['ok'] and repeated['ok'] and calls == [False, True, True, False]
+    assert 'host_evaluated' not in offline
+    assert rechecked['host_evaluated'] is True and rechecked['mode'] == 'offline'
+    assert rechecked['result_id'] == offline['result_id'] != first['result_id']
     assert 'warning' not in first
     assert 'get_candidate_result' in repeated['warning'] and 'authenticated' in repeated['warning']
     assert 'retained function replay runs again' in repeated['warning']

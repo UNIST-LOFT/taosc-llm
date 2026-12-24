@@ -5,9 +5,11 @@ zero predicate activity, or a repair verdict.
 """
 from __future__ import annotations
 
-from binradar.binradar_taosc_predicates import REGISTER_TO_VAR
+from pathlib import Path
 
-from .cases import case_order, case_records, relevant_registers
+from binradar.binradar_taosc_predicates import REGISTER_TO_VAR, wrap64
+
+from .cases import _observation_states, case_order, case_records, relevant_registers
 from .collection_metrics import _admission, _objective, selection_case_sets
 from .evidence import classify_quality, project_case, summarize_quality
 
@@ -73,7 +75,6 @@ def compact_case(dataset, report, *, predicate=None):
 def observation_inventory(dataset, records):
     """Allowlisted structural provenance, never private addresses or annotations."""
     import re
-    from .cases import _observation_states
     slots = dataset.observation_plan()['slots']
     if not slots:
         return []
@@ -121,9 +122,198 @@ def observation_inventory(dataset, records):
     return inventory
 
 
+def _strided_cases(dataset, limit):
+    # Stratify by (domain, lightweight baseline hint) so rare normals or rare
+    # crashes are not drowned out by 99:1 class imbalance in large corpora.
+    strata = {('system', 'crash'): [], ('system', 'normal'): [],
+              ('function', 'crash'): [], ('function', 'normal'): []}
+    for row in dataset._case_rows():
+        domain = row['domain']
+        if domain == 'function':
+            capture = row.get('capture') or {}
+            bucket = 'crash' if capture.get('same_crash') is True else 'normal'
+        else:
+            obs = row.get('observation') or {}
+            bucket = 'normal' if obs.get('exit') == 'ok' else 'crash'
+        strata[(domain, bucket)].append(row)
+    nonempty = [rows for rows in strata.values() if rows]
+    if not nonempty or limit <= 0:
+        return []
+    for rows in nonempty:
+        rows.sort(key=lambda row: case_order(row['id']))
+    # Water-filling quota allocation: small strata take all their rows, larger
+    # strata split the remaining budget evenly.
+    quotas = [0] * len(nonempty)
+    remaining = limit
+    active = list(range(len(nonempty)))
+    while active and remaining > 0:
+        share = max(1, remaining // len(active))
+        next_active = []
+        for idx in active:
+            if remaining <= 0:
+                break
+            room = len(nonempty[idx]) - quotas[idx]
+            take = min(room, share, remaining)
+            quotas[idx] += take
+            remaining -= take
+            if quotas[idx] < len(nonempty[idx]):
+                next_active.append(idx)
+        active = next_active
+    sampled = []
+    for rows, quota in zip(nonempty, quotas):
+        if not quota:
+            continue
+        if quota >= len(rows):
+            sampled.extend(rows)
+        elif quota == 1:
+            sampled.append(rows[len(rows) // 2])
+        else:
+            # Include both ends, even when only a late case distinguishes a slot.
+            sampled.extend(rows[round(i * (len(rows) - 1) / (quota - 1))] for i in range(quota))
+    return sampled
+
+
+def _threshold_gap(targets, normals, nt, nn, *, higher):
+    # Sweep tied cutoffs together, in units of 1/(nt*nn). Any hit crossing the
+    # tail triggers repair in both generic guards and CWE-805 safe inequalities.
+    endpoint = int(higher)
+    changes = {}
+    for ranges, weight in ((targets, nn), (normals, -nt)):
+        for bounds in ranges:
+            value = bounds[endpoint]
+            changes[value] = changes.get(value, 0) + weight
+    gap = best = 0
+    for value in sorted(changes, reverse=higher):
+        gap += changes[value]
+        best = max(best, gap)
+    return best
+
+
+def _separation_hint(name, targets, normals, invalid, nt, nn):
+    # With mixed hits, any-valid and all-valid are distinct case-level tests.
+    validity = len(targets) * nn - len(normals) * nt
+    all_valid = invalid[1] * nt - invalid[0] * nn
+    if abs(all_valid) > abs(validity):
+        validity = all_valid
+    higher = _threshold_gap(targets, normals, nt, nn, higher=True)
+    lower = _threshold_gap(targets, normals, nt, nn, higher=False)
+    best = max(abs(validity), higher, lower)
+    score = round(best / (nt * nn), 4)
+    if not score:
+        return None
+    if best == abs(validity):
+        direction = 'more_valid_on_targets' if validity > 0 else 'more_invalid_on_targets'
+    elif higher == lower:
+        direction = 'mixed'
+    else:
+        direction = 'higher_on_targets' if higher > lower else 'lower_on_targets'
+    hint = {'operand': name, 'kind': 'slot' if name.startswith('o') else 'register',
+            'separation_score': score, 'direction_hint': direction}
+    for group, ranges in (('target', targets), ('normal', normals)):
+        hint[group + '_valid_cases'] = len(ranges)
+        hint[group + '_min'] = str(min(lo for lo, _ in ranges)) if ranges else None
+        hint[group + '_max'] = str(max(hi for _, hi in ranges)) if ranges else None
+    return hint
+
+
+def corpus_separation_hints(dataset, *, cache_dir=None, address_like=(), max_samples=256, max_hints=12,
+                            initial_records=()):
+    """Rank scalar contrasts, never treating original-only outcomes as neutral evidence."""
+    from .model_policy import _address_literal
+
+    sampled = _strided_cases(dataset, max_samples)
+    # Reuse the inline examples' authenticated records within this validation scope.
+    if initial_records:
+        known = {record['case']['id']: record for record in initial_records}
+        records = [known[row['id']] for row in sampled if row['id'] in known]
+        missing = [row for row in sampled if row['id'] not in known]
+        # In a cold context without a concrete producer, original-only rows
+        # cannot supply neutral hits. They still count toward the sample size.
+        if missing and (cache_dir is None or (not dataset.manifest['sources'].get('concrete_run')
+                                             and not Path(cache_dir).is_dir())):
+            missing = [row for row in missing if row.get('capture')]
+        if missing:
+            records.extend(case_records(dataset, cases=missing, cache_dir=cache_dir))
+    else:
+        records = case_records(dataset, cases=sampled, cache_dir=cache_dir)
+    captures = []
+    nt = nn = 0
+    for record in records:
+        neutral = record['report']['neutral_baseline']
+        if neutral.get('compatible_control') is not True or neutral['capture']['status'] != 'complete':
+            continue
+        states = _observation_states(dataset, record)
+        if not states:
+            continue
+        outcome = _outcome(neutral)
+        nt += outcome == 'target_crash'
+        nn += outcome == 'normal'
+        captures.append((outcome, states))
+    result = {'basis': 'sampled_neutral_captures_not_oracle', 'sampled_cases': len(sampled),
+              'sampled_targets': nt, 'sampled_normals': nn, 'operands': []}
+    if not nt or not nn:
+        return result
+
+    cwe = dataset.patch_format == 'ERM CWE-805'
+    excluded = {'rsp', 'rbp', *address_like}
+    operands = [(name, index, False) for name, index in REGISTER_TO_VAR.items() if name not in excluded]
+    for slot in dataset.observation_plan()['slots']:
+        name = f"o{slot['id']}"
+        if name not in excluded and slot.get('semantic_kind') != 'pointer':
+            operands.append((name, slot['id'], True))
+    columns = {name: ([], [], [0, 0]) for name, _, _ in operands}
+    for outcome, states in captures:
+        ranges = {}
+        invalid = set()
+        for state in states:
+            # Most scalars are below every allocation. Avoid rescanning the
+            # full clamp vector for each of those registers and slots.
+            if cwe:
+                lowest = min((a for a, b in state.clamps if a < b), default=1 << 64)
+            for name, index, slot in operands:
+                if name not in columns:
+                    continue
+                if slot and state.observation_status[index]:
+                    invalid.add(name)
+                    continue
+                raw = state.observation_values[index] if slot else state.registers[index]
+                value = raw & ((1 << 64) - 1) if cwe else wrap64(raw)
+                if _address_literal(value) or (cwe and value >= lowest and
+                                               any(a <= value < b for a, b in state.clamps)):
+                    # Even an unclassified capture can disqualify an entire column.
+                    del columns[name]
+                    continue
+                if outcome is None:
+                    continue
+                bounds = ranges.get(name)
+                if bounds is None:
+                    ranges[name] = [value, value]
+                elif value < bounds[0]:
+                    bounds[0] = value
+                elif value > bounds[1]:
+                    bounds[1] = value
+        # A partially unavailable slot contributes only its valid hits, once per case.
+        if outcome is not None:
+            group = int(outcome == 'normal')
+            for name, bounds in ranges.items():
+                if name in columns:
+                    columns[name][group].append(bounds)
+            for name in invalid:
+                if name in columns:
+                    columns[name][2][group] += 1
+    hints = result['operands']
+    for name, (targets, normals, invalid) in columns.items():
+        hint = _separation_hint(name, targets, normals, invalid, nt, nn)
+        if hint:
+            hints.append(hint)
+    hints.sort(key=lambda hint: (-hint['separation_score'], hint['operand']))
+    del hints[max_hints:]
+    return result
+
+
 def _observations(dataset, record, predicate):
     """Project captured scalar slots; absent/non-OK payloads are never zeros."""
-    from .cases import _observation_states, _prepare_observations, _preview_hits, _project_observations
+    from .cases import _prepare_observations, _preview_hits, _project_observations
     states = _observation_states(dataset, record)
     if not states or not states[0].observation_status:
         return None

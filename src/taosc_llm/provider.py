@@ -25,8 +25,8 @@ class ProviderConfig:
     max_tokens: int = 100000
     timeout_seconds: int = 3600
     host_evaluation_timeout_seconds: int = field(default=10800, kw_only=True)
-    max_turns: int = 128
-    max_tool_calls: int = 256
+    max_turns: int = 256
+    max_tool_calls: int = 512
     reasoning_effort: str | None = None
     openrouter_provider: str | None = None
     openrouter_quantizations: tuple[str, ...] | None = None

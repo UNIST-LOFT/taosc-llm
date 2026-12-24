@@ -205,16 +205,45 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
               "binradar_verification": "not_run", "attempts": [], "rounds": []}
     _start_run(context, result)
     feedback = []
-    results = _ResultStore()
     evaluations = _EvaluationSession()
     evaluated_rounds: dict[str, int] = {}
     prior_evidence = set(context._evidence_ids)
     prior_references = dict(context._references)
     incumbent = None
     incumbent_cases = None
+    checkpoint_cases = None
     # Between rounds keep only the inline canonical snapshot and objective
     # support sets, never an incumbent graph alongside the next evaluation.
     inline = None
+
+    def checkpoint(current, evaluation, encoded, handle):
+        nonlocal checkpoint_cases
+        case_sets = selection_case_sets(evaluation)
+        if not case_sets['known']:
+            return
+        selected, _ = compare_selection(checkpoint_cases, case_sets)
+        if not selected:
+            return
+        objective = _objective(evaluation, case_sets)
+        metadata = {'schema_version': 1, 'run_id': run_id,
+                    'dataset_id': context.dataset.dataset_id, 'context_id': current.context_id,
+                    'status': 'checkpoint', 'round': index + 1,
+                    'predicate': evaluation['predicate'], 'result_id': results.checksum(handle),
+                    'objective': objective, 'admission': _admission(case_sets),
+                    'publication_status': 'not_published', 'verified': False,
+                    'binradar_verification': 'not_run'}
+        try:
+            write_record(run_dir / 'checkpoint.json', metadata, _evaluation=encoded)
+            result['checkpoint'] = {'path': 'checkpoint.json', 'round': index + 1,
+                                    'predicate': metadata['predicate'], 'result_id': metadata['result_id'],
+                                    'objective': objective, 'publication_status': 'not_published'}
+            write_record(run_dir / 'run.json', result, _evaluation=inline)
+        except OSError as error:
+            # Storage failure must abort, not become a model-visible backend_error.
+            raise RuntimeError('failed to persist evaluated candidate checkpoint') from error
+        checkpoint_cases = case_sets
+
+    results = _ResultStore(on_host_evaluation=checkpoint)
     try:
         await _blocking(_check_replay, context)
         with evaluations.validation(context.dataset) as validated:

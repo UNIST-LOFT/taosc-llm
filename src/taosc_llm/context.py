@@ -63,7 +63,8 @@ class _Retained:
 class _ResultStore(Mapping[str, dict]):
     """Session-local handles, never model-supplied filenames or retained report graphs."""
 
-    def __init__(self):
+    def __init__(self, *, on_host_evaluation=None):
+        self._on_host_evaluation = on_host_evaluation
         self._index: dict[str, _Retained] = {}
         self.host_predicates: set[str] = set()
         self._stream = None
@@ -123,9 +124,12 @@ class _ResultStore(Mapping[str, dict]):
                     check()
             handle = context.reference(checksum, kind='r')
             self._index[handle] = _Retained(checksum, len(encoded.data), encoded.fast, source, stored)
-            if evaluation.get('evaluation_mode') == 'host' and 'predicate' in evaluation:
+            host_evaluation = evaluation.get('evaluation_mode') == 'host' and 'predicate' in evaluation
+            if host_evaluation:
                 self.host_predicates.add(evaluation['predicate'])
-            return handle
+        if host_evaluation and self._on_host_evaluation is not None:
+            self._on_host_evaluation(context, evaluation, encoded, handle)
+        return handle
 
     def __getitem__(self, handle: str) -> dict:
         with self._lock:
@@ -153,6 +157,7 @@ class _ResultStore(Mapping[str, dict]):
         with self._lock:
             self._index.clear()
             self.host_predicates.clear()
+            self._on_host_evaluation = None
             if self._stream is not None:
                 self._stream.close()
 
@@ -268,7 +273,7 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
     from .cases import DISCOVERY_LIMIT, case_order, case_records
     from .evidence import oracle_reference, poc_diagnostic
     from .poc import poc_observation
-    from .presentation import observation_inventory, poc_example, sample_cases
+    from .presentation import corpus_separation_hints, observation_inventory, poc_example, sample_cases
     if not isinstance(dataset, PreparedDataset):
         dataset = load_dataset(Path(dataset))
     if type(workers) is not int or not 1 <= workers <= 32:
@@ -324,6 +329,9 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
         }
         from .model_policy import address_like_operands
         projection['address_like_operands'] = address_like_operands(projection)
+        projection['corpus_separation_hints'] = corpus_separation_hints(
+            validated, cache_dir=cache_dir or run_dir / 'cache',
+            address_like=projection['address_like_operands'], initial_records=records)
         resources = files("taosc_llm")
         audit = {"dataset_id": validated.dataset_id,
                  "artifact_hashes": {name: record["sha256"] for name, record in validated.manifest["artifacts"].items()},

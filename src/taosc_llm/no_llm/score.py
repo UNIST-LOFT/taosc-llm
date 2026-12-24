@@ -56,6 +56,8 @@ class Population:
                     label, reason = "excluded", "other-crash"
                 elif source not in ("normal", "target_crash"):
                     reason = "original-evidence-unavailable"
+                elif outcome == "unknown":
+                    reason = "neutral-oracle-unavailable"
                 elif source != outcome:
                     reason = "original-neutral-disagreement"
                 elif outcome in ("normal", "target_crash"):

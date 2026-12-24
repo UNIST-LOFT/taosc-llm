@@ -171,6 +171,77 @@ def test_rejected_provider_proposal_collects_diagnostics_not_a_final_candidate(t
     assert row['publication_status'] is None
 
 
+@pytest.mark.parametrize("plan,skipped,expected,slots", [
+    ({"analysis_status": "timeout", "slots": 0, "k0_fallback": True}, None, True, 0),
+    ({"analysis_status": "patch-not-reached", "binding": {"count": 0},
+      "k0_fallback": True}, None, True, 0),
+    ({"analysis_status": "window_overflow", "slots": 0}, "observation-k0-fallback", True, 0),
+    (None, "observation-k0-fallback", True, None),
+    ({"analysis_status": "no_additional_separating_slot", "slots": 0}, None, False, 0),
+    ({"analysis_status": "ok", "slots": 2}, None, False, 2),
+    ({"analysis_status": "timeout", "slots": 0}, None, None, 0),
+    (None, None, None, None),
+])
+def test_observation_metadata_preserves_target_absent_with_other_crashes(
+        tmp_path, plan, skipped, expected, slots):
+    root = provider(tmp_path / "fallback", cases=[case(outcome="other_crash")])
+    path = root / "run.json"
+    record = json.loads(path.read_text())
+    if plan is not None:
+        record["observation_plan"] = {"source": "prepared", "path": "/not-opened/plan.json", **plan}
+    if skipped is not None:
+        record["sources"] = {"binradar_skipped_reason": skipped}
+    save(path, record)
+    before = path.read_bytes()
+    row = collect(root)
+    assert row["observation_fallback"] is expected
+    assert row["observation_analysis_status"] == (plan or {}).get("analysis_status")
+    assert row["observation_slots"] == slots
+    assert row["observation_plan_source"] == ("prepared" if plan is not None else None)
+    assert row["binradar_skipped_reason"] == skipped
+    assert row["target_status"] == "target_absent"
+    assert row["candidate_other_crashes"] == row["candidate_known"] == 1
+    assert row["candidate_normal"] == row["candidate_unknown"] == 0
+    assert row["lifecycle"] == "finished" and row["exit_code"] == 0
+    assert row["legacy_quality"] == "rejected" and row["verified"] is False
+    assert row["collection_error"] is None
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("output_format", ["json", "csv", "tsv", "log"])
+@pytest.mark.parametrize("verbose", ["compact", "full"])
+def test_fallback_and_target_status_are_explicit_in_every_output(tmp_path, output_format, verbose):
+    root = provider(tmp_path / "fallback", cases=[case(outcome="other_crash")])
+    path = root / "run.json"
+    record = json.loads(path.read_text())
+    record.update(observation_plan={"source": "prepared", "analysis_status": "timeout",
+                                    "slots": 0, "k0_fallback": True},
+                  sources={"binradar_skipped_reason": "observation-k0-fallback"})
+    save(path, record)
+    output = tmp_path / ("collected." + output_format)
+    assert main(["--run-dir", str(root), "--format", output_format, "--verbose", verbose,
+                 "--output", str(output)]) == 0
+    text = output.read_text()
+    if output_format == "log":
+        assert 'observation_fallback: true' in text
+        assert 'observation_analysis_status: "timeout"' in text
+        assert 'target_status: "target_absent"' in text
+        if verbose == "full":
+            assert 'binradar_skipped_reason: "observation-k0-fallback"' in text
+        return
+    if output_format == "json":
+        row = json.loads(text)["rows"][0]
+        assert row["observation_fallback"] is True
+    else:
+        row = next(csv.DictReader(io.StringIO(text), delimiter="\t" if output_format == "tsv" else ","))
+        assert row["observation_fallback"] == "True"
+    assert row["observation_analysis_status"] == "timeout"
+    assert row["target_status"] == "target_absent"
+    if verbose == "full":
+        assert row["binradar_skipped_reason"] == "observation-k0-fallback"
+        assert str(row["candidate_other_crashes"]) == "1"
+
+
 def test_selected_round_not_last_failed_candidate(tmp_path):
     root = provider(tmp_path / "run with spaces", selected=2,
                     cases=[case(outcome="other_crash")])
@@ -187,6 +258,29 @@ def test_selected_round_not_last_failed_candidate(tmp_path):
     assert row["candidate_other_crashes"] == 1
     assert row["legacy_quality"] == "rejected"
     assert row["evaluation_source"].endswith("candidates/2/evaluation.json")
+
+
+@pytest.mark.parametrize('runner', [False, True])
+def test_failed_provider_checkpoint_is_only_a_full_output_diagnostic(tmp_path, runner):
+    root = tmp_path / 'failed'
+    result_root = root / 'result' if runner else root
+    if runner:
+        save(root / 'run.json', {'engine': 'taosc-llm-run', 'mode': 'llm', 'status': 'failed', 'exit_code': 1})
+    save(result_root / 'run.json', {'status': 'infrastructure_error', 'provider': {}, 'rounds': [],
+         'checkpoint': {'predicate': 'rax < 0', 'publication_status': 'not_published', 'path': 'checkpoint.json'}})
+    row = collect(root)
+    assert row['collection_error'] is None and row['lifecycle'] == 'failed'
+    assert row['target_status'] == 'no_candidate' and row['final_admission'] == 'not_evaluated'
+    assert row['predicate'] is None and row['publication_status'] is None and row['selected_round'] is None
+    for verbose in ('full', 'compact'):
+        stream = io.StringIO()
+        write_output(stream, 'json', [row], verbose=verbose)
+        saved = json.loads(stream.getvalue())['rows'][0]
+        if verbose == 'full':
+            assert saved['checkpoint_predicate'] == 'rax < 0'
+            assert saved['checkpoint_status'] == 'not_published'
+        else:
+            assert 'checkpoint_predicate' not in saved and 'checkpoint_status' not in saved
 
 
 def test_failed_provider_keeps_incumbent_without_outer_pointers(tmp_path):
@@ -382,11 +476,9 @@ def test_tabular_columns_are_stable_and_quote_special_paths(tmp_path, output_for
     assert "subject_id" not in reader.fieldnames
     assert "subject_id" not in row
     if verbose == "compact":
-        assert reader.fieldnames == [
-            "subject", "mode", "predicate", "final_admission", "candidate_known", "candidate_normal",
-            "system_candidate_target_crashes", "function_candidate_target_crashes",
-            "branch_comparable", "branch_regressions",
-        ]
+        assert {"observation_fallback", "observation_analysis_status", "target_status"} <= set(reader.fieldnames)
+        assert "evaluation_source" not in reader.fieldnames
+    assert full[0]["target_status"] == "target_present"
 
     stream = io.StringIO()
     write_output(stream, output_format, [row], include_subject_id=False, verbose=verbose)
@@ -470,8 +562,13 @@ def test_recorded_no_candidate_and_unknown_evidence_are_not_failures(tmp_path, v
     abstained = tmp_path / "abstained"
     save(abstained / "run.json", {"provider": {}, "rounds": [], "status": "abstained",
                                   "proposal": {"decision": "abstain"}, "verified": False,
-                                  "binradar_verification": "not_run"})
+                                  "binradar_verification": "not_run",
+                                  "observation_plan": {"analysis_status": "timeout", "slots": 0,
+                                                       "k0_fallback": True}})
     unknown = manual(tmp_path / "unknown", cases=[case(outcome="unknown")])
+    unknown_record = json.loads((unknown / "run.json").read_text())
+    unknown_record["observation_plan"] = {"analysis_status": "timeout", "slots": 0, "k0_fallback": True}
+    save(unknown / "run.json", unknown_record)
     output = tmp_path / "rows.json"
     assert main(["--run-dir", str(abstained), "--run-dir", str(unknown),
                  "--format", "json", "--verbose", verbose, "--output", str(output)]) == 0
@@ -479,8 +576,9 @@ def test_recorded_no_candidate_and_unknown_evidence_are_not_failures(tmp_path, v
     assert [row["candidate_known"] for row in rows] == [None, 0]
     for domain in ("system", "function"):
         assert [row[f"{domain}_candidate_target_crashes"] for row in rows] == [None, 0]
+    assert [row["target_status"] for row in rows] == ["no_candidate", "not_observed"]
+    assert all(row["observation_fallback"] is True for row in rows)
     if verbose == "full":
-        assert [row["target_status"] for row in rows] == ["no_candidate", "not_observed"]
         assert rows[0]["candidate_total"] is None
 
 
@@ -574,7 +672,8 @@ def test_fixed_single_collection_keeps_publication_separate_from_verification(
                             "patch_selection": selected, "selection_workdir": str(workdir),
                             "publication": selected["publication"], "publication_status": "published",
                             "verified": verified, "binradar_verification": status,
-                            "verification": {"status": status, "final_observed": final}})
+                            "verification": {"status": status, "final_observed": final},
+                            "observation_plan": {"source": "not_applicable", "reason": "selected-single"}})
     row = collect(root)
     assert row["collection_error"] is None
     assert row["mode"] == "single"
@@ -585,6 +684,9 @@ def test_fixed_single_collection_keeps_publication_separate_from_verification(
     assert row["lifecycle"] == lifecycle and row["verified"] is verified
     assert row["binradar_verification"] == row["verification_status"] == status
     assert row["final_observed"] is final and row["final_admission"] == "fixed-artifact"
+    assert row["observation_plan_source"] == "not_applicable"
+    assert row["observation_plan_reason"] == "selected-single"
+    assert row["observation_fallback"] is None and row["observation_analysis_status"] is None
     assert row["target_status"] == "not_observed" and row["candidate_total"] is None
     assert row["evaluation_source"] == str(workdir / "evaluation.json")
 

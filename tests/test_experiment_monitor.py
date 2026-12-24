@@ -172,6 +172,48 @@ def test_dead_scheduler_overrides_active_sidecar_and_stops_watch(tmp_path, monke
     assert "llm=1" not in output
 
 
+@pytest.mark.parametrize("status", ["ok", "failed"])
+@pytest.mark.parametrize("historical", [False, True])
+def test_plan_fallback_annotation_preserves_job_and_completion_status(tmp_path, capsys, status, historical):
+    root, _, state = make_campaign(tmp_path)
+    state.update(status="completed" if status == "ok" else "failed", finished=990.0)
+    for cell in state["subjects"]["project/subject"].values():
+        cell.update(status="ok", finished=990.0)
+    state["subjects"]["project/subject"]["post-patch-plan"].update(status=status, exit=0 if status == "ok" else 2)
+    record = {"observation_plan": {"analysis_status": "window_overflow", "slots": 0}}
+    if historical:
+        record["sources"] = {"binradar_skipped_reason": "observation-k0-fallback"}
+    else:
+        record["observation_plan"]["k0_fallback"] = True
+    save(root / "post-patch-plan/project_subject", record)
+    save(root / "state.json", state)
+    before = (root / "state.json").read_bytes()
+    assert monitor.display(str(root), INDEPENDENT) == 0
+    output = capsys.readouterr().out
+    assert f"{status.upper()} [K0 FALLBACK: window_overflow]" in row(output)
+    assert f"post-patch-plan: {status}=1" in output
+    assert f"completed {int(status == 'ok')}/1" in output
+    assert f"failed {int(status == 'failed')}/1" in output
+    assert (root / "state.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("plan,status", [
+    ({"analysis_status": "no_additional_separating_slot", "slots": 0}, "ok"),
+    (None, "ok"),
+    ({"source": "not_applicable", "reason": "selected-single"}, "skipped"),
+    ({"analysis_status": "timeout", "k0_fallback": True}, "skipped"),
+])
+def test_ordinary_legacy_and_skipped_single_plans_are_not_labelled_fallback(tmp_path, capsys, plan, status):
+    root, _, state = make_campaign(tmp_path)
+    state["subjects"]["project/subject"]["post-patch-plan"]["status"] = status
+    save(root / "post-patch-plan/project_subject", {"observation_plan": plan})
+    save(root / "state.json", state)
+    assert monitor.display(str(root), INDEPENDENT) == 0
+    output = capsys.readouterr().out
+    assert "FALLBACK" not in output
+    assert f"post-patch-plan: {status}=1" in output
+
+
 def test_historical_manifest_uses_supplied_independent_stages(tmp_path, capsys):
     root, _, _ = make_campaign(tmp_path, stages=INDEPENDENT, historical=True)
     assert monitor.display(str(root), INDEPENDENT) == 0

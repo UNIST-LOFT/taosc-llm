@@ -104,9 +104,8 @@ def test_cwe_stack_atoms_use_complete_cells_in_every_capture():
     rows = [snapshot(clamps=((100, 200),), stack=bytes(32)),
             snapshot(clamps=((100, 200),), stack=bytes(7))]
     pool = atoms(CWE, rows, SearchLimits(max_atoms=512))
-    assert any("uint8_t" in atom for atom in pool)
-    assert any("uint16_t" in atom for atom in pool)
-    assert any("uint32_t" in atom for atom in pool)
+    for width in (8, 16, 32):
+        assert any(f"((uint{width}_t *)s->rsp)[0]" in atom for atom in pool)
     assert not any("uint64_t" in atom for atom in pool)
     assert all(parse_candidate(CWE, atom).required_stack_bytes <= 7 for atom in pool)
     assert all(f"{scale} * s->rax" in " ".join(pool) for scale in (1, 2, 4, 8))
@@ -130,7 +129,7 @@ def test_atoms_are_deterministic_bounded_diverse_and_not_only_thresholds():
     assert len(pool) == limits.max_atoms
     descriptors = [parse_candidate(GENERIC, atom).descriptor for atom in pool]
     assert len(set(descriptors)) == len(pool)
-    for register in predicates.REGISTER_TO_VAR:
+    for register in predicates.REGISTER_TO_VAR.keys() - {"rsp", "rbp"}:
         assert any(register in atom.split() for atom in pool)
     for operation in ("+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"):
         assert any(f" {operation} " in atom for atom in pool)
@@ -139,6 +138,16 @@ def test_atoms_are_deterministic_bounded_diverse_and_not_only_thresholds():
     assert any("min64" in atom or "max64" in atom for atom in pool)
     assert all(len(atom.encode()) <= predicates.MAX_SOURCE_BYTES for atom in pool)
     assert len(atoms(GENERIC, rows, SearchLimits(max_atoms=7))) == 7
+
+
+@pytest.mark.parametrize("policy", ["balanced", "stratified-v2"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_generic_zero_slot_atoms_exclude_stack_registers_without_shifting_values(policy, depth):
+    rows = [snapshot(rsp=123, rbp=456, r8=789, r15=987), snapshot(rsp=124, rbp=457, r8=790, r15=988)]
+    limits = SearchLimits(search_policy=policy, operand_depth=depth, max_atoms=512)
+    pool = atoms(GENERIC, rows, limits)
+    assert all("rsp" not in atom and "rbp" not in atom for atom in pool)
+    assert "r8 == 789" in pool and "r15 == 987" in pool
 
 
 def test_operand_depth_bounds_expansion_and_allows_nested_operands():

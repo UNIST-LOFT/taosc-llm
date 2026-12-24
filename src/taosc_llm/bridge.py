@@ -92,6 +92,16 @@ def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, se
     identity = {"schema_version": 1, "context_id": context.context_id}
     return (context.initial_prompt() + "\nHost client budgets (not provider maxima): " + json.dumps(budgets)
             + ". Only test_candidate uses the separate cumulative host evaluation budget."
+            + " Each tool reply reports used/remaining/limit for tool_calls, model_turns and rounded host_evaluation_seconds."
+            + " Invalid requests and automatic host evaluations spend tool calls too. At 80% of any budget, stop broad"
+            + " exploration and finish with the best tested candidate, or abstain if none is suitable."
+            + " With zero tool calls remaining or on the final model turn, tools are removed: submit your final JSON."
+            + " evaluate_predicate itself is offline. During synthesis, eligible results with no known traps and more"
+            + " unknown than known outcomes may trigger automatic_host_evaluation: a separate test_candidate of the same"
+            + " predicate, costing one more tool call and host time. It skips already host-tested predicates and pauses"
+            + " at 80% tool usage (limits >=10) or low host headroom. If needed, explicitly call test_candidate."
+            + " For get_case/list_cases host candidate witnesses use automatic_host_evaluation.result.result_id,"
+            + " not the outer offline result_id. Offline inference never becomes execution evidence."
             + " Automatic context summaries share max_turns and the synthesis time budget;"
             + " summaries are fallible memory, not new evidence. Retrieve exact host details when needed."
             + " Synthesis phase: inspect the supplied inline evidence; evaluate the exact final predicate."

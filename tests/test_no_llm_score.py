@@ -109,13 +109,21 @@ def test_unknown_original_and_changed_reachability_cannot_improve_population():
     assert population.cases["system:1"]["reason"] == "original-neutral-reachability-disagreement"
 
 
-def test_original_neutral_disagreement_is_evidence_gap():
+@pytest.mark.parametrize("outcome,reason", [
+    ("unknown", "neutral-oracle-unavailable"),
+    ("normal", "original-neutral-disagreement"),
+    ("other_crash", "original-neutral-disagreement"),
+])
+def test_unconfirmed_neutral_target_is_evidence_gap(outcome, reason):
     value = row("system:0")
-    value["report"]["neutral_baseline"]["outcome"] = "normal"
+    neutral = value["report"]["neutral_baseline"]
+    neutral["outcome"] = outcome
+    if outcome == "unknown":
+        neutral["reason"] = "oracle-unavailable"
     population = Population.from_evaluation({"cases": [value]})
-    assert not population.crashes
+    assert not population.active
     assert population.gaps == {"system:0"}
-    assert population.cases["system:0"]["reason"] == "original-neutral-disagreement"
+    assert population.cases["system:0"]["reason"] == reason
 
 
 @pytest.mark.parametrize("comparison,regression", [("different", True), ("equal", False), ("unavailable", False)])

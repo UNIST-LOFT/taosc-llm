@@ -25,7 +25,10 @@ from .collection_metrics import METRIC_FIELDS, candidate_admission, collect_metr
 
 ROW_FIELDS = (
     "subject", "run", "run_directory", "mode", "lifecycle",
-    "exit_code", "run_error", "synthesis_status", "selected_round", "predicate",
+    "exit_code", "run_error", "observation_fallback", "observation_analysis_status",
+    "observation_slots", "observation_plan_source", "observation_plan_reason",
+    "binradar_skipped_reason", "synthesis_status", "selected_round", "predicate",
+    "checkpoint_predicate", "checkpoint_status",
     "termination", "legacy_quality", "publication_status", "final_admission", "verified",
     "binradar_verification", "selection", "patch_format", "patch_location", "patch_destination",
     "artifact_kind", "artifact_path", "artifact_sha256", "verification_status", "final_observed",
@@ -33,7 +36,8 @@ ROW_FIELDS = (
 )
 COLUMNS = ROW_FIELDS + METRIC_FIELDS
 _COMPACT_COLUMNS = (
-    "subject", "mode", "predicate", "final_admission", "candidate_known", "candidate_normal",
+    "subject", "mode", "observation_fallback", "observation_analysis_status",
+    "predicate", "final_admission", "target_status", "candidate_known", "candidate_normal",
     "system_candidate_target_crashes", "function_candidate_target_crashes",
     "branch_comparable", "branch_regressions",
 )
@@ -143,7 +147,7 @@ def _path(value: object, base: Path) -> Path:
 def _compact(record: dict) -> dict:
     """Discard repeated round evaluations before opening the selected report."""
     keys = ("engine", "mode", "status", "exit_code", "error", "predicate", "termination",
-            "selected_round", "quality", "publication_status", "verified",
+            "selected_round", "quality", "publication_status", "verified", "checkpoint",
             "binradar_verification", "result_record", "result_directory", "synthesis_result")
     result = {key: record[key] for key in keys if key in record}
     proposal = record.get("proposal")
@@ -237,6 +241,35 @@ def _mode(record: dict) -> str:
 
 
 def _apply_metadata(row: dict, summary: dict) -> None:
+    checkpoint = summary.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        if isinstance(checkpoint.get("predicate"), str):
+            row["checkpoint_predicate"] = checkpoint["predicate"]
+        if isinstance(checkpoint.get("publication_status"), str):
+            row["checkpoint_status"] = checkpoint["publication_status"]
+    plan = summary.get("observation_plan")
+    if isinstance(plan, dict):
+        for source, destination in (("analysis_status", "observation_analysis_status"),
+                                    ("source", "observation_plan_source"),
+                                    ("reason", "observation_plan_reason")):
+            if isinstance(plan.get(source), str):
+                row[destination] = plan[source]
+        slots = plan.get("slots")
+        if slots is None and isinstance(plan.get("binding"), dict):
+            slots = plan["binding"].get("count")
+        if type(slots) is int and slots >= 0:
+            row["observation_slots"] = slots
+        fallback = plan.get("k0_fallback")
+        if type(fallback) is bool:
+            row["observation_fallback"] = fallback
+        elif plan.get("analysis_status") in ("ok", "no_additional_separating_slot"):
+            row["observation_fallback"] = False
+    sources = summary.get("sources")
+    if isinstance(sources, dict) and isinstance(sources.get("binradar_skipped_reason"), str):
+        row["binradar_skipped_reason"] = sources["binradar_skipped_reason"]
+        # Historical runners may retain the owned-mutation skip without the flag.
+        if sources["binradar_skipped_reason"] == "observation-k0-fallback":
+            row["observation_fallback"] = True
     row["synthesis_status"] = summary.get("status")
     for key in ("selected_round", "predicate", "termination", "publication_status",
                 "verified", "binradar_verification"):
