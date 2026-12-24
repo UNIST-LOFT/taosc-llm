@@ -134,8 +134,14 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
     if not frames:
         raise ValueError("mutation evidence lacks a committed baseline")
     reference = binradar_baseline.reference_from_baseline(frames[0])
+    version = binradar_evidence.evidence_version(evidence, binradar_evidence.EvidenceKind.BINRADAR)
+    # Archives without this field predate finding stops. Never grant v8 live
+    # semantics to them, or to compact v5 without an explicit producer policy.
+    policy = context.get("memcheck_policy", "coverage-v7")
+    if (policy == "coverage-v8") != (version == 5):
+        raise ValueError("mutation capture policy/evidence version mismatch")
     request = binradar_feedback.FeedbackExportRequest(str(workdir), str(run), binary, "", "", 0,
-              lambda _: None, (), poc_memcheck_policy=binradar_verifier.MEMCHECK_POLICY)
+              lambda _: None, (), poc_memcheck_policy=policy)
     pairs = binradar_feedback._validated_mutations(request, reference, evidence_path=evidence, frames=frames)
     cases = []
     for (snapshot, sidecar), frame, group, data, raw, states in pairs:
@@ -170,6 +176,13 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
                    "complete": True, "descriptor": "p0",
                    "observation": observation,
                    "sidecar": metadata, "oracle": "selected-artifact-attempt1", "patch_id": 0}
+        if version == 5:
+            capture.update(finding_stopped=group.finding_stopped,
+                           poc_finding_stopped=data["poc-finding-stopped"],
+                           memcheck_policy=policy, evidence_version=version)
+            outcome["finding_stopped"] = group.finding_stopped
+            if group.finding_stopped:
+                outcome["process_outcome"] = "unknown"
         if frame.external_unsupported:
             capture["external_unsupported"] = True
         cases.append({"id": f"function:{iteration}", "domain": "function", "input_path": None,

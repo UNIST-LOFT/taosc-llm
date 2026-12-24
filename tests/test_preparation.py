@@ -9,7 +9,7 @@ import zlib
 
 import pytest
 from elftools.elf.elffile import ELFFile
-from binradar import binradar_feedback_capture, binradar_verifier, observation_plan
+from binradar import binradar_evidence, binradar_feedback_capture, binradar_verifier, observation_plan
 from binradar import binradar_taosc_predicates as predicates
 from taosc_llm import analysis
 from taosc_llm.dataset import canonical, load_dataset, sha256
@@ -232,18 +232,26 @@ def _frame(payload, *, timeout_excluded=True, external_unsupported=False):
 
 
 def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
-                    timeout_excluded=True):
+                    timeout_excluded=True, evidence_version=4, finding_stopped=False):
     run = tmp_path / "mutation"
     directory = run / "binradar-feedback"
     directory.mkdir(parents=True)
     binradar_feedback_capture.write_mutation_context(
         str(run), workdir=str(work), artifact=str(work / "fixture.brcached"),
         candidates=[], input_file=str(work / "poc"), configuration_file="generate-binradar.env")
+    context_path = run / "feedback-capture/mutation.json"
+    context = json.loads(context_path.read_text())
+    if evidence_version == 4:
+        context.pop("memcheck_policy", None)  # An unchanged historical context.
+    else:
+        context["memcheck_policy"] = "coverage-v8"
+    context_path.write_text(json.dumps(context))
     def group(crash, missing=False):
-        # One typed v4 patch0 group, member 0; a null vector stays distinct from empty.
-        return struct.pack("<IBBHQII", 0, 2 if crash else 1, 1 if missing else 0, 1 if crash else 0,
+        flags = int(missing) | (binradar_evidence.BINRADAR_GROUP_FINDING_STOP if finding_stopped and crash else 0)
+        source = (2 if finding_stopped else 1) if crash else 0
+        return struct.pack("<IBBHQII", 0, 2 if crash else 1, flags, source,
                            0x1234 if crash else 0, 0 if missing else 1, 1) + (b"\0" if missing else b"\0\0")
-    evidence = struct.pack("<8sHHI", b"BRDATAB1", 4, 3, 0)
+    evidence = struct.pack("<8sHHI", b"BRDATAB1", evidence_version, 3, 0)
     evidence += _frame(struct.pack("<II", 1, 1) + group(oracle),
                        timeout_excluded=timeout_excluded)
     second = _frame(struct.pack("<II", 2, 1) + group(oracle, unknown),
@@ -259,17 +267,20 @@ def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
     payload += b"\0" * predicates.CACHED_SNAPSHOT_REGS.size + bytes(range(stack_size))
     (directory / f"{stem}.brch").write_bytes(payload)
     valid = str(oracle).lower()
-    source = "guest-signal" if oracle else "unavailable"
+    source = ("provenance-access" if finding_stopped else "guest-signal") if oracle else "unavailable"
     fault = "1234" if oracle else "0"
     outcome = "crash" if oracle else "normal"
     result = "malicious" if oracle else "benign"
+    sidecar_version = 4 if evidence_version == 5 else 3
+    stop = str(finding_stopped and oracle).lower()
+    stop_fields = f" [finding-stopped {stop}] [poc-finding-stopped {stop}]" if sidecar_version == 4 else ""
     (directory / f"{stem}.sbsv").write_text(
-        f"[binradar-feedback] [version 3] [iteration 2] [patch 0] [snapshot-file {stem}.brch] "
+        f"[binradar-feedback] [version {sidecar_version}] [iteration 2] [patch 0] [snapshot-file {stem}.brch] "
         f"[snapshot-count 1] [branches 0] [outcome {outcome}] [fault-addr {fault}] "
         f"[fault-valid {valid}] [fault-source {source}] [poc-fault-addr {fault}] "
         f"[poc-fault-valid {valid}] [poc-fault-source {source}] [same-fault {valid}] "
         f"[result {result}] [mutation-writes 0] [fault-image none] [fault-image-offset 0] "
-        "[poc-fault-image none] [poc-fault-image-offset 0]\n")
+        f"[poc-fault-image none] [poc-fault-image-offset 0]{stop_fields}\n")
     return run
 
 
@@ -282,9 +293,67 @@ def test_imports_committed_mutation_and_typed_oracle(tmp_path, family, stack_siz
     dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
     capture = dataset.case("function:2")["capture"]
     assert capture["same_crash"] is True
+    assert "finding_stopped" not in capture
+    assert "memcheck_policy" not in capture
     assert capture["branches"] == [0]
     assert [state.stack for state in dataset.snapshots(capture)] == [bytes(range(stack_size))]
     assert dataset.manifest["oracles"]["mutation_reference"]["address"] == 0x1234
+
+
+def test_finding_stop_import_supplies_only_authenticated_oracle_rejection(tmp_path):
+    from taosc_llm import evaluation
+    from taosc_llm.evidence import mutation_provenance
+
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work, evidence_version=5, finding_stopped=True)
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    case = dataset.case("function:2")
+    committed = case["capture"]
+    assert committed["finding_stopped"] is committed["poc_finding_stopped"] is True
+    assert committed["memcheck_policy"] == "coverage-v8"
+    assert committed["outcome"]["outcome"] == "crash"
+    assert committed["outcome"]["process_outcome"] == "unknown"
+    assert mutation_provenance(dataset, case)["status"] == "available"
+    result = evaluation.evaluate_dataset(dataset, "rax != 0", execute=False, include_poc=False,
+        case_ids=["function:2"], cache_dir=tmp_path / "cache")
+    assert result["status"] == "reject_same_crash"
+    assert result["verified"] is False
+    observation = result["cases"][0]["report"]["candidate"]
+    assert observation["outcome"] == "target_crash"
+    assert observation["finding_stopped"] is True
+    assert observation["process_outcome"] == "unknown"
+
+
+@pytest.mark.parametrize("defect", ["observed-flag", "poc-flag", "partial-header", "partial-brch", "missing-policy"])
+def test_finding_stop_import_rejects_unbound_or_partial_evidence(tmp_path, defect):
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work, evidence_version=5, finding_stopped=True)
+    sidecar = next((mutation / "binradar-feedback").glob("*.sbsv"))
+    if defect in ("observed-flag", "poc-flag", "partial-header"):
+        text = sidecar.read_text()
+        token = "[poc-finding-stopped true]" if defect == "poc-flag" else "[finding-stopped true]"
+        sidecar.write_text(text.replace(token, "" if defect == "partial-header" else token.replace("true", "false")))
+    elif defect == "partial-brch":
+        path = next((mutation / "binradar-feedback").glob("*.brch"))
+        path.write_bytes(path.read_bytes()[:-1])
+    else:
+        path = mutation / "feedback-capture/mutation.json"
+        context = json.loads(path.read_text())
+        del context["memcheck_policy"]
+        path.write_text(json.dumps(context))
+    with pytest.raises(ValueError):
+        prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    assert not (tmp_path / "dataset").exists()
+
+
+def test_current_normal_import_does_not_invent_a_finding_stop(tmp_path):
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work, evidence_version=5, oracle=False)
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    committed = dataset.case("function:2")["capture"]
+    assert committed["finding_stopped"] is False
+    assert committed["outcome"]["outcome"] == "normal"
+    assert "process_outcome" not in committed["outcome"]
 
 
 @pytest.mark.parametrize("strict", [True, False])

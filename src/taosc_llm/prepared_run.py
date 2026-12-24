@@ -19,7 +19,8 @@ def selection_inputs(selection: dict) -> dict[str, str]:
             if Path(item["path"]).parts[0] not in ("out", "trials", "concrete")}
 
 
-PREPARED_VERSION = 1
+# v2 requires the finding-stop-aware live producer contract.
+PREPARED_VERSION = 2
 
 
 def build_identity() -> dict:

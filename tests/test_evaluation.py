@@ -1144,6 +1144,12 @@ def test_prepared_reuse_ignores_python_edits_but_preserves_binary_hashes(tmp_pat
         'exit_code': 0, 'options': {'stop_after': 'preparation'}, 'patch_selection': selection,
         'prepared_manifest_sha256': digest}))
     source.write_text('# before resume')
+    if legacy:
+        # Historical evidence remains readable, but an old prepared producer
+        # layout cannot silently authorize a new finding-stop live run.
+        with pytest.raises(ValueError, match='build implementation changed'):
+            prepared_run.load(root, selection, plan, binding)
+        return
     files, actual = prepared_run.load(root, selection, plan, binding)
     assert actual == digest
     prepared_run.restore(root, tmp_path / 'restored', files, selection, binding)

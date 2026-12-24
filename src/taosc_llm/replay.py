@@ -351,9 +351,13 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
         if identity is not None:
             raise ReplayError("unobserved replay case carries candidate state")
         return None
-    fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse", "observation"}
+    fields = {"mutation", "path", "sha256", "descriptor", "patch_id", "reuse", "observation",
+              "finding_stopped"}
     if not isinstance(identity, dict) or set(identity) != fields:
         raise ReplayError("available replay case has no complete capture identity")
+    if (type(identity["finding_stopped"]) is not bool
+            or identity["finding_stopped"] and row["outcome"] == "normal"):
+        raise ReplayError("replay capture finding-stop/outcome mismatch")
     if identity["observation"] != dataset.observation_binding():
         raise ReplayError("replay capture observation plan identity mismatch")
     if type(identity["mutation"]) is not int or identity["mutation"] != row["mutation"]:
@@ -418,7 +422,11 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
                    "descriptor": descriptor, "branches": branches,
                    "observation": identity["observation"],
                    "complete": True, "patch_id": identity["patch_id"],
-                   "outcome": {"outcome": row["outcome"]},
+                   "finding_stopped": identity["finding_stopped"],
+                   "memcheck_policy": "coverage-v8",
+                   "outcome": {"outcome": row["outcome"],
+                               "finding_stopped": identity["finding_stopped"],
+                               **({"process_outcome": "unknown"} if identity["finding_stopped"] else {})},
                    "same_crash": row["outcome"] == "target-crash"}
         snapshots = _validated_snapshots(dataset, capture, metadata)
         if _vector(descriptor, snapshots, dataset=dataset) != branches or \
@@ -457,7 +465,8 @@ def _case_result(dataset, row: dict, candidate) -> dict:
         "reuse": row["capture"]["reuse"] if capture is not None else None,
         "offline_branches": None,
         "first_divergence": None,
-        "outcome": {"outcome": "unavailable" if outcome == "ignored" else outcome},
+        "outcome": capture["outcome"] if capture is not None else {
+            "outcome": "unavailable" if outcome == "ignored" else outcome},
         **({"ignored": True} if outcome == "ignored" else {}),
         "verified": False,
     }

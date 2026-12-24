@@ -13,6 +13,17 @@ same cached runtime (BRCH v4 writes; v3 and v4 reads):
 > - ERM synthesis evaluation is rejection-only (`verified=false`), not proof of repair or BinRadar `FINAL`. (For an authenticated **Single** selection, `taosc-llm-run` bypasses synthesis and runs ordinary BinRadar setup/FINAL.)
 > - Native execution runs under the caller's container permissions and limits—not a security sandbox.
 
+Mutation imports support current `coverage-v8` compact v5 / feedback v4 captures
+and historical v7 / v4 / v3 archives without relabelling them. Current resident
+replay captures require explicit `finding_stopped` booleans; deploy compatible
+BinRadar/tracer peers together. A finding stop is an authenticated oracle
+rejection with `process_outcome=unknown`, not a guest signal or normal exit.
+Such captures can supply baseline/mutation data and reject candidates, but the
+stopped observation itself cannot establish normal completion or repair. A
+separately completed normal candidate can still show observed oracle improvement
+under rejection-only scoring, never general repair/FINAL verification. Incomplete
+captures and mismatched stop flags are unavailable.
+
 ---
 
 ## Setup

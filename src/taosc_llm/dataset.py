@@ -81,6 +81,31 @@ def _capture_selector(capture: dict) -> int:
     return selector
 
 
+def _finding_stopped(capture: dict, *, outcome=None) -> bool:
+    """Validate controlled-stop metadata without inventing a guest outcome."""
+    if outcome is None:
+        outcome = capture.get("outcome")
+    outcome = outcome if isinstance(outcome, dict) else {}
+    stopped = capture.get("finding_stopped", False)
+    if type(stopped) is not bool:
+        raise ValueError("capture-finding-stop-mismatch")
+    for key in ("finding_stopped", "finding-stopped"):
+        if key in outcome and (type(outcome[key]) is not bool or outcome[key] != stopped):
+            raise ValueError("capture-finding-stop-mismatch")
+    policy, version = capture.get("memcheck_policy"), capture.get("evidence_version")
+    if ((policy == "coverage-v8" or version == 5) and "finding_stopped" not in capture):
+        raise ValueError("capture-finding-stop-unavailable")
+    if stopped and (capture.get("finding_stopped") is not True
+            or capture.get("complete") is not True
+            or outcome.get("outcome") not in ("crash", "target-crash", "other-crash")
+            or outcome.get("process_outcome") != "unknown"
+            or policy not in (None, "coverage-v8") or version not in (None, 5)
+            or outcome.get("fault_source", "provenance-access") not in
+            ("provenance-access", "syscall-request")):
+        raise ValueError("capture-finding-stop-outcome-mismatch")
+    return stopped
+
+
 class _UnknownCase(ValueError):
     """An inventory miss, distinct from invalid evidence for a known case."""
 
@@ -193,6 +218,7 @@ class PreparedDataset:
                         or (case.get("observation") or {}).get("outcome") in ("timeout", "cancelled")):
                     raise ValueError("timeout or cancelled function evidence cannot be reused")
             if capture is not None:
+                _finding_stopped(capture)
                 _encoded_record(capture)
                 self._prepared_states[id(capture)] = None
             if strict_verify:
@@ -287,6 +313,7 @@ class PreparedDataset:
         return list(self._checked_snapshots(capture))
 
     def _checked_snapshots(self, capture: dict) -> tuple[predicates.CachedSnapshot, ...]:
+        _finding_stopped(capture)
         if capture.get("observation") != self.observation_binding():
             raise ValueError("capture observation plan identity mismatch")
         if capture.get("complete") is not True:

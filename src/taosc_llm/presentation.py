@@ -24,6 +24,12 @@ def _outcome(observation):
     return None
 
 
+def _project_finding_stops(result, report, roles):
+    for role in roles:
+        if report.get(role, {}).get('finding_stopped') is True:
+            result.setdefault('finding_stops', {})[role] = {'process_outcome': 'unknown'}
+
+
 def _mutation(report):
     mutation = report.get('mutation', {})
     if mutation.get('status') != 'available' or not mutation.get('writes'):
@@ -59,6 +65,7 @@ def compact_case(dataset, report, *, predicate=None):
         outcome = observation.get('outcome') if observation.get('applicable', True) else None
         if outcome in ('target_crash', 'normal', 'other_crash'):
             result[role] = outcome
+    _project_finding_stops(result, report, ('original_baseline', 'neutral_baseline', 'candidate'))
     quality = report.get('quality') or classify_quality(report)
     result['quality'] = {key: quality[key] for key in ('category', 'reasons', 'branch_difference') if key in quality}
     activation = report.get('activation', {})
@@ -372,6 +379,7 @@ def _example(dataset, record, predicate):
     report = record['report']
     basis, outcome = _basis(record)
     result = {'case_id': report['case_id'], 'basis': basis, 'outcome': outcome}
+    _project_finding_stops(result, report, (basis, 'neutral_baseline') if basis == 'candidate' else (basis,))
     if basis == 'candidate':
         neutral = report.get('neutral_baseline', {})
         if neutral.get('compatible_control') is True and _outcome(neutral) is not None:
@@ -512,6 +520,7 @@ def poc_example(dataset, private_observation, *, records=()):
         outcome = _outcome(report.get(role, {}))
         if outcome is not None:
             result[role] = outcome
+    _project_finding_stops(result, report, ('original_baseline', 'neutral_baseline'))
     from .cases import _prepare_observations
     record = {'case': case, 'evaluated': evaluated, 'report': report}
     _prepare_observations(dataset, [*records, record])

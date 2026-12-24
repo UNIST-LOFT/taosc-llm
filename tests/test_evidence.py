@@ -205,6 +205,70 @@ def test_function_prepared_neutral_and_replay_other_crash_are_distinct(dataset):
     assert report['mutation']['status'] == 'unavailable'
 
 
+def _stopped_function_case(dataset):
+    committed = capture(dataset, same=True)
+    committed.update(finding_stopped=True, memcheck_policy='coverage-v8', evidence_version=5)
+    committed['outcome'].update(finding_stopped=True, process_outcome='unknown',
+                                fault_source='provenance-access')
+    case = {**dataset.rows[0], 'id': 'function:7', 'domain': 'function', 'capture': committed}
+    dataset.rows = [case]
+    dataset.manifest['oracles']['mutation_reference'] = {
+        'address': 33, 'source': 'provenance-access', 'image': None, 'offset': None}
+    return case
+
+
+def test_stopped_oracle_rejection_never_claims_guest_completion(dataset):
+    from taosc_llm.presentation import compact_case
+    case = _stopped_function_case(dataset)
+    report = project_case(dataset, case, observed(case['capture']))
+    assert report['candidate']['outcome'] == 'target_crash'
+    assert report['candidate']['finding_stopped'] is True
+    assert report['candidate']['process_outcome'] == 'unknown'
+    assert report['quality']['category'] == 'target_miss'
+    assert not report['transition']['fired_and_target_to_normal']
+    stops = {role: {'process_outcome': 'unknown'} for role in ('neutral_baseline', 'candidate')}
+    assert compact_case(dataset, report)['finding_stops'] == stops
+    from taosc_llm.presentation import sample_cases
+    examples = sample_cases(dataset, [{'case': case, 'evaluated': observed(case['capture']), 'report': report}])
+    assert examples['crash'][0]['finding_stops'] == stops
+    assert examples['crash'][0]['outcome'] == 'target_crash'
+
+
+def test_stopped_baseline_allows_separately_completed_normal_improvement(dataset):
+    case = _stopped_function_case(dataset)
+    descriptor = parse_candidate(dataset.patch_format, '1').descriptor
+    candidate = capture(dataset, branches=(1,), values=(1,), descriptor=descriptor,
+                        normal=True, same=False)
+    report = project_case(dataset, case, observed(candidate, same=False))
+    assert report['neutral_baseline']['finding_stopped'] is True
+    assert report['neutral_baseline']['process_outcome'] == 'unknown'
+    assert report['candidate']['process_outcome'] == 'normal'
+    assert report['quality']['category'] == 'improved'
+    assert report['transition']['fired_and_target_to_normal'] is True
+
+
+@pytest.mark.parametrize('defect', ['mismatch', 'normal', 'partial', 'process-outcome'])
+def test_invalid_stopped_capture_cannot_supply_an_outcome_or_reuse(dataset, tmp_path, defect):
+    case = _stopped_function_case(dataset)
+    committed = case['capture']
+    if defect == 'mismatch':
+        committed['finding_stopped'] = False
+    elif defect == 'normal':
+        committed['outcome']['outcome'] = 'normal'
+    elif defect == 'partial':
+        committed['complete'] = False
+    else:
+        committed['outcome']['process_outcome'] = 'crash'
+    result = evaluation.evaluate_dataset(dataset, 'rax != 0', execute=False, include_poc=False,
+                                         cache_dir=tmp_path / 'cache')
+    assert result['cases'][0]['status'] == 'unavailable'
+    report = project_case(dataset, case, observed(committed))
+    assert report['candidate']['outcome'] == 'unknown'
+    assert report['candidate']['process_outcome'] == 'unknown'
+    assert report['activation']['status'] == 'unknown'
+    assert report['quality']['category'] != 'improved'
+
+
 def test_summary_keeps_domains_unknown_denominators_and_reason_groups(dataset):
     case = dataset.rows[0]
     first = project_case(dataset, case, {'reason': 'branch-divergence'})

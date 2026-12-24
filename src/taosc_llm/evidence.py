@@ -186,6 +186,16 @@ def _observation(dataset, case, record, *, artifact, source, metadata, descripto
     observed = outcome.get('outcome')
     if observed is None:
         observed = {'ok': 'normal', 'crash': 'crash'}.get(outcome.get('exit'))
+    from .dataset import _finding_stopped
+    stop_invalid = False
+    stopped = (isinstance(capture, dict) and capture.get('finding_stopped') is True
+               or outcome.get('finding_stopped', outcome.get('finding-stopped')) is True)
+    try:
+        _finding_stopped(capture if isinstance(capture, dict) else record, outcome=outcome)
+    except (ValueError, TypeError):
+        stop_invalid = True
+        branches = None
+        capture_status = {'status': 'invalid', 'total_hits': None}
     same = None
     if record.get('status') == 'reject_same_crash':
         same = True
@@ -205,6 +215,8 @@ def _observation(dataset, case, record, *, artifact, source, metadata, descripto
     if isinstance(capture, dict) and (capture.get('artifact_sha256') != artifact
             or (record.get('source') == 'prepared-neutral' and branches is None)):
         category = 'unknown'
+    if stop_invalid or stopped and branches is None:
+        category = 'unknown'
     reason = _reason(record.get('reason'),
                      'oracle-unavailable' if observed == 'crash' and same is None
                      else 'outcome-unavailable' if category == 'unknown' else 'observed')
@@ -215,9 +227,15 @@ def _observation(dataset, case, record, *, artifact, source, metadata, descripto
             or record.get('domain', case['domain']) != case['domain']):
         category, reason, branches = 'unknown', 'observation-case-mismatch', None
         capture_status = {'status': 'invalid', 'total_hits': None}
+    process_outcome = outcome.get('process_outcome')
+    if stopped or stop_invalid:
+        process_outcome = 'unknown'
+    elif process_outcome not in ('normal', 'crash', 'unknown'):
+        process_outcome = 'normal' if observed == 'normal' else 'unknown'
     result = {'outcome': category, 'reason': reason, 'applicable': True,
               'capture': capture_status, 'evidence_source': _reason(record.get('source'), source),
               'artifact_sha256': artifact, 'observed_fault': _fault(outcome),
+              'finding_stopped': bool(stopped), 'process_outcome': process_outcome,
               'reuse': record.get('reuse') if record.get('reuse') in
               ('fresh', 'exact-descriptor', 'full-vector-equivalent') else None}
     return result, branches
@@ -246,9 +264,10 @@ def _mutation_provenance(dataset, case):
             'complete_state': False}
 
 
-def _mutation_parser():
+def _mutation_parser(version):
     parser = sbsv.parser()
-    parser.add_schema(binradar_feedback._FEEDBACK_SCHEMA)
+    parser.add_schema(binradar_feedback._FEEDBACK_SCHEMA_V4 if version == 4
+                      else binradar_feedback._FEEDBACK_SCHEMA)
     parser.add_schema(binradar_feedback._MUTATION_SCHEMA)
     return parser
 
@@ -268,14 +287,24 @@ def _read_mutation_provenance(dataset, case):
                 else dataset._verify(sidecar).read_text())
         # Detached parsing retains schemas, never rows. The enclosing provenance
         # memo serializes access; the parser expires with the validation scope.
-        parser = _memo(dataset, 'mutation-parser', None, _mutation_parser)
+        version = 4 if capture.get('evidence_version') == 5 else 3
+        parser = _memo(dataset, 'mutation-parser', version, lambda: _mutation_parser(version))
         with StringIO(text) as stream:
             header = parser.parse_line_detached(stream.readline())
             if (header is None or header.get_name() != 'binradar-feedback'
-                    or header['version'] != 3 or header['iteration'] != int(case['id'].split(':', 1)[1])
+                    or header['version'] != version or header['iteration'] != int(case['id'].split(':', 1)[1])
                     or header['patch'] != capture.get('patch_id', 0)
                     or capture.get('descriptor') != 'p0'):
                 raise ValueError('mutation-header-unavailable')
+            from .dataset import _finding_stopped
+            stopped = _finding_stopped(capture)
+            if ((header['version'] == 3 and stopped)
+                    or (header['version'] == 4 and
+                        (header['finding-stopped'] != stopped
+                         or header['poc-finding-stopped'] != capture.get('poc_finding_stopped')
+                         or capture.get('evidence_version') != 5
+                         or capture.get('memcheck_policy') != 'coverage-v8'))):
+                raise ValueError('mutation-finding-stop-mismatch')
             writes = []
             for line in stream:
                 row = parser.parse_line_detached(line)

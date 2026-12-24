@@ -38,7 +38,8 @@ from .execution import _Workspaces, _is_pie, _versioned_runtime, execute_capture
 from .family import parse_candidate
 
 
-EVALUATOR_VERSION = 1
+# v2 preserves finding-stop oracle rejection without claiming guest completion.
+EVALUATOR_VERSION = 2
 
 
 def _reason(error) -> str:
@@ -159,6 +160,8 @@ def _snapshots(dataset, capture):
 
 
 def _validated_snapshots(dataset, capture, metadata):
+    from .dataset import _finding_stopped
+    _finding_stopped(capture)
     # Mutation captures use the resident tracer's separate, normalized oracle.
     # Never infer concrete PIE capability from a neutral or legacy observation.
     if (metadata.pie and capture.get('descriptor') != 'p0'

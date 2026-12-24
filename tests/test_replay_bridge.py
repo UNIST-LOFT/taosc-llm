@@ -128,6 +128,7 @@ class FakeServer:
         return {"mutation": row["mutation"], "path": str(path),
                 "sha256": hashlib.sha256(payload).hexdigest(), "descriptor": descriptor,
                 "patch_id": 1, "reuse": "fresh" if row["source"] == "executed" else "exact-descriptor",
+                "finding_stopped": row["outcome"] == "target-crash",
                 "observation": {"schema_version": 1, "count": 0, "plan_sha256": "0" * 64, "plan_crc32": 0}}
 
     def close(self):
@@ -985,7 +986,33 @@ def capture_row(dataset, run_dir, *, branches=(1, 1), selector=1,
             "capture": {"mutation": mutation, "path": str(path),
                         "sha256": hashlib.sha256(payload).hexdigest(),
                         "descriptor": descriptor, "patch_id": selector, "reuse": reuse,
+                        "finding_stopped": False,
                         "observation": dataset.observation_binding()}}
+
+
+@pytest.mark.parametrize('reuse', ['fresh', 'exact-descriptor', 'full-vector-equivalent'])
+def test_replay_preserves_finding_stop_as_rejection_not_process_crash(dataset, run_dir, reuse):
+    candidate = parse_candidate(dataset.patch_format, 'rax < 0')
+    row = capture_row(dataset, run_dir, reuse=reuse)
+    row['outcome'] = 'target-crash'
+    row['capture']['finding_stopped'] = True
+    result = replay._case_result(dataset, row, candidate)
+    assert result['status'] == 'reject_same_crash'
+    assert result['outcome']['finding_stopped'] is True
+    assert result['outcome']['process_outcome'] == 'unknown'
+    assert result['capture']['finding_stopped'] is True
+    assert result['verified'] is False
+
+
+@pytest.mark.parametrize('flag', [None, 'false', 0, True])
+def test_old_peer_or_normal_finding_flag_cannot_be_admitted(dataset, run_dir, flag):
+    row = capture_row(dataset, run_dir)
+    if flag is None:
+        del row['capture']['finding_stopped']
+    else:
+        row['capture']['finding_stopped'] = flag
+    with pytest.raises(replay.ReplayError, match='capture identity|finding-stop'):
+        replay._case_result(dataset, row, parse_candidate(dataset.patch_format, 'rax < 0'))
 
 
 def compress_capture(row):
