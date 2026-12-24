@@ -938,6 +938,113 @@ def test_experiment_streams_subjects_with_shared_and_independent_caps(tmp_path, 
     assert (manifest["jobs"], manifest["llm_jobs"]) == (2, 1)
 
 
+def test_experiment_combined_shared_budget_and_local_views(tmp_path, experiment, benchmark):
+    # Exercise the actual parent recipes and both local views with overlapping names.
+    other = 'arvo' if benchmark == 'loftix' else 'loftix'
+    shutil.copyfile(_ROOT / 'benchmarks/Justfile', tmp_path / 'Justfile')
+    shutil.copyfile(_ROOT / 'benchmarks/scripts/experiment.justfile', tmp_path / 'scripts/experiment.justfile')
+    (tmp_path / other).mkdir()
+    _copy_batch_justfile(other, tmp_path / other / 'Justfile')
+    experiment.just = ['just']
+    shared = 'project/same subject'
+    for suite in (benchmark, other):
+        (tmp_path / suite / 'exp.list').write_text(f'./{shared}\n{shared}\nproject/second\n')
+    names = [f'{suite}/{name}' for name in (shared, 'project/second') for suite in ('loftix', 'arvo')]
+    settings = {name: {'gates': {'taosc-init': 'release-' + name.split('/')[0]}} for name in names[:2]}
+    (tmp_path / benchmark / shared).mkdir(parents=True)
+    (tmp_path / benchmark / shared / 'fail-no-llm').touch()
+    process = experiment.start(*names, paths=('--jobs', '2', '--llm-jobs', '1'), settings=settings)
+    _await(lambda: len(_fixture_events(tmp_path)) >= 2, process=process)
+    joint = _campaign(tmp_path)
+    live = json.loads((joint / 'state.json').read_text())
+    assert {name for name, cells in live['subjects'].items()
+            if cells['taosc-init']['status'] == 'running'} == set(names[:2])
+    assert all(live['subjects'][name]['taosc-init']['status'] == 'queued' for name in names[2:])
+    assert (joint / 'subjects.list').read_text().splitlines() == names
+    assert 'Ambiguous' in experiment.command('log', shared).stderr
+    # The other suite must drain while the first one is still running.
+    (tmp_path / ('release-' + other)).touch()
+    good = _campaign(tmp_path / other)
+    _await(lambda: json.loads((good / 'state.json').read_text())['status'] == 'completed', process=process)
+    watch = subprocess.run(['just', 'experiment-watch'], cwd=tmp_path / other,
+                           capture_output=True, text=True, timeout=3)
+    assert watch.returncode == 0 and 'completed 2/2' in watch.stdout
+    assert json.loads((joint / 'state.json').read_text())['status'] == 'running'
+    (tmp_path / ('release-' + benchmark)).touch()
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode != 0, stdout + stderr
+    assert 'failed 1/4' in stdout
+    stage = 'post-patch-no-llm'
+    for suite in (benchmark, other):
+        local = _campaign(tmp_path / suite)
+        assert local.name == joint.name
+        state = json.loads((local / 'state.json').read_text())
+        assert state['status'] == ('failed' if suite == benchmark else 'completed')
+        assert list(state['subjects']) == [shared, 'project/second']
+        events = [json.loads(line) for line in (local / 'events.jsonl').read_text().splitlines()]
+        assert {e['subject'] for e in events} == {shared, 'project/second'}
+        for suffix in ('', '.err'):
+            stream = shared.replace('/', '_') + suffix
+            path = joint / stage / f'{suite}_{stream}'
+            assert path.samefile(local / stage / stream)
+            assert f'{suite}/{shared}' in path.read_text()
+        local_rows = (local / f'{stage}.tsv').read_text().splitlines()[1:]
+        assert sorted(int(row.split('\t')[0]) for row in local_rows) == [1, 2]
+    for directory, expected in ((tmp_path, [f'{benchmark}/{shared}']), (tmp_path / benchmark, [shared]),
+                                (tmp_path / other, [])):
+        result = subprocess.run(['just', 'failed', stage], cwd=directory,
+                                capture_output=True, text=True, timeout=5)
+        assert result.returncode == 0, result.stderr
+        assert (directory / 'failed.list').read_text().splitlines() == expected
+
+    # Joint extraction must feed a scoped retry, leaving the other suite's latest pinned.
+    (tmp_path / benchmark / shared / 'fail-no-llm').unlink()
+    retry = subprocess.run(['just', 'experiment-taosc-llm', '--exp-list', 'failed.list', '--from-stage', stage],
+                           cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert retry.returncode == 0, retry.stdout + retry.stderr
+    assert _campaign(tmp_path / other) == good
+    assert _campaign(tmp_path) != joint
+    assert (_campaign(tmp_path / benchmark) / 'subjects.list').read_text() == shared + '\n'
+    assert json.loads((joint / 'state.json').read_text())['status'] == 'failed'
+
+
+def test_experiment_combined_paired_progress_and_interrupt(tmp_path, experiment, benchmark):
+    other = 'arvo' if benchmark == 'loftix' else 'loftix'
+    names = [f'{benchmark}/active', f'{other}/waiting']
+    for name in names:
+        patch = tmp_path / name / 'workdir-patch'
+        (patch / 'out/observations').mkdir(parents=True)
+        (patch / 'patch-selection.json').write_text('{"status":"selected","selection":"erm"}')
+    stage = 'post-patch-paired'
+    process = experiment.start(*names, paired=True,
+                               paths=('--combined', '--exp-list', 'exp.list', '--from-stage', stage, '--jobs', '1'),
+                               settings={names[0]: {'gates': {'post-patch-no-llm': 'release-no-llm'}}})
+    _await(lambda: any(e['stage'] == 'post-patch-no-llm' for e in _fixture_events(tmp_path)), process=process)
+    joint = _campaign(tmp_path)
+    local = _campaign(tmp_path / benchmark)
+    assert (joint / 'progress' / stage / f'{benchmark}_active.json').samefile(local / 'progress' / stage / 'active.json')
+    for root in (joint, local):
+        report = experiment.command('status', str(root))
+        assert report.returncode == 0 and 'NO_LLM' in report.stdout
+    os.kill(json.loads((joint / 'state.json').read_text())['pid'], signal.SIGINT)
+    stdout, stderr = process.communicate(timeout=10)
+    assert process.returncode == 130, stdout + stderr
+    for root in (joint, local, _campaign(tmp_path / other)):
+        state = json.loads((root / 'state.json').read_text())
+        assert state['status'] == 'interrupted'
+        assert all(cells[stage]['status'] == 'cancelled' for cells in state['subjects'].values())
+    assert not (_campaign(tmp_path / other) / stage).exists()
+
+
+def test_experiment_combined_invalid_inventory_does_not_start_partial_campaign(tmp_path, experiment, benchmark):
+    (tmp_path / benchmark / 'exp.list').write_text('project/ready\n')
+    missing = experiment.command('run', '--combined')
+    assert missing.returncode != 0 and 'exp.list' in missing.stderr
+    unqualified = experiment.command('run', '--combined', '--exp-list', f'{benchmark}/exp.list')
+    assert unqualified.returncode != 0 and 'loftix/SUBJECT' in unqualified.stderr
+    assert not (tmp_path / 'logs').exists() and not (tmp_path / benchmark / 'logs').exists()
+
+
 def test_experiment_selection_failures_logs_and_monitoring(tmp_path, experiment):
     ready = "project/ready subject"
     failed = "project/failed subject"

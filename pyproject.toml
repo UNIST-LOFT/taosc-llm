@@ -1,13 +1,13 @@
 [project]
 name = "taosc-llm"
-version = "0.3.0"
+version = "0.3.1"
 description = "Prepare, evaluate and refine ERM binary guards with isolated Pi sessions"
 readme = "README.md"
 authors = [
     { name = "hsh814", email = "shhan@unist.ac.kr" }
 ]
 requires-python = ">=3.10"
-dependencies = ["binradar>=0.5.0"]
+dependencies = ["binradar>=0.5.1"]
 
 [project.scripts]
 taosc-llm = "taosc_llm.cli:main"
