@@ -4,7 +4,7 @@ requires-python = ">=3.10"
 
 [[package]]
 name = "binradar"
-version = "0.5.1"
+version = "0.5.2"
 source = { editable = "../../" }
 dependencies = [
     { name = "orjson" },
@@ -201,7 +201,7 @@ wheels = [
 
 [[package]]
 name = "taosc-llm"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "binradar" },
