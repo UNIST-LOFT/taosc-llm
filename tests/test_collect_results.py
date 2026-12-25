@@ -4,6 +4,8 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -241,6 +243,285 @@ def test_fallback_and_target_status_are_explicit_in_every_output(tmp_path, outpu
     if verbose == "full":
         assert row["binradar_skipped_reason"] == "observation-k0-fallback"
         assert str(row["candidate_other_crashes"]) == "1"
+
+
+def saved_provider_identity(root, report, predicate, *, layout, identity=None,
+                            status="not_rejected", selected=1):
+    """Save either standalone results or the runner's selected-only summary."""
+    runner = layout.startswith("runner-")
+    result_root = root / "result" if runner else root
+    summary = {"status": status, "verified": False, **(identity or {})}
+    if selected is not None:
+        summary["selected_round"] = selected
+    if layout.endswith("inline"):
+        summary["evaluation"] = report
+        source = result_root / "run.json"
+    else:
+        source = result_root / "candidates" / str(selected) / "evaluation.json"
+        save(source, report)
+    if runner:
+        summary["predicate"] = predicate
+        save(root / "run.json", {"engine": "taosc-llm-run", "mode": "llm",
+                                 "status": "finished", "exit_code": 0,
+                                 "result_directory": str(result_root), "synthesis": summary})
+    else:
+        save(root / "run.json", {"provider": {}, "rounds": [], **summary,
+                                 "proposal": {"decision": "candidate", "predicate": predicate}})
+    return source
+
+
+@pytest.mark.parametrize("layout", ["result-inline", "result-round", "runner-inline", "runner-round"])
+@pytest.mark.parametrize("metadata", ["none", "descriptor", "family", "both"])
+@pytest.mark.parametrize("patch_format,host,proposal", [
+    ("ERM generic", "rax<0", "(rax < 0)"),
+    ("ERM generic", "rax < 0", " (( rax < 0 )) "),
+    ("ERM CWE-805", "s->rax >= i->begin && s->rax < i->end",
+     "(s->rax >= i->begin && s->rax < i->end)"),
+    ("ERM CWE-805", "1 * s->rax < i->end - i->begin",
+     " (( 1  *  s->rax < i->end  - i->begin )) "),
+])
+def test_selected_predicate_uses_canonical_identity_without_rewriting_evidence(
+        tmp_path, layout, metadata, patch_format, host, proposal):
+    from taosc_llm.family import parse_candidate
+
+    report = evaluation(host)
+    report.pop("descriptor")
+    identity = {}
+    if metadata in ("descriptor", "both"):
+        identity["descriptor"] = report["descriptor"] = parse_candidate(patch_format, host).descriptor
+    if metadata in ("family", "both"):
+        identity["patch_format"] = patch_format
+        report["family"] = "generic-erm" if patch_format == "ERM generic" else "CWE805-erm"
+    root = tmp_path / "run"
+    source = saved_provider_identity(root, report, proposal, layout=layout, identity=identity)
+    original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    spec = RunSpec("subject", root)
+    for row in (collect_run(spec), collect_report(spec, cases=True)):
+        assert row["collection_error"] is None
+        assert row["predicate"] == proposal
+        assert row["selected_round"] == 1 and row["mode"] == "llm"
+        assert row["candidate_known"] == row["target_fixed"] == 1
+        assert row["target_status"] == "target_absent"
+        assert row["evaluation_source"] == str(source)
+    assert original == {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("layout", ["result-inline", "result-round", "runner-inline", "runner-round"])
+@pytest.mark.parametrize("changed", ["predicate", "evaluation", "malformed-proposal", "malformed-evaluation",
+                                     "descriptor", "claimed-descriptors", "family", "conflicting-family"])
+@pytest.mark.parametrize("patch_format,host,different", [
+    ("ERM generic", "rax<0", "rax <= 0"),
+    ("ERM CWE-805", "1 * s->rax < i->end - i->begin", "2 * s->rax < i->end - i->begin"),
+])
+def test_canonical_collection_rejects_changed_or_malformed_identity(
+        tmp_path, layout, changed, patch_format, host, different):
+    from taosc_llm.family import parse_candidate
+
+    report = evaluation(host)
+    descriptor = parse_candidate(patch_format, host).descriptor
+    identity = {"descriptor": descriptor, "patch_format": patch_format}
+    report["descriptor"] = descriptor
+    proposal = "(" + host + ")"
+    if changed == "predicate":
+        proposal = different
+    elif changed == "evaluation":
+        report["predicate"] = different
+    elif changed == "malformed-proposal":
+        proposal += " +"
+    elif changed == "malformed-evaluation":
+        report["predicate"] += " +"
+    elif changed == "descriptor":
+        report["descriptor"] = parse_candidate(patch_format, different).descriptor
+    elif changed == "claimed-descriptors":
+        # Equal claims are not proof that either expression encodes them.
+        identity["descriptor"] = report["descriptor"] = parse_candidate(patch_format, different).descriptor
+    elif changed == "family":
+        identity["patch_format"] = "ERM CWE-805" if patch_format == "ERM generic" else "ERM generic"
+    else:
+        report["patch_format"] = "ERM CWE-805" if patch_format == "ERM generic" else "ERM generic"
+    root = tmp_path / "run"
+    saved_provider_identity(root, report, proposal, layout=layout, identity=identity)
+    original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    row = collect_report(RunSpec("subject", root), cases=True)
+    assert row["collection_status"] == "collection_error"
+    assert row["candidate_known"] is None and row["case_rows"] == []
+    assert original == {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("runner", [False, True])
+@pytest.mark.parametrize("status,lifecycle", [("no_candidate", "finished"),
+                                               ("infrastructure_error", "failed"),
+                                               ("cancelled", "interrupted")])
+def test_disqualified_incumbent_keeps_known_trap_diagnostics_across_finalization(
+        tmp_path, runner, status, lifecycle):
+    from taosc_llm.family import parse_candidate
+
+    root = tmp_path / "run"
+    trapped = case(outcome="unknown", capture="unavailable")
+    trapped["report"]["candidate"]["reason"] = "predicate-trap"
+    report = evaluation("rax<0", cases=[trapped])
+    report["descriptor"] = parse_candidate("ERM generic", "rax<0").descriptor
+    report["evaluation_mode"] = "offline"
+    report["admission"] = {"status": "eligible"}  # Saved summaries cannot hide a case-level trap.
+    source = saved_provider_identity(root, report, "(rax < 0)", selected=None, status=status,
+                                     layout="runner-inline" if runner else "result-inline")
+    result_root = root / "result" if runner else root
+    old_host = result_root / "candidates" / "1" / "evaluation.json"
+    save(old_host, evaluation("rax<0"))
+    save(old_host.with_name("rejection.json"), report)
+    if runner:
+        path = root / "run.json"
+        record = json.loads(path.read_text())
+        record.update(status=lifecycle, exit_code=0 if lifecycle == "finished" else 1)
+        save(path, record)
+        # Failed/no-candidate runners recover retained root diagnostics rather
+        # than treating an old selected host report as the final evaluation.
+        save(source, {"provider": {}, "rounds": [], "status": status,
+                      "proposal": {"decision": "candidate", "predicate": "(rax < 0)"},
+                      "evaluation": report})
+    original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    row = collect_report(RunSpec("subject", root), cases=True)
+    assert row["collection_error"] is None
+    assert row["lifecycle"] == lifecycle and row["selected_round"] is None
+    assert row["predicate"] == "(rax < 0)"
+    assert row["final_admission"] == "rejected-predicate-trap"
+    assert row["target_status"] == "no_candidate" and row["predicate_traps"] == 1
+    assert row["case_rows"][0]["case_id"] == "system:0"
+    assert old_host not in row["dependencies"]
+    assert old_host.with_name("rejection.json") not in row["dependencies"]
+    assert original == {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+
+def test_nonselected_evaluation_cannot_claim_trap_admission_without_case_evidence(tmp_path):
+    root = tmp_path / "run"
+    report = evaluation()
+    report["admission"] = {"status": "rejected-predicate-trap"}
+    saved_provider_identity(root, report, "rax < 0", selected=None,
+                            status="infrastructure_error", layout="result-inline")
+    row = collect(root)
+    assert row["collection_status"] == "collection_error"
+    assert "no saved selected_round" in row["collection_error"]
+    assert row["candidate_known"] is None
+
+
+@pytest.mark.parametrize("mode", ["llm", "manual", "no-llm"])
+def test_historical_exact_text_does_not_require_predicate_parser(tmp_path, monkeypatch, mode):
+    import builtins
+
+    root = tmp_path / "run"
+    if mode == "llm":
+        provider(root)
+    elif mode == "manual":
+        manual(root)
+    else:
+        no_llm(root)
+    original_import = builtins.__import__
+    def without_parser(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "taosc_llm.family" or (name == "family" and level == 1):
+            raise AssertionError("historical exact-text collection must not import the parser")
+        return original_import(name, globals, locals, fromlist, level)
+    monkeypatch.setattr(builtins, "__import__", without_parser)
+    row = collect(root)
+    assert row["collection_error"] is None and row["predicate"] == "rax < 0"
+    assert row["target_fixed"] == 1
+
+
+@pytest.mark.parametrize("equivalent", [False, True])
+def test_collector_clean_import_and_lazy_parser_never_load_execution_stack(tmp_path, equivalent):
+    root = tmp_path / "run"
+    report = evaluation("rax<0")
+    report.pop("descriptor")
+    predicate = "(rax < 0)" if equivalent else "rax<0"
+    saved_provider_identity(root, report, predicate, layout="result-inline")
+    original = (root / "run.json").read_bytes()
+    checkout = Path(__file__).resolve().parents[3]
+    code = '''import sys
+sys.dont_write_bytecode = True
+sys.path[:0] = sys.argv[1:4]
+blocked = ("taosc_llm.dataset", "taosc_llm.evaluation", "taosc_llm.execution",
+           "taosc_llm.context", "taosc_llm.preparation", "taosc_llm.provider",
+           "taosc_llm.synthesis", "taosc_llm.publication", "binradar.native_exec")
+class DenyExecutionImports:
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == name or fullname.startswith(name + ".") for name in blocked):
+            raise AssertionError("execution-stack import: " + fullname)
+sys.meta_path.insert(0, DenyExecutionImports())
+def read_only(event, args):
+    if event in ("subprocess.Popen", "os.system", "socket.__new__"):
+        raise AssertionError("execution during collection: " + event)
+sys.addaudithook(read_only)
+from pathlib import Path
+from taosc_llm.collect_results import RunSpec, collect_report
+assert "taosc_llm.family" not in sys.modules
+assert "binradar" not in sys.modules
+row = collect_report(RunSpec("subject", Path(sys.argv[4])), cases=True)
+assert row["collection_error"] is None, row["collection_error"]
+assert row["target_fixed"] == 1 and row["predicate"] == sys.argv[5]
+'''
+    result = subprocess.run([sys.executable, "-I", "-c", code,
+                             str(checkout / "utils/taosc-llm/src"), str(checkout),
+                             str(checkout / "utils/sbsv"), str(root), predicate],
+                            capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    assert (root / "run.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("mode", ["manual", "no-llm"])
+def test_nonprovider_canonical_identity_preserves_saved_report_and_payload_checksum(tmp_path, mode):
+    from taosc_llm.family import parse_candidate
+
+    root = tmp_path / "run"
+    report = evaluation("rax<0")
+    report["descriptor"] = parse_candidate("ERM generic", "rax<0").descriptor
+    if mode == "manual":
+        save(root / "run.json", {"status": "not_rejected", "predicate": "(rax < 0)",
+                                 "evaluation": report})
+    else:
+        reference = store(root, report)
+        saved = store(root, {"engine": "taosc-llm-no-llm", "predicate": "(rax < 0)",
+                             "evaluation": reference})
+        segments = root / "segments"
+        segments.mkdir()
+        (segments / "00000001.jsonl").write_text(json.dumps(event("result", {"result": saved})) + "\n")
+    original = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    row = collect(root)
+    assert row["collection_error"] is None and row["predicate"] == "(rax < 0)"
+    assert row["mode"] == mode and row["target_fixed"] == 1
+    assert original == {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    if mode == "no-llm":
+        assert hashlib.sha256((root / reference["path"]).read_bytes()).hexdigest() == reference["sha256"]
+        assert not (root / ".writer.lock").exists()
+
+
+@pytest.mark.parametrize("patch_format,host,proposal", [
+    ("ERM generic", "rax<0", "(rax < 0)"),
+    ("ERM CWE-805", "s->rax >= i->begin && s->rax < i->end",
+     "(s->rax >= i->begin && s->rax < i->end)"),
+])
+def test_publication_and_collection_share_identity_and_original_evaluation_hash(
+        tmp_path, patch_format, host, proposal):
+    from taosc_llm._report import encode_report
+    from taosc_llm.family import parse_candidate
+    from taosc_llm.publication import publish_candidate, validate_publication
+    from test_context_tools import make_dataset
+
+    dataset = make_dataset(tmp_path / "dataset", count=1, patch_format=patch_format)
+    report = evaluation(host, cases=[case(domain="function")])
+    descriptor = parse_candidate(patch_format, host).descriptor
+    report.update(dataset_id=dataset.dataset_id, observation=dataset.observation_binding(),
+                  descriptor=descriptor)
+    report["cases"][0]["descriptor"] = descriptor
+    original = encode_report(report)
+    publication = publish_candidate(dataset, proposal, evaluation=report)
+    root = tmp_path / "run"
+    source = saved_provider_identity(root, report, proposal, layout="result-round")
+    source.write_bytes(original)
+    row = collect(root)
+    assert row["collection_error"] is None and row["predicate"] == proposal
+    assert row["target_status"] == "target_absent"
+    assert source.read_bytes() == original
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == publication["evaluation_sha256"]
+    validate_publication(dataset, publication, proposal, evaluation=json.loads(source.read_bytes()))
 
 
 def test_selected_round_not_last_failed_candidate(tmp_path):

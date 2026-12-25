@@ -15,7 +15,7 @@ from .bridge import (DEFAULT_SYNTHESIS_TIMEOUT, _SYNTHESIS_DEADLINE, FinalReview
                      review_max_tokens, run_adapter)
 from .collection_metrics import (_admission, _objective, candidate_admission, compare_selection,
                                  selection_case_sets, selection_objective)
-from .context import SynthesisContext, _ResultStore, canonical, prepare_context
+from .context import SynthesisContext, _ResultStore, canonical, digest, prepare_context
 from .evaluation import _EvaluationSession
 from .family import parse_candidate
 from .poc import poc_observation
@@ -268,7 +268,50 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
         if synthesis_deadline is not None and time.monotonic() >= synthesis_deadline:
             raise _SynthesisWallTimeReached()
 
+    def retained_evaluation(descriptor, *, trap_only=False):
+        # A confirmed trap is a sticky veto, even when a later host report has
+        # fewer observations. Keep its original acquisition mode and bytes.
+        encoded = results.read_trap_encoded(descriptor)
+        trapped = encoded is not None
+        if encoded is None and not trap_only:
+            encoded = results.read_host_encoded(descriptor)
+        if encoded is None:
+            return None, None
+        evaluation = encoded.decode()
+        if (evaluation.get("dataset_id") != context.dataset.dataset_id
+                or evaluation.get("descriptor") != descriptor
+                or (not trapped and evaluation.get("evaluation_mode") != "host")):
+            raise ValueError("retained evaluation identity mismatch")
+        return evaluation, encoded
+
+    def discard_trapped_incumbent(*, best_effort: bool = False):
+        nonlocal incumbent, incumbent_cases, inline
+        if incumbent is None:
+            return
+        descriptor = parse_candidate(context.dataset.patch_format, incumbent["proposal"]["predicate"]).descriptor
+        evaluation, encoded = retained_evaluation(descriptor, trap_only=True)
+        if encoded is None:
+            return
+        case_sets = selection_case_sets(evaluation)
+        admission = _admission(case_sets)
+        # Preserve the earlier host measurement rather than rewriting it with
+        # a later offline rejection or leaving a trapped incumbent selected.
+        try:
+            _write_private(run_dir / "candidates" / str(incumbent["round"]) / "rejection.json", encoded.data)
+        except OSError:
+            if not best_effort:
+                raise
+        else:
+            incumbent["disqualification"] = {"result_id": digest(encoded.data), "admission": admission}
+        result.update(proposal=incumbent["proposal"], admission=admission,
+                      objective=_objective(evaluation, case_sets), quality=evaluation.get("quality"))
+        result.pop("selected_round", None)
+        result.pop("evaluation", None)
+        inline = encoded
+        incumbent = incumbent_cases = None
+
     async def finalize_wall_time() -> dict:
+        discard_trapped_incumbent()
         if incumbent is not None:
             selected_evaluation = inline.decode() if inline is not None else result.get("evaluation")
             if selected_evaluation is not None:
@@ -290,6 +333,8 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
 
     def checkpoint(current, evaluation, encoded, handle):
         nonlocal checkpoint_cases
+        if results.has_trap(evaluation.get("descriptor")):
+            return
         case_sets = selection_case_sets(evaluation)
         if not case_sets['known']:
             return
@@ -345,6 +390,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
             async def finish_round(terminal, current=current, trials=trials, index=index):
                 nonlocal incumbent, incumbent_cases, inline
                 evaluation = selected_evaluation = None
+                discard_trapped_incumbent()
                 prior_evidence.update(current._evidence_ids)
                 (trials / "final.txt").write_text(terminal["final_text"])
                 round_result: dict = {"round": index + 1, "final_text": terminal["final_text"]}
@@ -382,15 +428,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         round_result.update(status="repeated_proposal",
                                             repeated_proposal_of=evaluated_rounds[descriptor])
                     else:
-                        encoded = None
-                        reused = results.read_host_encoded(descriptor)
-                        if reused is not None:
-                            reused_eval = reused.decode()
-                            if (reused_eval.get("dataset_id") == current.dataset.dataset_id
-                                    and reused_eval.get("descriptor") == descriptor
-                                    and reused_eval.get("evaluation_mode") == "host"):
-                                evaluation = reused_eval
-                                encoded = reused
+                        evaluation, encoded = retained_evaluation(descriptor)
                         if encoded is None:
                             from .evaluation import evaluate_dataset
                             reports = []
@@ -526,6 +564,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                 return result
         return result
     except BaseException as error:
+        discard_trapped_incumbent(best_effort=True)
         result["status"] = "cancelled" if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)) else "infrastructure_error"
         result["error_type"] = type(error).__name__
         record_budgets()

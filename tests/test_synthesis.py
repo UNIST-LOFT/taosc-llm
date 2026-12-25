@@ -1533,6 +1533,184 @@ def test_post_proposal_reuses_completed_host_test_without_re_evaluating(tmp_path
     assert (tmp_path / "result" / "candidate.json").exists()
 
 
+def retained_report(current, predicate, mode="host", **facets):
+    report = quality_round(**facets)["evaluation"]
+    report.update(dataset_id=current.dataset.dataset_id, predicate=predicate,
+                  descriptor=synthesis.parse_candidate(current.dataset.patch_format, predicate).descriptor,
+                  evaluation_mode=mode)
+    current._results.retain(current, report)
+    return report
+
+
+@pytest.mark.parametrize("later_mode", [None, "offline", "host"])
+def test_later_confirmed_trap_vetoes_reused_host_report(tmp_path, monkeypatch, later_mode):
+    from taosc_llm import evaluation
+    from taosc_llm.context import digest
+
+    context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    rejected = []
+
+    async def model(current, *args):
+        # The first host pass has an unavailable case; a later offline pass
+        # authenticates a trap on a newly available representative's prefix.
+        retained_report(current, "rax / rbx != 0", repaired=("target",), missing=("timeout",))
+        report = retained_report(current, "(rax / rbx != 0)", "offline",
+                                 repaired=("target",), traps=("timeout",))
+        rejected.append(synthesis.EncodedReport.encode(report).data)
+        if later_mode is not None:
+            retained_report(current, "rax/rbx!=0", later_mode,
+                            repaired=("target",), missing=("timeout",))
+        return terminal(current, proposal(current, predicate="rax/rbx!=0"), ["(rax / rbx != 0)"])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("known trap must veto selection without fresh execution or publication")
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "_model_round", model)
+    monkeypatch.setattr(synthesis, "publish_candidate", forbidden)
+    monkeypatch.setattr(evaluation, "evaluate_dataset", forbidden)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=1))
+    assert result["status"] == "no_candidate"
+    assert result["admission"]["status"] == "rejected-predicate-trap"
+    assert result["rounds"][0]["selection"]["reason"] == "predicate-trap"
+    assert result["rounds"][0]["result_id"] == digest(rejected[0])
+    assert result["evaluation"]["evaluation_mode"] == "offline"
+    assert (context.run_dir / "candidates/1/evaluation.json").read_bytes() == rejected[0]
+    assert not (context.run_dir / "candidate.json").exists()
+    assert "selected_round" not in result and "publication_status" not in result
+
+
+@pytest.mark.parametrize("ending", ["abstain", "repeat", "candidate", "malformed", "error"])
+def test_later_trap_disqualifies_incumbent_without_rewriting_host_evidence(tmp_path, monkeypatch, ending):
+    from taosc_llm import evaluation
+    from taosc_llm.context import digest
+
+    context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    reports = []
+    published = []
+    rounds = 0
+
+    async def model(current, *args):
+        nonlocal rounds
+        rounds += 1
+        if rounds == 1:
+            host = retained_report(current, "rax / rbx != 0", misses=("target",), missing=("timeout",))
+            reports.append(synthesis.EncodedReport.encode(host).data)
+            return terminal(current, proposal(current, predicate="rax / rbx != 0"), ["rax / rbx != 0"])
+        trap = retained_report(current, "rax/rbx!=0", "offline", misses=("target",), traps=("timeout",))
+        reports.append(synthesis.EncodedReport.encode(trap).data)
+        if ending == "error":
+            raise RuntimeError("provider unavailable after completed screening")
+        if ending == "abstain":
+            return terminal(current, proposal(current, decision="abstain", predicate=None), [])
+        if ending == "malformed":
+            return terminal(current, proposal(current, predicate="rax &&"), [])
+        predicate = "rax / rbx != 0"
+        if ending == "candidate":
+            predicate = "rbx != 0 && rax / rbx != 0"
+            retained_report(current, predicate, repaired=("target",), missing=("timeout",))
+        return terminal(current, proposal(current, predicate=predicate), [predicate])
+
+    def forbidden_evaluation(*args, **kwargs):
+        pytest.fail("retained complete host reports or confirmed traps require no fresh execution")
+
+    def publish(dataset, predicate, *, evaluation):
+        assert predicate == "rbx != 0 && rax / rbx != 0"
+        published.append(predicate)
+        return {"status": "published", "predicate": predicate}
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "_model_round", model)
+    monkeypatch.setattr(synthesis, "publish_candidate", publish)
+    monkeypatch.setattr(synthesis, "predicate_feedback", lambda ds, report: {})
+    monkeypatch.setattr(evaluation, "evaluate_dataset", forbidden_evaluation)
+    if ending == "error":
+        with pytest.raises(RuntimeError, match="provider unavailable"):
+            asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
+        result = json.loads((context.run_dir / "run.json").read_bytes())
+    else:
+        result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
+    assert (context.run_dir / "candidates/1/evaluation.json").read_bytes() == reports[0]
+    assert (context.run_dir / "candidates/1/rejection.json").read_bytes() == reports[1]
+    rejected = result["rounds"][0]["disqualification"]
+    assert rejected["result_id"] == digest(reports[1])
+    assert rejected["admission"]["status"] == "rejected-predicate-trap"
+    if ending == "candidate":
+        assert result["selected_round"] == 2 and published == ["rbx != 0 && rax / rbx != 0"]
+        assert result["admission"]["status"] == "eligible"
+    else:
+        assert result["status"] == ("infrastructure_error" if ending == "error" else "no_candidate")
+        assert result["admission"]["status"] == "rejected-predicate-trap"
+        assert synthesis.EncodedReport.encode(result["evaluation"]).data == reports[1]
+        assert "selected_round" not in result and "publication_status" not in result
+        assert not published and not (context.run_dir / "candidate.json").exists()
+
+
+def test_losing_reused_report_is_released_before_incumbent_publication(tmp_path, monkeypatch):
+    import weakref
+    from taosc_llm import evaluation
+
+    context = prepare_context(make_dataset(tmp_path / "dataset"), run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    losing_descriptor = synthesis.parse_candidate(context.dataset.patch_format, "rax <= 0").descriptor
+    read_host = synthesis._ResultStore.read_host_encoded
+    losing_bytes = []
+    losing_graphs = []
+
+    class Report(dict):
+        pass
+
+    class Encoded(synthesis.EncodedReport):
+        def decode(self):
+            report = Report(super().decode())
+            losing_graphs.append(weakref.ref(report))
+            return report
+
+    def tracked_host(store, descriptor):
+        encoded = read_host(store, descriptor)
+        if descriptor == losing_descriptor and encoded is not None:
+            encoded = Encoded(encoded.data, encoded.fast)
+            losing_bytes.append(weakref.ref(encoded))
+        return encoded
+
+    rounds = 0
+    async def model(current, *args):
+        nonlocal rounds
+        rounds += 1
+        predicate = "rax < 0" if rounds == 1 else "rax <= 0"
+        retained_report(current, predicate, misses=("target",), normals=("normal",))
+        return terminal(current, proposal(current, predicate=predicate), [predicate])
+
+    def publish(dataset, predicate, *, evaluation):
+        assert predicate == "rax < 0" and evaluation["predicate"] == predicate
+        assert losing_bytes and all(reference() is None for reference in losing_bytes)
+        assert losing_graphs and all(reference() is None for reference in losing_graphs)
+        return {"status": "published", "predicate": predicate}
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("completed host evaluation must be reused")
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "_model_round", model)
+    monkeypatch.setattr(synthesis._ResultStore, "read_host_encoded", tracked_host)
+    decode_report = synthesis.EncodedReport.decode
+
+    def decode_incumbent(encoded):
+        if type(encoded) is synthesis.EncodedReport and losing_graphs:
+            assert all(reference() is None for reference in losing_bytes)
+            assert all(reference() is None for reference in losing_graphs)
+        return decode_report(encoded)
+
+    monkeypatch.setattr(synthesis.EncodedReport, "decode", decode_incumbent)
+    monkeypatch.setattr(synthesis, "publish_candidate", publish)
+    monkeypatch.setattr(synthesis, "predicate_feedback", lambda ds, report: {})
+    monkeypatch.setattr(evaluation, "evaluate_dataset", forbidden)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2))
+    assert result["selected_round"] == 1 and result["candidate"]["predicate"] == "rax < 0"
+
+
 def test_post_proposal_never_reuses_offline_only_evaluation(tmp_path, monkeypatch):
     from taosc_llm import evaluation
     from taosc_llm.family import parse_candidate

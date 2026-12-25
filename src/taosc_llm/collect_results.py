@@ -154,6 +154,7 @@ def _path(value: object, base: Path) -> Path:
 def _compact(record: dict) -> dict:
     """Discard repeated round evaluations before opening the selected report."""
     keys = ("engine", "mode", "status", "exit_code", "error", "predicate", "termination",
+            "descriptor", "patch_format", "family",
             "selected_round", "quality", "publication_status", "verified", "checkpoint",
             "binradar_verification", "result_record", "result_directory", "synthesis_result")
     result = {key: record[key] for key in keys if key in record}
@@ -289,6 +290,50 @@ def _apply_metadata(row: dict, summary: dict) -> None:
         row["legacy_quality"] = quality.get("status") if isinstance(quality, dict) else quality
 
 
+def _validate_predicate_identity(predicate: str, evaluation: dict, summary: dict) -> None:
+    saved = evaluation.get("predicate")
+    if not isinstance(saved, str) or not saved.strip():
+        raise ValueError("selected candidate evaluation has no predicate")
+    if predicate == saved:
+        # Historical exact-text records need neither family metadata nor a parser
+        # dependency. Canonical matching only broadens accepted presentation.
+        return
+
+    formats = {"ERM generic": "ERM generic", "generic-erm": "ERM generic",
+               "ERM CWE-805": "ERM CWE-805", "CWE805-erm": "ERM CWE-805"}
+    patch_formats = set()
+    descriptors = []
+    for record in (summary, evaluation):
+        for key in ("patch_format", "family"):
+            if record.get(key) is not None:
+                value = record[key]
+                if not isinstance(value, str) or value not in formats:
+                    raise ValueError("selected predicate has an invalid saved family")
+                patch_formats.add(formats[value])
+        if record.get("descriptor") is not None:
+            descriptor = record["descriptor"]
+            if not isinstance(descriptor, str) or not descriptor:
+                raise ValueError("selected predicate has an invalid saved descriptor")
+            descriptors.append(descriptor)
+    if len(patch_formats) > 1:
+        raise ValueError("selected predicate family disagrees with its saved evaluation")
+
+    # Pure parsing only: do not load datasets, authenticate runtime artifacts or
+    # execute an evaluator just to identify two saved expressions.
+    from .family import parse_candidate
+
+    for patch_format in patch_formats or ("ERM generic", "ERM CWE-805"):
+        try:
+            selected_descriptor = parse_candidate(patch_format, predicate).descriptor
+            saved_descriptor = parse_candidate(patch_format, saved).descriptor
+        except ValueError:
+            continue
+        if (selected_descriptor == saved_descriptor
+                and all(descriptor == selected_descriptor for descriptor in descriptors)):
+            return
+    raise ValueError("selected predicate disagrees with its saved evaluation")
+
+
 def _collect_selected(row: dict, summary: dict, result_root: Path, *,
                       report: bool = False, cases: bool = False,
                       dependencies: list[Path] | None = None) -> None:
@@ -314,16 +359,15 @@ def _collect_selected(row: dict, summary: dict, result_root: Path, *,
             if evaluation is None:
                 source = result_root / "candidates" / str(selected) / "evaluation.json"
                 evaluation = _read_json(source, dependencies)
-            predicate = evaluation.get("predicate")
-            if not isinstance(predicate, str) or not predicate:
-                raise ValueError("selected candidate evaluation has no predicate")
-            if row["predicate"] is not None and row["predicate"] != predicate:
-                raise ValueError("selected predicate disagrees with its saved evaluation")
-            row["predicate"] = predicate
-        elif summary.get("status") == "no_candidate" and summary.get("evaluation") is not None:
+            if row["predicate"] is None:
+                row["predicate"] = evaluation.get("predicate")
+        elif (summary.get("evaluation") is not None
+              and (summary.get("status") == "no_candidate"
+                   or candidate_admission(summary["evaluation"])["status"] == "rejected-predicate-trap")):
             evaluation = summary["evaluation"]
             source = result_root / "run.json"
-            row["predicate"] = evaluation.get("predicate")
+            if row["predicate"] is None:
+                row["predicate"] = evaluation.get("predicate")
         elif row["predicate"] is not None:
             raise ValueError("LLM candidate has no saved selected_round")
     else:
@@ -343,8 +387,8 @@ def _collect_selected(row: dict, summary: dict, result_root: Path, *,
         raise ValueError("selected predicate must be a nonempty string or null")
     if evaluation is not None and row["predicate"] is None:
         raise ValueError("saved selected evaluation has no predicate")
-    if evaluation is not None and evaluation.get("predicate") != row["predicate"]:
-        raise ValueError("selected predicate disagrees with its saved evaluation")
+    if evaluation is not None:
+        _validate_predicate_identity(row["predicate"], evaluation, summary)
     row["evaluation_source"] = str(source) if source is not None else None
     admission = candidate_admission(evaluation)
     row['final_admission'] = admission['status']

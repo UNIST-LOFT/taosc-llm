@@ -460,7 +460,8 @@ A completed run directory typically contains:
 | `dataset/` | Immutable schema-3 dataset (`manifest.json`, frozen inputs/raw captures, optional static views). |
 | `cache/evaluation-v3/` (or configured cache) | Private evaluation records and `states/` captures. `.brch` is raw; `.brch.zlib` is a single zlib stream for compressible captures up to 64 MiB. Both use SHA-256 of the raw BRCH bytes. Keep the recorded paths; do not rename or recompress files. |
 | `result/` (or `--output` for direct CLIs) | Synthesis results. For `no-llm`, `identity.json`, `segments/*.jsonl` and `payloads/` form the append-only journal. `result_record` points to plain JSON; its selected `evaluation` is also plain JSON. Large private evaluations, checkpoints and captures may use `.json.zlib` or `.brch.zlib`; SHA-256 references bind **uncompressed** bytes. Preserve the full journal for resume. |
-| `trials/<round>/` | Per-round LLM proposals, evaluations, and Pi session logs. |
+| `candidates/<round>/evaluation.json` | Exact completed evaluation used to adjudicate the proposal. A later confirmed trap can disqualify an incumbent; its separate `rejection.json` is bound by the round's `disqualification`, without rewriting the original evaluation. |
+| `trials/<round>/` | Per-round LLM proposals and Pi session logs. |
 | `session-feedback.md` | Optional tool-free post-run critique when `--session-feedback` is enabled (informational only; never alters the verdict). |
 
 ### Inspecting model sessions
@@ -504,7 +505,15 @@ the denominator. This measures coverage, not success. Missing scores and zero
 denominators show `N/A`.
 
 `taosc-llm-collect-results` (`python -m taosc_llm.collect_results`) aggregates
-saved runs without loading datasets, running targets, or needing credentials:
+saved runs without loading datasets, running targets, or needing credentials.
+A selected proposal may differ from its retained evaluation in whitespace or
+parentheses when both parse to the same canonical runtime descriptor. Collection
+keeps the proposal spelling and validates available descriptor/family identities;
+it never rewrites the evaluation bytes or checksum. Confirmed trap diagnostics
+remain non-candidates, including when a later rejection invalidates an incumbent
+before a provider failure or cancellation.
+
+Example:
 
 ```sh
 # Collect post-patch no-LLM cohort results to TSV

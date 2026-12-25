@@ -371,11 +371,15 @@ def test_old_result_ids_retrieve_independent_reports_without_retaining_objects(c
     oldest = first['result_id']
     # A tool handle must not keep the original case graph alive.
     from taosc_llm.evaluation import evaluate_dataset
-    report = Evaluation(evaluate_dataset(context.dataset, '1', execute=False, cache_dir=context.run_dir / 'cache'))
+    report = Evaluation(evaluate_dataset(context.dataset, '1 / (rax + 3)', execute=False,
+                                         cache_dir=context.run_dir / 'cache'))
+    descriptor = report['descriptor']
     released = weakref.ref(report)
     record_result(context, report)
     del report
     assert released() is None
+    assert context._results.has_trap(descriptor)
+    assert context._results.read_trap_encoded(descriptor).decode()['admission']['status'] == 'rejected-predicate-trap'
     for operand in range(2, 10):
         assert query(context, 'evaluate_predicate', predicate=str(operand))['ok']
     assert query(context, 'get_candidate_result', result_id=oldest) == first
@@ -387,6 +391,166 @@ def test_old_result_ids_retrieve_independent_reports_without_retaining_objects(c
     assert not os.get_inheritable(stream.fileno())
     context.close()
     assert stream.closed
+
+
+@pytest.mark.parametrize('first_tool', ['evaluate_predicate', 'test_candidate'])
+def test_confirmed_trap_survives_later_clean_and_incomplete_reports(tmp_path, monkeypatch, first_tool):
+    from taosc_llm._report import EncodedReport
+    from taosc_llm.collection_metrics import candidate_admission
+    from taosc_llm.evaluation import evaluate_dataset
+
+    def registers_by_case(number, hit, registers, statuses, values):
+        registers[0] = number
+
+    context = observation_context(tmp_path, monkeypatch, customize_hit=registers_by_case)
+    first = query(context, first_tool, predicate='0 / rax')
+    assert first['ok'] and first['admission']['status'] == 'rejected-predicate-trap'
+    original = context._results._read_encoded(first['result_id'])
+    descriptor = original.decode()['descriptor']
+    assert context._results.has_trap(descriptor)
+    assert context._results.read_trap_encoded(descriptor) == original
+    latest_host = original if first_tool == 'test_candidate' else None
+    assert context._results.read_host_encoded(descriptor) == latest_host
+
+    # The other case never traps. Subset evaluations can therefore be clean or
+    # have no observations without refuting the earlier complete-predicate trap.
+    for mode in ('host', 'offline'):
+        for case_ids in (['function:1'], []):
+            later = evaluate_dataset(context.dataset, '((0) / (rax))', case_ids=case_ids,
+                execute=mode == 'host', include_poc=False, cache_dir=context.run_dir / 'cache')
+            assert later['descriptor'] == descriptor
+            assert candidate_admission(later)['status'] == 'eligible'
+            if case_ids:
+                assert later['cases'][0]['report']['candidate']['outcome'] == 'normal'
+            else:
+                assert later['status'] == 'unavailable'
+            encoded = EncodedReport.encode(later)
+            context._results.retain(context, later, encoded=encoded)
+            if mode == 'host':
+                latest_host = encoded
+            assert context._results.read_host_encoded(descriptor) == latest_host
+            assert context._results.has_trap(descriptor)
+            assert context._results.read_trap_encoded(descriptor) == original
+
+    # A second confirmed report (including another spelling/acquisition mode)
+    # also leaves the first rejection's bytes and acquisition mode untouched.
+    other_tool = 'test_candidate' if first_tool == 'evaluate_predicate' else 'evaluate_predicate'
+    repeated = query(context, other_tool, predicate='((0) / (rax))')
+    assert repeated['ok'] and repeated['admission']['status'] == 'rejected-predicate-trap'
+    assert context._results.read_trap_encoded(descriptor) == original
+    context.close()
+    assert not context._results.has_trap(descriptor)
+    assert context._results.read_trap_encoded(descriptor) is None
+    assert context._results.read_host_encoded(descriptor) is None
+
+
+def test_confirmed_traps_are_scoped_to_independent_descriptors(context):
+    reports = {}
+    for expression in ('1 / (rax + 3)', '2 / (rax + 3)'):
+        result = query(context, 'evaluate_predicate', predicate=expression)
+        assert result['ok'] and result['admission']['status'] == 'rejected-predicate-trap'
+        encoded = context._results._read_encoded(result['result_id'])
+        descriptor = encoded.decode()['descriptor']
+        reports[descriptor] = encoded
+    assert len(reports) == 2
+    clean = query(context, 'test_candidate', predicate='0')
+    assert clean['ok']
+    clean_descriptor = context._results[clean['result_id']]['descriptor']
+    for descriptor in (clean_descriptor, 'unknown-descriptor'):
+        assert not context._results.has_trap(descriptor)
+        assert context._results.read_trap_encoded(descriptor) is None
+    for descriptor, encoded in reports.items():
+        assert context._results.read_trap_encoded(descriptor) == encoded
+        assert context._results.read_host_encoded(descriptor) is None
+
+
+@pytest.mark.parametrize('tool', ['evaluate_predicate', 'test_candidate'])
+def test_unavailable_and_post_divergence_traps_do_not_confirm_rejection(tmp_path, monkeypatch, tool):
+    from taosc_llm.evaluation import evaluate_dataset
+
+    def registers_by_hit(number, hit, registers, statuses, values):
+        registers[0] = hit
+
+    context = observation_context(tmp_path, monkeypatch, customize_hit=registers_by_hit)
+    result = query(context, tool, predicate='rax == 0 || 1 / (rax - 1)')
+    assert result['ok'] and result['admission']['status'] == 'eligible'
+    report = context._results[result['result_id']]
+    for case in report['cases']:
+        prediction = case['report']['offline_prediction']
+        assert prediction['first_divergence'] == 0 and 2 in prediction['branches']
+        assert case['report']['activation']['status'] == 'unknown'
+    assert not context._results.has_trap(report['descriptor'])
+    assert context._results.read_trap_encoded(report['descriptor']) is None
+
+    unavailable = evaluate_dataset(context.dataset, '1 / 0', case_ids=[],
+        execute=tool == 'test_candidate', include_poc=False, cache_dir=context.run_dir / 'cache')
+    assert unavailable['status'] == 'unavailable'
+    context._results.retain(context, unavailable)
+    assert not context._results.has_trap(unavailable['descriptor'])
+    assert context._results.read_trap_encoded(unavailable['descriptor']) is None
+
+
+@pytest.mark.parametrize('saved', [False, True])
+def test_failed_trap_retention_publishes_neither_handle_nor_rejection(context, saved):
+    from taosc_llm._report import EncodedReport
+    from taosc_llm.evaluation import evaluate_dataset
+
+    first = query(context, 'evaluate_predicate', predicate='0')
+    report = evaluate_dataset(context.dataset, '1 / (rax + 3)', execute=True,
+                              cache_dir=context.run_dir / 'cache')
+    encoded = EncodedReport.encode(report)
+    path = context.run_dir / 'trap.json' if saved else None
+    if path is not None:
+        path.write_bytes(encoded.data)
+    references = dict(context._references)
+
+    def reject_storage():
+        raise RuntimeError('result storage rejected')
+
+    with pytest.raises(RuntimeError, match='result storage rejected'):
+        context._results.retain(context, report, encoded=encoded, saved=path, check=reject_storage)
+    assert context._references == references
+    assert list(context._results) == [first['result_id']]
+    assert not context._results.has_trap(report['descriptor'])
+    assert context._results.read_trap_encoded(report['descriptor']) is None
+    assert context._results.read_host_encoded(report['descriptor']) is None
+    retained = context._results.retain(context, report, encoded=encoded, saved=path)
+    assert context._results.read_trap_encoded(report['descriptor']) == encoded
+    assert context._results.read_host_encoded(report['descriptor']) == encoded
+    assert context._results.checksum(retained) == digest(encoded.data)
+    if path is not None:
+        assert path.read_bytes() == encoded.data
+
+
+@pytest.mark.parametrize('saved', [False, True])
+def test_trap_retrieval_rejects_corruption_even_after_a_clean_host_report(context, saved):
+    from taosc_llm._report import EncodedReport
+    from taosc_llm.evaluation import evaluate_dataset
+
+    expression = '1 / (rax + 3)'
+    report = evaluate_dataset(context.dataset, expression, execute=False,
+                              cache_dir=context.run_dir / 'cache')
+    encoded = EncodedReport.encode(report)
+    path = context.run_dir / 'trap.json' if saved else None
+    if path is not None:
+        path.write_bytes(encoded.data)
+    context._results.retain(context, report, encoded=encoded, saved=path)
+    if path is not None:
+        path.write_bytes(encoded.data.replace(b'"offline"', b'"offlinX"', 1))
+    else:
+        stream = context._results._stream
+        stream.seek(0)
+        stream.write(b'!')
+        stream.flush()
+    clean = evaluate_dataset(context.dataset, expression, case_ids=[], execute=True,
+                             include_poc=False, cache_dir=context.run_dir / 'cache')
+    clean_encoded = EncodedReport.encode(clean)
+    context._results.retain(context, clean, encoded=clean_encoded)
+    descriptor = report['descriptor']
+    assert context._results.read_host_encoded(descriptor) == clean_encoded
+    assert context._results.has_trap(descriptor)
+    with pytest.raises(ValueError, match='corrupt retained result|checksum mismatch'):
+        context._results.read_trap_encoded(descriptor)
 
 
 def test_host_checkpoint_failure_is_fatal_without_changing_offline_execution(context):

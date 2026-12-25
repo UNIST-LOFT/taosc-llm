@@ -18,6 +18,7 @@ from weakref import finalize
 from binradar.binradar_taosc_predicates import MAX_SOURCE_BYTES
 
 from ._report import EncodedReport
+from .collection_metrics import candidate_admission
 from .dataset import PreparedDataset
 from .evaluation import _EvaluationSession
 
@@ -68,6 +69,7 @@ class _ResultStore(Mapping[str, dict]):
         self._index: dict[str, _Retained] = {}
         self.host_predicates: set[str] = set()
         self._host_by_descriptor: dict[str, str] = {}
+        self._trap_by_descriptor: dict[str, str] = {}
         self._stream = None
         self._lock = Lock()
 
@@ -110,12 +112,19 @@ class _ResultStore(Mapping[str, dict]):
         elif isinstance(encoded, bytes):
             encoded = EncodedReport(encoded)
         checksum = digest(encoded.data)
+        descriptor = evaluation.get('descriptor')
+        check_trap = False
+        if isinstance(descriptor, str) and descriptor:
+            with self._lock:
+                check_trap = descriptor not in self._trap_by_descriptor
+        is_trap = check_trap and candidate_admission(evaluation)['status'] == 'rejected-predicate-trap'
         with self._lock:
             existing = context._references.get('r:' + checksum)
             if existing in self._index:
                 if check is not None:
                     check()
                 return existing
+            new_trap = is_trap and descriptor not in self._trap_by_descriptor
             if saved is None:
                 source, stored = self._append(context.run_dir, encoded.data, check)
             else:
@@ -125,10 +134,11 @@ class _ResultStore(Mapping[str, dict]):
                     check()
             handle = context.reference(checksum, kind='r')
             self._index[handle] = _Retained(checksum, len(encoded.data), encoded.fast, source, stored)
+            if new_trap:
+                self._trap_by_descriptor[descriptor] = handle
             host_evaluation = evaluation.get('evaluation_mode') == 'host' and 'predicate' in evaluation
             if host_evaluation:
                 self.host_predicates.add(evaluation['predicate'])
-                descriptor = evaluation.get('descriptor')
                 if isinstance(descriptor, str) and descriptor:
                     self._host_by_descriptor[descriptor] = handle
         if host_evaluation and self._on_host_evaluation is not None:
@@ -165,6 +175,19 @@ class _ResultStore(Mapping[str, dict]):
                 return None
         return self._read_encoded(handle)
 
+    def has_trap(self, descriptor: str) -> bool:
+        """Check for a retained confirmed rejection without reading its report."""
+        with self._lock:
+            return descriptor in self._trap_by_descriptor
+
+    def read_trap_encoded(self, descriptor: str) -> EncodedReport | None:
+        """Return the checksum-verified first confirmed trap report, offline or host."""
+        with self._lock:
+            handle = self._trap_by_descriptor.get(descriptor)
+            if handle is None:
+                return None
+        return self._read_encoded(handle)
+
     def __getitem__(self, handle: str) -> dict:
         return self._read_encoded(handle).decode()
 
@@ -173,6 +196,7 @@ class _ResultStore(Mapping[str, dict]):
             self._index.clear()
             self.host_predicates.clear()
             self._host_by_descriptor.clear()
+            self._trap_by_descriptor.clear()
             self._on_host_evaluation = None
             if self._stream is not None:
                 self._stream.close()
