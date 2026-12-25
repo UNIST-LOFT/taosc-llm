@@ -491,3 +491,23 @@ def test_parse_args_records_explicit_subject_flag(tmp_path, monkeypatch):
     assert parse_args(["--mode", "manual", "--predicate=--subject"])._subject_explicit is False
     assert parse_args(["--subject", "subdir"])._subject_explicit is True
     assert parse_args(["--subject=subdir"])._subject_explicit is True
+
+
+@pytest.mark.parametrize("mode", ["llm", "paired"])
+def test_synthesis_timeout_accepted_for_llm_and_paired(mode):
+    extra = ["--observation-plan", "plan"] if mode == "paired" else []
+    args = parse_args(["--mode", mode, "--provider-env", "provider.env", "--synthesis-timeout", "7200", *extra])
+    assert args.synthesis_timeout == 7200.0
+
+
+@pytest.mark.parametrize("argv", [
+    ["--mode", "no-llm", "--synthesis-timeout", "7200"],
+    ["--mode", "manual", "--predicate", "1", "--synthesis-timeout", "7200"],
+    ["--mode", "llm", "--provider-env", "provider.env", "--synthesis-timeout", "0"],
+    ["--mode", "llm", "--provider-env", "provider.env", "--synthesis-timeout", "inf"],
+    ["--mode", "llm", "--provider-env", "provider.env", "--synthesis-timeout", "2147484"],
+])
+def test_synthesis_timeout_rejects_invalid_modes_and_bounds(argv):
+    with pytest.raises(SystemExit) as exc:
+        parse_args(argv)
+    assert exc.value.code == 2

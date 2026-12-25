@@ -5,6 +5,7 @@ import secrets
 
 from .context import MAX_EXPRESSION, SynthesisContext, canonical, digest, keys, strict_json
 from .dataset import _UnknownCase
+from .evaluation import HostEvaluationBudgetExhausted
 from .replay import ReplayError
 
 STATE_PAGE_SIZE = 3
@@ -517,9 +518,17 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                     execute=name == "test_candidate", cache_dir=context.cache_dir or context.run_dir / "cache",
                     replay_socket=context.replay_socket if name == "test_candidate" else None,
                     operation_check=operation_check)
-                if operation_check is not None:
-                    operation_check()
-                result = _result(dataset, evaluation, check=operation_check)
+                # Once evaluate_dataset completed all cases, only hard deadline/cancel
+                # may abort projection or retention, never the soft host reserve.
+                def hard_check():
+                    if operation_check is None:
+                        return
+                    try:
+                        operation_check()
+                    except HostEvaluationBudgetExhausted:
+                        pass
+                hard_check()
+                result = _result(dataset, evaluation, check=hard_check)
                 if host_evaluated and name == 'evaluate_predicate':
                     result['host_evaluated'] = True
                 elif host_evaluated:
@@ -527,13 +536,33 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                                          'result_id for unchanged incumbents. This call followed host execution policy: '
                                          'only authenticated full-vector-equivalent concrete captures are reused; '
                                          'retained function replay runs again and unavailable cases may execute again.')
-        if operation_check is not None:
-            operation_check()
+        post_check = hard_check if evaluating else operation_check
+        if post_check is not None:
+            post_check()
         if evaluating:
             # A deadline during projection, scope exit or storage must not issue a handle.
             result['result_id'] = context._results.retain(
-                context, evaluation, encoded=encoded[0] if encoded else None, check=operation_check)
+                context, evaluation, encoded=encoded[0] if encoded else None, check=post_check)
         return {**base, "ok": True, **result}
+    except HostEvaluationBudgetExhausted:
+        if operation_check is not None:
+            # Re-check hard deadline/cancellation after draining admitted native work.
+            try:
+                operation_check()
+            except HostEvaluationBudgetExhausted:
+                pass
+        return {
+            **base,
+            "ok": False,
+            "error": {
+                "code": "host_evaluation_budget_exhausted",
+                "message": (
+                    "Host evaluation stopped before completing all cases to stay within "
+                    "the remaining host evaluation budget. No result handle was published. "
+                    "Submit your best already-tested candidate or abstain."
+                ),
+            },
+        }
     except ToolError as error:
         return {**base, "ok": False, "error": {"code": error.code, "message": str(error)}}
     except ReplayError:

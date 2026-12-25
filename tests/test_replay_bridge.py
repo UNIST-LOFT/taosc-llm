@@ -1272,3 +1272,72 @@ def test_operation_stop_interrupts_stalled_replay_without_partial_success_or_shu
                 assert disconnected.wait(5)
                 assert replay.status(endpoint) == status_value
                 future.result(timeout=5)
+
+
+def test_soft_budget_exhaustion_cancels_replay_batch_without_publishing_handle(dataset, run_dir):
+    from concurrent.futures import ThreadPoolExecutor
+    from taosc_llm.context import prepare_context
+    from taosc_llm.evaluation import HostEvaluationBudgetExhausted
+
+    streamed = threading.Event()
+    disconnected = threading.Event()
+    status_value = {'state': 'ready', 'generation_stop': 'exhausted',
+                    'remaining_plans': 0, 'retained_mutations': 2}
+    with tempfile.TemporaryDirectory(prefix='br-soft-', dir='/tmp') as directory:
+        endpoint = Path(directory) / 'replay.sock'
+        expected = replay.dataset_socket(dataset)
+        expected.unlink(missing_ok=True)
+        expected.symlink_to(endpoint)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(str(endpoint))
+            listener.listen(3)
+            listener.settimeout(5)
+
+            def peer():
+                # First: status check in _validate_dataset
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    assert json.loads(conn.recv(4096)) == {'op': 'status'}
+                    conn.sendall(json.dumps(status_value).encode() + b'\n')
+                # Second: evaluate request interrupted by soft budget check
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    assert json.loads(conn.recv(4096))['op'] == 'evaluate'
+                    conn.sendall(b'{"mutation":2,"patch":1}\n')
+                    streamed.set()
+                    try:
+                        assert conn.recv(4096) == b''
+                    except ConnectionResetError:
+                        pass
+                    disconnected.set()
+                # Third: resident remains alive for subsequent status check
+                conn, _ = listener.accept()
+                with conn:
+                    conn.settimeout(5)
+                    assert json.loads(conn.recv(4096)) == {'op': 'status'}
+                    conn.sendall(json.dumps(status_value).encode() + b'\n')
+
+            def soft_check():
+                if streamed.is_set():
+                    raise HostEvaluationBudgetExhausted('soft reserve reached')
+
+            context = prepare_context(dataset, run_dir=run_dir, replay_socket=expected)
+            try:
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    future = workers.submit(peer)
+                    response = context.call_tool(
+                        'test_candidate',
+                        {'context_id': context.context_id, 'predicate': 'rax <= 0'},
+                        operation_check=soft_check,
+                    )
+                    assert disconnected.wait(5)
+                    assert replay.status(expected) == status_value
+                    future.result(timeout=5)
+                assert response['ok'] is False
+                assert response['error']['code'] == 'host_evaluation_budget_exhausted'
+                assert list(context._results) == []
+            finally:
+                context.close()
+                expected.unlink(missing_ok=True)

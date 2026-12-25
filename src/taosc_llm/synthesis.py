@@ -1,13 +1,18 @@
 """Settled Pi rounds, cached predicate publication and actual host evaluation feedback."""
 import asyncio
+from dataclasses import replace
+import math
 import os
 import shutil
+import time
 import uuid
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from ._report import EncodedReport
-from .bridge import FinalReview, adapter_command, pinned_adapter, review_max_tokens, run_adapter
+from .bridge import (DEFAULT_SYNTHESIS_TIMEOUT, _SYNTHESIS_DEADLINE, FinalReview,
+                     adapter_command, pinned_adapter,
+                     review_max_tokens, run_adapter)
 from .collection_metrics import (_admission, _objective, candidate_admission, compare_selection,
                                  selection_case_sets, selection_objective)
 from .context import SynthesisContext, _ResultStore, canonical, prepare_context
@@ -17,6 +22,21 @@ from .poc import poc_observation
 from .presentation import feedback as predicate_feedback
 from .provider import ProviderConfig, load_provider
 from .publication import publish_candidate
+
+_MAX_SYNTHESIS_TIMEOUT = 2147483.0
+
+
+class _SynthesisWallTimeReached(Exception):
+    """Overall synthesis wall-clock budget exhausted; finalize cleanly."""
+
+
+def _validate_timeout(timeout: float | None) -> float | None:
+    if timeout is None:
+        return None
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or not 0 < timeout <= _MAX_SYNTHESIS_TIMEOUT):
+        raise ValueError(f"timeout must be positive finite seconds <= {_MAX_SYNTHESIS_TIMEOUT:g}")
+    return float(timeout)
 
 
 def write_record(path: Path, value: object, *, _evaluation: EncodedReport | None = None) -> None:
@@ -104,6 +124,8 @@ async def _blocking(function, *args, **kwargs):
 
 
 async def _model_round(context, provider, command, run_id, trials, attempts, on_complete=None):
+    synthesis_deadline = _SYNTHESIS_DEADLINE.get()
+
     def settle(terminal):
         attempts.append({k: v for k, v in terminal.items() if k not in ("final_text", "session_feedback")})
 
@@ -114,19 +136,31 @@ async def _model_round(context, provider, command, run_id, trials, attempts, on_
         return await on_complete(terminal)
 
     for attempt in range(3):
-        terminal = await run_adapter(context, provider, command, run_id,
-            trials / f"turn-{attempt + 1}.jsonl",
-            **({"on_complete": complete} if on_complete is not None else {}))
+        try:
+            terminal = await run_adapter(context, provider, command, run_id,
+                trials / f"turn-{attempt + 1}.jsonl",
+                **({"on_complete": complete} if on_complete is not None else {}))
+        except (TimeoutError, asyncio.TimeoutError):
+            if synthesis_deadline is not None and time.monotonic() >= synthesis_deadline:
+                raise _SynthesisWallTimeReached() from None
+            raise
         if on_complete is None or terminal["type"] != "turn_complete":
             settle(terminal)
         if terminal["type"] == "turn_complete":
             return terminal
+        error_code = terminal.get("error_code")
+        if synthesis_deadline is not None and (
+                error_code == "host_evaluation_timeout"
+                or (error_code == "timeout" and time.monotonic() >= synthesis_deadline - 1.0)):
+            raise _SynthesisWallTimeReached()
         delay = terminal.get("retry_after_seconds")
-        if (terminal.get("error_code") != "provider_rate_limited"
+        if (error_code != "provider_rate_limited"
                 or terminal.get("http_status") != 429 or not terminal["remote_settled"] or attempt == 2
                 or not isinstance(delay, (int, float)) or isinstance(delay, bool)
                 or not 0 <= delay <= provider.timeout_seconds):
             raise RuntimeError("Pi operation failed: " + terminal["error_code"])
+        if synthesis_deadline is not None and time.monotonic() + delay >= synthesis_deadline:
+            raise _SynthesisWallTimeReached()
         await asyncio.sleep(delay)
     raise RuntimeError("Pi retry policy exhausted")
 
@@ -186,16 +220,21 @@ def _review_prompt(context: SynthesisContext, result: dict, round_result: dict,
 
 async def synthesize_context(context: SynthesisContext, provider: ProviderConfig,
                              *, sdk_root: Path | None = None,
-                             max_rounds: int = 4, session_feedback: bool = False) -> dict:
+                             max_rounds: int = 4, session_feedback: bool = False,
+                             timeout: float | None = DEFAULT_SYNTHESIS_TIMEOUT) -> dict:
     if type(max_rounds) is not int or not 1 <= max_rounds <= 16:
         raise ValueError("max_rounds must be between 1 and 16")
+    timeout = _validate_timeout(timeout)
     with pinned_adapter(adapter_command(sdk_root)) as command:
-        return await _synthesize(context, provider, command, max_rounds, session_feedback)
+        return await _synthesize(context, provider, command, max_rounds, session_feedback, timeout)
 
 
 async def _synthesize(context: SynthesisContext, provider: ProviderConfig, command: list[str],
-                      max_rounds: int, session_feedback: bool) -> dict:
+                      max_rounds: int, session_feedback: bool,
+                      timeout: float | None = DEFAULT_SYNTHESIS_TIMEOUT) -> dict:
     context.verify_artifacts()
+    started_at = time.monotonic()
+    synthesis_deadline = None if timeout is None else started_at + timeout
     run_id = uuid.uuid4().hex
     run_dir = context.run_dir
     result: dict = {"schema_version": 2, "run_id": run_id, "context_id": context.context_id,
@@ -203,6 +242,8 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
               "context_provenance": context.audit,
               "status": "prepared", "verified": False, "provider": provider.public_dict(),
               "binradar_verification": "not_run", "attempts": [], "rounds": []}
+    if timeout is not None:
+        result["budgets"] = {"timeout_seconds": timeout, "elapsed": 0.0}
     _start_run(context, result)
     feedback = []
     evaluations = _EvaluationSession()
@@ -215,6 +256,37 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
     # Between rounds keep only the inline canonical snapshot and objective
     # support sets, never an incumbent graph alongside the next evaluation.
     inline = None
+
+    def record_budgets() -> None:
+        if timeout is not None:
+            result["budgets"] = {
+                "timeout_seconds": timeout,
+                "elapsed": round(max(0.0, time.monotonic() - started_at), 3),
+            }
+
+    def check_synthesis_deadline() -> None:
+        if synthesis_deadline is not None and time.monotonic() >= synthesis_deadline:
+            raise _SynthesisWallTimeReached()
+
+    async def finalize_wall_time() -> dict:
+        if incumbent is not None:
+            selected_evaluation = inline.decode() if inline is not None else result.get("evaluation")
+            if selected_evaluation is not None:
+                result["evaluation"] = selected_evaluation
+            candidate = await _blocking(publish_candidate, context.dataset,
+                                        incumbent["proposal"]["predicate"],
+                                        evaluation=result["evaluation"])
+            write_record(run_dir / "candidate.json", candidate)
+            result.update(candidate=candidate, publication_status="published",
+                          status=_objective_outcome(incumbent["objective"]),
+                          termination="wall-time-reached")
+        else:
+            if inline is not None:
+                result["evaluation"] = inline.decode()
+            result.update(status="no_candidate", termination="wall-time-reached")
+        record_budgets()
+        write_record(run_dir / "run.json", result, _evaluation=inline)
+        return result
 
     def checkpoint(current, evaluation, encoded, handle):
         nonlocal checkpoint_cases
@@ -244,6 +316,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
         checkpoint_cases = case_sets
 
     results = _ResultStore(on_host_evaluation=checkpoint)
+    deadline_token = _SYNTHESIS_DEADLINE.set(synthesis_deadline)
     try:
         await _blocking(_check_replay, context)
         with evaluations.validation(context.dataset) as validated:
@@ -251,6 +324,13 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                                   cache_dir=context.cache_dir or context.run_dir / "cache", execute=True)
         write_record(run_dir / "poc.json", poc)
         for index in range(max_rounds):
+            round_provider = provider
+            if synthesis_deadline is not None:
+                remaining = synthesis_deadline - time.monotonic()
+                if remaining < 1.0:
+                    return await finalize_wall_time()
+                if remaining < provider.timeout_seconds:
+                    round_provider = replace(provider, timeout_seconds=int(remaining))
             trials = run_dir / "trials" / str(index + 1)
             trials.mkdir(mode=0o700, parents=True)
             current = prepare_context(context.dataset, run_dir=run_dir, workers=context.workers,
@@ -304,11 +384,19 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                     else:
                         from .evaluation import evaluate_dataset
                         reports = []
-                        with evaluations.validation(current.dataset) as validated:
-                            evaluation = await _blocking(evaluate_dataset, validated, proposal["predicate"],
-                                workers=current.workers, execute=True, _encoded=reports.append,
-                                cache_dir=current.cache_dir or current.run_dir / "cache",
-                                replay_socket=current.replay_socket)
+                        try:
+                            with evaluations.validation(current.dataset, check=check_synthesis_deadline) as validated:
+                                evaluation = await _blocking(evaluate_dataset, validated, proposal["predicate"],
+                                    workers=current.workers, execute=True, _encoded=reports.append,
+                                    cache_dir=current.cache_dir or current.run_dir / "cache",
+                                    replay_socket=current.replay_socket,
+                                    operation_check=check_synthesis_deadline)
+                        except _SynthesisWallTimeReached:
+                            round_result.update(
+                                status="wall_time_reached",
+                                reason="synthesis wall-clock timeout reached during post-proposal evaluation",
+                            )
+                            raise
                         # The round number locates the durable report; result_id binds its exact bytes.
                         encoded = reports.pop() if reports else EncodedReport.encode(evaluation)
                         path = run_dir / "candidates" / str(index + 1) / "evaluation.json"
@@ -336,17 +424,20 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                             incumbent_cases = candidate_cases
                             result["selected_round"] = index + 1
                 if not abstained:
-                    if (inline is None
+                    wall_time_reached = (synthesis_deadline is not None
+                                         and time.monotonic() >= synthesis_deadline - 1.0)
+                    if (inline is None and not wall_time_reached
                             and round_result["status"] == "parse_rejected" and index + 1 == max_rounds):
                         raise ValueError(round_result["reason"])
                     minimized = incumbent is not None and _observed_minimum(incumbent["objective"])
                     repeated = "repeated_proposal_of" in round_result
                     if minimized:
                         result.update(status="not_rejected", termination="observed_objective_minimum")
-                    elif repeated or index + 1 == max_rounds:
+                    elif repeated or index + 1 == max_rounds or wall_time_reached:
                         result.update(status=_objective_outcome(incumbent["objective"]) if incumbent
                                       else "no_candidate" if inline is not None else "refinement_exhausted",
-                                      termination="repeated_proposal" if repeated else "round_limit")
+                                      termination="repeated_proposal" if repeated else
+                                                  "wall-time-reached" if wall_time_reached else "round_limit")
                     else:
                         observations = None
                         if evaluation is not None:
@@ -389,10 +480,11 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         raise
                     result.update(candidate=candidate, publication_status="published")
                 prior_references.update(current._references)
+                record_budgets()
                 write_record(run_dir / "run.json", result, _evaluation=inline)
                 if session_feedback and result["status"] != "refining":
                     try:
-                        return FinalReview(_review_prompt(current, result, round_result, provider))
+                        return FinalReview(_review_prompt(current, result, round_result, round_provider))
                     except (OSError, ValueError, RuntimeError, TypeError, KeyError):
                         # Optional review cannot replace an already frozen host verdict.
                         result["session_feedback"] = {"type": "feedback_failed",
@@ -401,10 +493,13 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         return FinalReview(None)
                 return None
 
-            terminal = await _model_round(current, provider, command, run_id, trials, result["attempts"],
-                **({"on_complete": finish_round} if session_feedback else {}))
-            if not session_feedback:
-                await finish_round(terminal)
+            try:
+                terminal = await _model_round(current, round_provider, command, run_id, trials, result["attempts"],
+                    **({"on_complete": finish_round} if session_feedback else {}))
+                if not session_feedback:
+                    await finish_round(terminal)
+            except _SynthesisWallTimeReached:
+                return await finalize_wall_time()
             if "session_feedback" in terminal:
                 review = terminal["session_feedback"]
                 result["session_feedback"] = {key: value for key, value in review.items()
@@ -415,6 +510,7 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                     except (OSError, UnicodeError):
                         result["session_feedback"].update(type="feedback_failed", error_code="feedback_persistence_error")
             if "session_feedback" in result:
+                record_budgets()
                 write_record(run_dir / "run.json", result, _evaluation=inline)
             if result["status"] != "refining":
                 return result
@@ -422,9 +518,11 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
     except BaseException as error:
         result["status"] = "cancelled" if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)) else "infrastructure_error"
         result["error_type"] = type(error).__name__
+        record_budgets()
         write_record(run_dir / "run.json", result, _evaluation=inline)
         raise
     finally:
+        _SYNTHESIS_DEADLINE.reset(deadline_token)
         try:
             evaluations.close()
         finally:
@@ -485,10 +583,13 @@ def generate_with_pi(dataset: Path, provider_file: Path, *, sdk_root=None, base_
                      max_rounds=4, output: Path | None = None,
                      replay_socket: Path | None = None,
                      cache_dir: Path | None = None, session_feedback: bool = False,
-                     overwrite: bool = False) -> dict:
+                     overwrite: bool = False,
+                     timeout: float | None = DEFAULT_SYNTHESIS_TIMEOUT) -> dict:
+    timeout = _validate_timeout(timeout)
     _check_output(output, overwrite=overwrite, inputs=(dataset, provider_file, sdk_root, replay_socket))
     provider = load_provider(provider_file, base_url=base_url, model=model)
     context = prepare_context(dataset, run_dir=output, workers=execution_workers,
                               replay_socket=replay_socket, cache_dir=cache_dir)
     return asyncio.run(synthesize_context(context, provider, sdk_root=sdk_root,
-                                          max_rounds=max_rounds, session_feedback=session_feedback))
+                                          max_rounds=max_rounds, session_feedback=session_feedback,
+                                          timeout=timeout))

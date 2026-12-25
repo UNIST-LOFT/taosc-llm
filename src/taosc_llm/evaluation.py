@@ -42,6 +42,11 @@ from .family import parse_candidate
 EVALUATOR_VERSION = 2
 
 
+class HostEvaluationBudgetExhausted(Exception):
+    """Soft host-evaluation reserve reached before all cases finished."""
+
+
+
 def _reason(error) -> str:
     text = str(error)
     if re.fullmatch(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*', text):
@@ -974,9 +979,15 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
             try:
                 while pending or position < len(cases):
                     while position < len(cases) and len(pending) < 2 * workers:
+                        if operation_check is not None:
+                            operation_check()
                         pending[pool.submit(evaluate, cases[position])] = position
                         position += 1
-                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    if operation_check is not None:
+                        operation_check()
+                        done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
+                    else:
+                        done, _ = wait(pending, return_when=FIRST_COMPLETED)
                     for future in done:
                         results[pending.pop(future)] = future.result()
             except BaseException:

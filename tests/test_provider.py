@@ -37,15 +37,6 @@ def test_explicit_loading_ignores_ambient_and_redacts(tmp_path, monkeypatch):
         setattr(config, "model", "changed")
 
 
-def test_host_evaluation_budget_is_selected_file_only(tmp_path, monkeypatch):
-    monkeypatch.setenv("TAOSC_LLM_HOST_EVALUATION_TIMEOUT_SECONDS", "1")
-    path = provider_file(tmp_path, "TAOSC_LLM_TIMEOUT_SECONDS=31\n"
-                                  "TAOSC_LLM_HOST_EVALUATION_TIMEOUT_SECONDS=90\n")
-    config = load_provider(path)
-    assert config.timeout_seconds == 31 and config.host_evaluation_timeout_seconds == 90
-    assert config.public_dict()["host_evaluation_timeout_seconds"] == 90
-    assert load_provider(provider_file(tmp_path)).host_evaluation_timeout_seconds > 3600
-
 
 @pytest.mark.parametrize("value", ["", "HIGH", "off", "none", "secret-value"])
 def test_invalid_reasoning_effort_is_rejected_without_echo(tmp_path, value):
@@ -70,6 +61,7 @@ def test_nonsecret_override_precedence(tmp_path):
 @pytest.mark.parametrize("extra", [
     "OPENAI_API_KEY=another-secret\n", "UNRECOGNIZED=secret-value\n",
     "export OPENAI_API_KEY=secret-value\n", "TAOSC_LLM_WORKERS=2\n",
+    "TAOSC_LLM_HOST_EVALUATION_TIMEOUT_SECONDS=90\n",
     "TAOSC_LLM_MAX_IN_FLIGHT=3\n",
     "TAOSC_LLM_TIMEOUT_SECONDS=1.5\n",
     "TAOSC_LLM_REASONING_EFFORT=high\nTAOSC_LLM_REASONING_EFFORT=low\n",
@@ -107,8 +99,6 @@ def test_unsupported_routing_and_invalid_overrides(tmp_path, overrides):
     ("context_window", 0), ("max_tokens", 0), ("timeout_seconds", 0),
     ("max_turns", 0), ("max_tool_calls", 0),
     ("timeout_seconds", True), ("max_turns", 1.5), ("timeout_seconds", 2147484),
-    ("host_evaluation_timeout_seconds", False), ("host_evaluation_timeout_seconds", 0),
-    ("host_evaluation_timeout_seconds", 1.5), ("host_evaluation_timeout_seconds", 2147484),
     ("reasoning_effort", True), ("reasoning_effort", 1),
     ("reasoning_effort", []), ("reasoning_effort", "unknown"),
     ("compaction_threshold", 0), ("compaction_threshold", -1),

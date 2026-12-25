@@ -40,7 +40,7 @@ uv run --project utils/taosc-llm taosc-llm-run --help
   ```sh
   npm --prefix utils/taosc-llm/thirdparty/pi ci --ignore-scripts --no-audit --no-fund
   ```
-- **Provider credentials**: create a private `provider.env` file (see [`.env.example`](.env.example)) and pass it explicitly via `--provider-env /abs/path/to/provider.env` (never discovered from `$HOME`). Set `OPENAI_MODEL` to the exact provider model ID, including any tag. `llm` and `paired` send it unchanged, with no default or fallback. Only the direct `taosc-llm --model` option overrides it. Optionally add `TAOSC_LLM_REASONING_EFFORT=high`. The per-turn provider budget (`TAOSC_LLM_TIMEOUT_SECONDS`, default 3600) pauses during `test_candidate`; those calls share `TAOSC_LLM_HOST_EVALUATION_TIMEOUT_SECONDS` (default 10800) per turn. An outer stage deadline still bounds wall time. The packaged Node adapter is pinned across rounds; keep the checkout and SDK fixed for the whole batch.
+- **Provider credentials**: create a private `provider.env` file (see [`.env.example`](.env.example)) and pass it explicitly via `--provider-env /abs/path/to/provider.env` (never discovered from `$HOME`). Set `OPENAI_MODEL` to the exact provider model ID, including any tag. `llm` and `paired` send it unchanged, with no default or fallback. Only the direct `taosc-llm --model` option overrides it. Optionally add `TAOSC_LLM_REASONING_EFFORT=high`. The per-turn provider budget (`TAOSC_LLM_TIMEOUT_SECONDS`, default 3600) pauses during `test_candidate`. Model calls, host tests and final evaluation share one synthesis deadline across rounds (`--synthesis-timeout` on the runner or `--timeout` on `taosc-llm`, default 10800 seconds). Remove `TAOSC_LLM_HOST_EVALUATION_TIMEOUT_SECONDS` from existing provider files; unknown fields are rejected. Allow extra time for worker cleanup and optional session feedback. The packaged Node adapter is pinned across rounds; keep the checkout and SDK fixed for the whole batch.
 - **REA / Ghidra static views** (optional; `no-llm` skips REA automatically):
   ```sh
   guix build -f utils/taosc-llm/static-runtime.scm
@@ -341,6 +341,7 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--execution-workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |
 | `--search-policy` | `balanced` (default) or `stratified-v2` (default when observation slots are enabled), plus `baseline`, `boundaries`, `refine`, `composed`, `adaptive`. |
 | `--max-rounds` / `--session-feedback` | LLM refinement rounds (`1..16`, default `4`) and optional tool-free post-run review (`session-feedback.md`). |
+| `--synthesis-timeout` | Overall LLM synthesis wall-clock budget in seconds shared across all refinement rounds (default `10800`; `taosc-llm --timeout`). On expiry, terminates gracefully with `termination="wall-time-reached"`, publishing any incumbent without promoting an unproposed checkpoint. |
 
 ---
 

@@ -1137,7 +1137,7 @@ def test_retry_prompt_binds_current_identity_after_rejected_text(tmp_path, monke
         rounds.append(current.context_id)
         if len(rounds) == 1:
             return terminal(current, proposal(current, **invalid), ["rax < 0"])
-        prompt = _synthesis_prompt(current, provider, session_feedback=False)
+        prompt = _synthesis_prompt(current, provider, synthesis_remaining_ms=60000, session_feedback=False)
         assert json.loads(current._feedback)[0]["error"]["kind"] == "parse_rejected"
         # The last host instruction, not an old proposal or ID in the evidence,
         # supplies the copyable fields for the next independent response.
@@ -1361,6 +1361,145 @@ def test_failed_full_evaluation_never_publishes_even_first_proposal(tmp_path, mo
     assert saved["status"] == "infrastructure_error" and saved["error_type"] == "OSError"
     assert "candidate" not in saved and "publication_status" not in saved
     assert not (tmp_path / "result" / "candidate.json").exists()
+
+
+def test_overall_synthesis_timeout_shares_budget_across_rounds_and_publishes_incumbent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from taosc_llm import evaluation
+
+    now = 0.0
+    monkeypatch.setattr(synthesis, "time", SimpleNamespace(monotonic=lambda: now))
+    dataset = make_dataset(tmp_path / "dataset")
+    context = prepare_context(dataset, run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1",
+                              model="offline", timeout_seconds=3600)
+    seen_providers = []
+    published = []
+
+    def fake_eval(ds, predicate, **kwargs):
+        return quality_round(repaired=("t1",), misses=("t2",), normals=("n1",))["evaluation"] | {
+            "predicate": predicate, "evaluation_mode": "host",
+        }
+
+    def fake_publish(ds, predicate, *, evaluation):
+        published.append(predicate)
+        return {"status": "published", "predicate": predicate}
+
+    async def fake_run_adapter(current, round_provider, command, run_id, journal, *, on_complete=None):
+        nonlocal now
+        seen_providers.append(round_provider.timeout_seconds)
+        if len(seen_providers) == 1:
+            now += 60.0
+            return terminal(current, proposal(current, predicate="rax < 0"), ["rax < 0"])
+        now += 45.0
+        return {"type": "turn_failed", "remote_settled": True, "http_status": 200,
+                "retry_after_seconds": None, "error_code": "host_evaluation_timeout",
+                "request_count": 2}
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "run_adapter", fake_run_adapter)
+    monkeypatch.setattr(synthesis, "publish_candidate", fake_publish)
+    monkeypatch.setattr(synthesis, "predicate_feedback", lambda ds, ev: {"summary": "feedback"})
+    monkeypatch.setattr(evaluation, "evaluate_dataset", fake_eval)
+
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=4, timeout=100.0))
+    assert seen_providers == [100, 40]
+    assert result["termination"] == "wall-time-reached"
+    assert result["status"] == "reject_same_crash"
+    assert result["publication_status"] == "published"
+    assert result["selected_round"] == 1
+    assert published == ["rax < 0"]
+    assert result["budgets"] == {"timeout_seconds": 100.0, "elapsed": 105.0}
+    assert (tmp_path / "result" / "candidate.json").exists()
+
+
+def test_overall_synthesis_timeout_in_round_one_exits_cleanly_without_promoting_checkpoint(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from taosc_llm.cli import COMPLETED_SYNTHESIS_STATUSES
+
+    now = 0.0
+    monkeypatch.setattr(synthesis, "time", SimpleNamespace(monotonic=lambda: now))
+    dataset = make_dataset(tmp_path / "dataset")
+    context = prepare_context(dataset, run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+
+    async def fake_run_adapter(current, round_provider, command, run_id, journal, *, on_complete=None):
+        nonlocal now
+        best = quality_round(repaired=("t1",), misses=("t2",), normals=("n1",))["evaluation"]
+        best.update(evaluation_mode="host", predicate="rax <= 0")
+        current._results.retain(current, best)
+        now += 101.0
+        return {"type": "turn_failed", "remote_settled": True, "http_status": 200,
+                "retry_after_seconds": None, "error_code": "host_evaluation_timeout",
+                "request_count": 2}
+
+    monkeypatch.setattr(synthesis, "run_adapter", fake_run_adapter)
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2, timeout=100.0))
+    assert result["status"] == "no_candidate"
+    assert result["status"] in COMPLETED_SYNTHESIS_STATUSES
+    assert result["termination"] == "wall-time-reached"
+    assert result["checkpoint"]["predicate"] == "rax <= 0"
+    assert result["checkpoint"]["publication_status"] == "not_published"
+    assert "candidate" not in result and "publication_status" not in result
+    assert not (tmp_path / "result" / "candidate.json").exists()
+    assert result["budgets"] == {"timeout_seconds": 100.0, "elapsed": 101.0}
+
+
+def test_overall_synthesis_timeout_interrupts_post_proposal_evaluation_and_retains_incumbent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from taosc_llm import evaluation
+
+    now = 0.0
+    monkeypatch.setattr(synthesis, "time", SimpleNamespace(monotonic=lambda: now))
+    dataset = make_dataset(tmp_path / "dataset")
+    context = prepare_context(dataset, run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    eval_calls = 0
+
+    def fake_eval(ds, predicate, *, operation_check=None, **kwargs):
+        nonlocal now, eval_calls
+        eval_calls += 1
+        if eval_calls == 2:
+            now = 105.0
+            assert operation_check is not None
+            operation_check()
+        return quality_round(repaired=("t1",), misses=("t2",), normals=("n1",))["evaluation"] | {
+            "predicate": predicate, "evaluation_mode": "host",
+        }
+
+    async def fake_run_adapter(current, round_provider, command, run_id, journal, *, on_complete=None):
+        nonlocal now
+        now += 10.0
+        pred = "rax < 0" if eval_calls == 0 else "rax <= 0"
+        return terminal(current, proposal(current, predicate=pred), [pred])
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "run_adapter", fake_run_adapter)
+    monkeypatch.setattr(synthesis, "publish_candidate", lambda ds, p, *, evaluation: {"status": "published", "predicate": p})
+    monkeypatch.setattr(synthesis, "predicate_feedback", lambda ds, ev: {"summary": "feedback"})
+    monkeypatch.setattr(evaluation, "evaluate_dataset", fake_eval)
+
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=3, timeout=100.0))
+    assert result["termination"] == "wall-time-reached"
+    assert result["status"] == "reject_same_crash"
+    assert result["publication_status"] == "published"
+    assert result["selected_round"] == 1
+    assert result["rounds"][1]["status"] == "wall_time_reached"
+    assert (tmp_path / "result" / "candidate.json").exists()
+
+
+@pytest.mark.parametrize("bad_timeout", ["0", "-1", "inf", "nan", "2147484"])
+def test_cli_timeout_validation_and_manual_rejection(tmp_path, bad_timeout):
+    from taosc_llm.cli import main
+
+    dataset = make_dataset(tmp_path / "dataset")
+    with pytest.raises(SystemExit) as exc:
+        main(["--dataset", str(dataset.root), "--provider-env", str(tmp_path / "env"), "--timeout", bad_timeout])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as manual_exc:
+        main(["--dataset", str(dataset.root), "--predicate", "rax < 0", "--timeout", "60"])
+    assert manual_exc.value.code == 2
 
 
 

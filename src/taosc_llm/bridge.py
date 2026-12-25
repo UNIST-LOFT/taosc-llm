@@ -10,6 +10,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -19,13 +20,20 @@ from threading import Event
 from binradar.native_exec import native_environment
 
 from .context import SynthesisContext, strict_json
+from .evaluation import HostEvaluationBudgetExhausted
 from .family import parse_candidate
 from .native import kill_process
 from .provider import ProviderConfig
 
 MAX_FRAME = 4 * 1024 * 1024
 SESSION_REVIEW_MAX_TOKENS = 32768
+DEFAULT_SYNTHESIS_TIMEOUT = 10800.0
 _SETTLEMENT_SECONDS = 20
+# Reserve wrap-up headroom inside test_candidate so slow/looping candidates can
+# drain in-flight children and return host_evaluation_budget_exhausted cleanly.
+_HOST_EVAL_SOFT_RESERVE_SECONDS = 120.0
+# Optional overall synthesis wall-clock deadline shared across refinement rounds.
+_SYNTHESIS_DEADLINE: ContextVar[float | None] = ContextVar("taosc_llm_synthesis_deadline", default=None)
 # Load the worker alongside the Python protocol, not after a potentially long
 # preparation or between attempts from an editable, possibly updated checkout.
 _ADAPTER = files("taosc_llm").joinpath("pi/adapter.mjs")
@@ -82,17 +90,19 @@ class FinalReview:
     prompt: str | None
 
 
-def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, session_feedback: bool) -> str:
+def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *,
+                      synthesis_remaining_ms: int, session_feedback: bool) -> str:
     budgets = {key: getattr(provider, key) for key in (
-        "context_window", "max_tokens", "timeout_seconds", "host_evaluation_timeout_seconds",
-        "max_turns", "max_tool_calls")}
+        "context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls")}
+    budgets["synthesis_remaining_seconds"] = synthesis_remaining_ms / 1000
     review = (" After the host outcome, a separate tool-free Markdown review may be requested in this session."
               if session_feedback else "")
     # Put the authoritative identity after all untrusted evidence and historical responses.
     identity = {"schema_version": 1, "context_id": context.context_id}
     return (context.initial_prompt() + "\nHost client budgets (not provider maxima): " + json.dumps(budgets)
-            + ". Only test_candidate uses the separate cumulative host evaluation budget."
-            + " Each tool reply reports used/remaining/limit for tool_calls, model_turns and rounded host_evaluation_seconds."
+            + ". All rounds, model calls, tools and final evaluation share the synthesis deadline."
+            + " Only test_candidate pauses the provider clock, never the synthesis clock."
+            + " Each reply reports used/remaining/limit for tool_calls, model_turns and this attempt's synthesis_seconds."
             + " Invalid requests and automatic host evaluations spend tool calls too. At 80% of any budget, stop broad"
             + " exploration and finish with the best tested candidate, or abstain if none is suitable."
             + " With zero tool calls remaining or on the final model turn, tools are removed: submit your final JSON."
@@ -100,6 +110,10 @@ def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *, se
             + " unknown than known outcomes may trigger automatic_host_evaluation: a separate test_candidate of the same"
             + " predicate, costing one more tool call and host time. It skips already host-tested predicates and pauses"
             + " at 80% tool usage (limits >=10) or low host headroom. If needed, explicitly call test_candidate."
+            + " Explicit test_candidate may return host_evaluation_budget_low (when remaining synthesis time is shorter"
+            + " than the previous host test) or host_evaluation_budget_exhausted (stopped early without publishing"
+            + " a handle to preserve wrap-up headroom); when either occurs, screen offline with evaluate_predicate"
+            + " if needed and submit your best tested candidate or abstain."
             + " For get_case/list_cases host candidate witnesses use automatic_host_evaluation.result.result_id,"
             + " not the outer offline result_id. Offline inference never becomes execution evidence."
             + " Automatic context summaries share max_turns and the synthesis time budget;"
@@ -133,12 +147,17 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
     checked = set()
     tool_cancelled = Event()
     tool_deadline = None
+    soft_eval_deadline = None
+    synthesis_deadline = _SYNTHESIS_DEADLINE.get()
 
     def check_tool_operation():
-        if tool_cancelled.is_set() or (tool_deadline is not None and time.monotonic() >= tool_deadline):
+        now = time.monotonic()
+        if tool_cancelled.is_set() or (tool_deadline is not None and now >= tool_deadline):
             # Tool dispatch sanitizes this to a failed tool response. Interrupted
             # evaluations publish no result; an in-flight native child may drain.
             raise TimeoutError("host tool operation stopped")
+        if soft_eval_deadline is not None and now >= soft_eval_deadline:
+            raise HostEvaluationBudgetExhausted("host evaluation budget nearly exhausted")
 
     request_id = uuid.uuid4().hex
     read_fd, write_fd = os.pipe()
@@ -217,15 +236,15 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 raise
 
         async def conversation():
-            nonlocal inspected, tool_deadline
+            nonlocal inspected, tool_deadline, soft_eval_deadline
             assert process is not None and process.stdout is not None
             tool_transport_closed = False
-            host_remaining = provider.host_evaluation_timeout_seconds
+            host_expired = False
             while True:
                 frame = receive(await before_settlement(process.stdout.readline()))
                 if frame["type"] in ("turn_complete", "turn_failed"):
                     result = final(frame)
-                    if host_remaining <= 0 and frame["type"] != "turn_failed":
+                    if host_expired and frame["type"] != "turn_failed":
                         raise AdapterError("completion after host evaluation timeout")
                     record("adapter", frame)
                     result["host_inspected_context"] = inspected
@@ -251,15 +270,20 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                     provider_remaining = tool_deadline - started
                     if provider_remaining <= 0:
                         raise TimeoutError("provider operation expired")
-                    tool_deadline = started + host_remaining
+                    # The provider clock pauses; the synthesis deadline never moves.
+                    tool_deadline = synthesis_deadline
+                    remaining = synthesis_deadline - started
+                    soft_eval_deadline = synthesis_deadline - min(_HOST_EVAL_SOFT_RESERVE_SECONDS, remaining * 0.1)
                     try:
-                        result = await asyncio.wait_for(dispatch(frame), host_remaining)
+                        result = await asyncio.wait_for(dispatch(frame), remaining)
                     except asyncio.TimeoutError:
-                        host_remaining = 0
+                        host_expired = True
+                    finally:
+                        soft_eval_deadline = None
                     finished = time.monotonic()
-                    host_remaining = min(host_remaining, tool_deadline - finished)
-                    tool_deadline = finished + (provider_remaining if host_remaining > 0 else 0)
-                    if host_remaining <= 0:
+                    host_expired = host_expired or finished >= synthesis_deadline
+                    tool_deadline = finished if host_expired else min(finished + provider_remaining, synthesis_deadline)
+                    if host_expired:
                         # Never send a late result or accept a continuation. Node
                         # may already have timed out and queued its own terminal.
                         tool_transport_closed = True
@@ -326,12 +350,21 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
             with os.fdopen(write_fd, "wb") as pipe:
                 write_fd = -1
                 pipe.write(key_bytes)
-            tool_deadline = time.monotonic() + provider.timeout_seconds
+            now = time.monotonic()
+            if synthesis_deadline is None:
+                # Direct adapter calls have no enclosing refinement loop.
+                synthesis_deadline = now + DEFAULT_SYNTHESIS_TIMEOUT
+            if now >= synthesis_deadline:
+                raise TimeoutError("synthesis deadline reached before adapter start")
+            remaining_ms = max(1, int((synthesis_deadline - now) * 1000))
+            tool_deadline = min(now + provider.timeout_seconds, synthesis_deadline)
             await before_settlement(send({
                 **envelope, "type": "start_turn", "request_id": request_id,
                 "provider": provider.public_dict(), "context_id": context.context_id,
+                "synthesis_remaining_ms": remaining_ms,
                 "system_prompt": context.system_prompt(),
-                "user_prompt": _synthesis_prompt(context, provider, session_feedback=on_complete is not None),
+                "user_prompt": _synthesis_prompt(context, provider, synthesis_remaining_ms=remaining_ms,
+                                                 session_feedback=on_complete is not None),
                 **({"session_feedback": True} if on_complete is not None else {}),
                 "tools": context.tool_definitions(), "private_dir": private,
                 "session_path": str(journal.with_suffix(".pi.jsonl").absolute()),

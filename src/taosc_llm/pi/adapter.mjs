@@ -116,7 +116,7 @@ let modelTurns = 0;
 let serial = 0;
 let timer;
 let providerDeadline;
-let hostRemainingMs;
+let synthesisDeadline;
 let lastHostEvalMs = 0;
 const hostTestedPredicates = new Set();
 let inputBuffer = Buffer.alloc(0);
@@ -303,7 +303,7 @@ function openRouterRouting({ base_url, openrouter_provider: slug, openrouter_qua
 }
 
 function validateStart(frame) {
-  const required = ['protocol_version', 'run_id', 'request_id', 'type', 'provider', 'system_prompt', 'user_prompt', 'context_id', 'tools', 'private_dir', 'session_path', 'error_dir'];
+  const required = ['protocol_version', 'run_id', 'request_id', 'type', 'provider', 'synthesis_remaining_ms', 'system_prompt', 'user_prompt', 'context_id', 'tools', 'private_dir', 'session_path', 'error_dir'];
   exactKeys(frame, [...required, 'session_feedback'], required);
   insist(frame.session_feedback === undefined || frame.session_feedback === true);
   insist(frame.protocol_version === VERSION && frame.type === 'start_turn' && [frame.run_id, frame.request_id, frame.context_id].every(text));
@@ -313,7 +313,7 @@ function validateStart(frame) {
   insist(typeof frame.system_prompt === 'string' && typeof frame.user_prompt === 'string' && isAbsolute(frame.private_dir));
   const p = frame.provider;
   exactKeys(p, ['base_url', 'model', 'context_window', 'compaction_threshold', 'max_tokens', 'timeout_seconds', 'max_turns', 'max_tool_calls',
-    'host_evaluation_timeout_seconds', 'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations']);
+    'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations']);
   insist(p.reasoning_effort === null || REASONING_EFFORTS.includes(p.reasoning_effort), 'configuration_error');
   insist(text(p.base_url) && !/[\x00-\x20\x7f]/.test(p.base_url) && text(p.model), 'configuration_error');
   let base;
@@ -327,8 +327,8 @@ function validateStart(frame) {
   insist([p.context_window, p.max_tokens, p.max_turns, p.max_tool_calls].every(positive), 'configuration_error');
   insist(p.compaction_threshold === null || (positive(p.compaction_threshold) && p.compaction_threshold < p.context_window),
     'configuration_error');
-  insist([p.timeout_seconds, p.host_evaluation_timeout_seconds].every(
-    seconds => positive(seconds) && seconds * 1000 <= 2147483647), 'configuration_error');
+  insist(positive(p.timeout_seconds) && p.timeout_seconds * 1000 <= 2147483647, 'configuration_error');
+  insist(positive(frame.synthesis_remaining_ms) && frame.synthesis_remaining_ms <= 2147483647, 'configuration_error');
   insist(Array.isArray(frame.tools) && frame.tools.length === TOOL_NAMES.length, 'invalid_tool_schema');
   insist(new Set(frame.tools.map(t => t.name)).size === TOOL_NAMES.length && frame.tools.every(t => TOOL_NAMES.includes(t.name)), 'invalid_tool_schema');
   for (const tool of frame.tools) {
@@ -487,8 +487,8 @@ function prepareArguments(tool, args) {
   return result;
 }
 
-// Only a serialized test_candidate wait can spend the host balance. Never
-// suspend an active provider request or give the continuation a fresh turn.
+// Only a serialized test_candidate can pause the provider clock. The wall
+// deadline also includes model time and cannot be extended by a tool call.
 function beginEvaluation() {
   const started = performance.now();
   const remaining = providerDeadline - started;
@@ -496,17 +496,16 @@ function beginEvaluation() {
   if (remaining <= 0) stop('timeout');
   if (failure) throw new SafeError(failure);
   clearTimeout(timer);
-  timer = setTimeout(() => stop('host_evaluation_timeout'), Math.ceil(hostRemainingMs));
-  return () => {
+  timer = setTimeout(() => stop('host_evaluation_timeout'), Math.ceil(synthesisDeadline - started));
+  return (ok = true) => {
     clearTimeout(timer);
     if (failure) return;
     const now = performance.now();
-    const elapsed = now - started;
-    lastHostEvalMs = Math.max(0, elapsed);
-    hostRemainingMs -= elapsed;
-    if (hostRemainingMs <= 0) { stop('host_evaluation_timeout'); return; }
-    providerDeadline = now + remaining;
-    timer = setTimeout(() => stop('timeout'), Math.ceil(remaining));
+    const elapsed = Math.max(0, now - started);
+    if (ok || elapsed > lastHostEvalMs) lastHostEvalMs = elapsed;
+    if (now >= synthesisDeadline) { stop('host_evaluation_timeout'); return; }
+    providerDeadline = Math.min(synthesisDeadline, now + remaining);
+    timer = setTimeout(() => stop('timeout'), Math.ceil(providerDeadline - now));
   };
 }
 
@@ -518,18 +517,19 @@ function chargeToolCall() {
 }
 function toolBudget() {
   const p = start.provider;
-  const limit = p.host_evaluation_timeout_seconds;
-  const remaining = Math.max(0, Math.round(hostRemainingMs / 1000));
+  const limit = Math.ceil(start.synthesis_remaining_ms / 1000);
+  const remainingMs = Math.max(0, synthesisDeadline - performance.now());
+  const remaining = Math.round(remainingMs / 1000);
   const budget = {
     tool_calls: { used: toolCalls, remaining: p.max_tool_calls - toolCalls, limit: p.max_tool_calls },
     model_turns: { used: modelTurns, remaining: p.max_turns - modelTurns, limit: p.max_turns },
-    host_evaluation_seconds: { used: Math.max(0, limit - remaining), remaining, limit },
+    synthesis_seconds: { used: limit - remaining, remaining, limit },
   };
   if (!budgetNudged && (toolCalls >= Math.ceil(p.max_tool_calls * 0.8) ||
       modelTurns >= Math.ceil(p.max_turns * 0.8) ||
-      (hostRemainingMs < limit * 1000 && hostRemainingMs <= limit * 1000 * 0.2))) {
+      remainingMs <= start.synthesis_remaining_ms * 0.2 || remainingMs < lastHostEvalMs)) {
     budgetNudged = true;
-    budget.nudge = 'At least 80% of a tool, model-turn or host evaluation budget is used. Stop broad exploration; use the best tested candidate and finish within the remaining budget. If none is suitable, abstain. Do not invent a tested result or final proposal.';
+    budget.nudge = 'At least 80% of a tool, model-turn or synthesis budget is used, or remaining synthesis time is shorter than the previous test_candidate duration. Stop broad exploration; use the best tested candidate and finish within the remaining budget. If none is suitable, abstain. Do not invent a tested result or final proposal.';
   }
   return budget;
 }
@@ -564,8 +564,8 @@ function automaticHostDecision(result) {
   if (p.max_tool_calls >= 10 && toolCalls >= Math.ceil(p.max_tool_calls * 0.8)) {
     return { run: false, skipReason: 'tool_budget_wrap_up' };
   }
-  if (hostRemainingMs <= p.host_evaluation_timeout_seconds * 1000 * 0.25 ||
-      (lastHostEvalMs > 0 && lastHostEvalMs * 3 > hostRemainingMs)) {
+  const remainingMs = synthesisDeadline - performance.now();
+  if (remainingMs <= start.synthesis_remaining_ms * 0.25 || lastHostEvalMs * 3 > remainingMs) {
     return { run: false, skipReason: 'host_evaluation_budget_low' };
   }
   return { run: true, skipReason: null };
@@ -586,7 +586,7 @@ async function dispatchTool(name, args, signal) {
       signal?.addEventListener('abort', onAbort, { once: true });
       emit({ type: 'tool_request', request_id: requestId, context_id: start.context_id, tool: name, arguments: args });
     });
-  } finally { resume?.(); }
+  } finally { resume?.(result?.ok === true); }
   if (failure) throw new SafeError(failure);
   if (evaluation && result.ok === true && typeof result.predicate === 'string') {
     hostTestedPredicates.add(result.predicate);
@@ -602,6 +602,23 @@ function toolBridge(tool) {
       if (failure || signal?.aborted) throw new SafeError(failure ?? 'cancelled');
       if (!conforms(args, tool.parameters) || args.context_id !== start.context_id) {
         return { content: [{ type: 'text', text: JSON.stringify({ error_code: 'invalid_arguments' }) }], details: {} };
+      }
+      const remainingMs = tool.name === 'test_candidate' ? synthesisDeadline - performance.now() : null;
+      if (remainingMs !== null && lastHostEvalMs > 0 && remainingMs < lastHostEvalMs) {
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              context_id: start.context_id,
+              ok: false,
+              error: {
+                code: 'host_evaluation_budget_low',
+                message: `Remaining synthesis time (${Math.max(0, Math.round(remainingMs / 1000))}s) is shorter than the previous test_candidate duration (${Math.round(lastHostEvalMs / 1000)}s). Use evaluate_predicate offline if needed, then submit your best tested candidate or abstain.`,
+              },
+            }),
+          }],
+          details: {},
+        };
       }
       let result = await dispatchTool(tool.name, args, signal);
       if (tool.name === 'evaluate_predicate') {
@@ -657,9 +674,10 @@ async function run(frame, options, keyPromise) {
     const routing = openRouterRouting(frame.provider);
     validStart = true;
     usedIds.add(frame.request_id);
-    hostRemainingMs = frame.provider.host_evaluation_timeout_seconds * 1000;
-    providerDeadline = performance.now() + frame.provider.timeout_seconds * 1000;
-    timer = setTimeout(() => stop('timeout'), frame.provider.timeout_seconds * 1000);
+    const now = performance.now();
+    synthesisDeadline = now + frame.synthesis_remaining_ms;
+    providerDeadline = Math.min(synthesisDeadline, now + frame.provider.timeout_seconds * 1000);
+    timer = setTimeout(() => stop('timeout'), Math.ceil(providerDeadline - now));
     const privateInfo = await stat(frame.private_dir);
     insist(privateInfo.isDirectory() && (privateInfo.mode & 0o077) === 0, 'isolation_error');
     const { sdk, ai, chat } = await loadSdk(options.sdkRoot);

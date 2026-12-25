@@ -11,8 +11,7 @@ class ProviderConfigError(ValueError):
     """Invalid provider input; messages identify fields, never supplied values."""
 
 
-_TIMEOUTS = ("timeout_seconds", "host_evaluation_timeout_seconds")
-_BOUNDS = ("context_window", "max_tokens", *_TIMEOUTS, "max_turns", "max_tool_calls")
+_BOUNDS = ("context_window", "max_tokens", "timeout_seconds", "max_turns", "max_tool_calls")
 
 
 @dataclass(frozen=True)
@@ -24,7 +23,6 @@ class ProviderConfig:
     compaction_threshold: int | None = None
     max_tokens: int = 100000
     timeout_seconds: int = 3600
-    host_evaluation_timeout_seconds: int = field(default=10800, kw_only=True)
     max_turns: int = 256
     max_tool_calls: int = 512
     reasoning_effort: str | None = None
@@ -50,7 +48,7 @@ class ProviderConfig:
         for name in _BOUNDS:
             value = getattr(self, name)
             # Node clamps overflowing millisecond timers to one millisecond.
-            if type(value) is not int or value < 1 or (name in _TIMEOUTS and value > 2147483):
+            if type(value) is not int or value < 1 or (name == "timeout_seconds" and value > 2147483):
                 raise ProviderConfigError(f"invalid {name}")
         if self.reasoning_effort is not None and self.reasoning_effort not in (
                 "minimal", "low", "medium", "high", "xhigh", "max"):

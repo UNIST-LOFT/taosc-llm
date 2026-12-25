@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -20,6 +21,13 @@ def _positive(value: str) -> int:
     number = int(value)
     if number < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _positive_timeout(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or not 0 < number <= 2147483:
+        raise argparse.ArgumentTypeError("must be positive finite seconds <= 2147483")
     return number
 
 
@@ -69,6 +77,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--overwrite", action="store_true", help="replace an existing explicit --output before starting")
     parser.add_argument("--execution-workers", type=_positive, default=1, help="concrete evaluation workers")
     parser.add_argument("--max-rounds", type=_positive, help="maximum proposal/build/refinement rounds (LLM mode; default: 4)")
+    parser.add_argument("--timeout", type=_positive_timeout,
+                        help="overall synthesis wall-clock budget in seconds across all rounds (LLM mode; default: 10800)")
     parser.add_argument("--pi-sdk-root", type=Path, help="pinned SDK project; Guix supplies its own default")
     parser.add_argument(
         "--replay-socket", type=Path,
@@ -85,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model")
     args = parser.parse_args(arguments)
     if args.predicate is not None and (args.session_feedback or any(value is not None for value in (
-            args.pi_sdk_root, args.base_url, args.model, args.max_rounds))):
+            args.pi_sdk_root, args.base_url, args.model, args.max_rounds, args.timeout))):
         parser.error("provider options require --provider-env")
 
     def execute():
@@ -95,13 +105,15 @@ def main(argv: list[str] | None = None) -> int:
                                    execution_workers=args.execution_workers, output=args.output,
                                    replay_socket=args.replay_socket, cache_dir=args.cache_dir,
                                    overwrite=args.overwrite)
+        from .bridge import DEFAULT_SYNTHESIS_TIMEOUT
         from .synthesis import generate_with_pi
         return generate_with_pi(args.dataset, args.provider_env,
                                 sdk_root=args.pi_sdk_root, base_url=args.base_url, model=args.model,
                                 execution_workers=args.execution_workers, max_rounds=4 if args.max_rounds is None else args.max_rounds,
                                 output=args.output, replay_socket=args.replay_socket,
                                 cache_dir=args.cache_dir, session_feedback=args.session_feedback,
-                                overwrite=args.overwrite)
+                                overwrite=args.overwrite,
+                                timeout=DEFAULT_SYNTHESIS_TIMEOUT if args.timeout is None else args.timeout)
     return _run("taosc-llm", execute)
 
 

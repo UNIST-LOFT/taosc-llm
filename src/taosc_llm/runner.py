@@ -801,6 +801,8 @@ class Experiment:
             command.extend(("--predicate", args.predicate))
         else:
             command.extend(("--provider-env", str(args.provider_env), "--max-rounds", str(args.max_rounds)))
+            if args.synthesis_timeout is not None:
+                command.extend(("--timeout", str(args.synthesis_timeout)))
             if args.pi_sdk_root is not None:
                 command.extend(("--pi-sdk-root", str(args.pi_sdk_root)))
             if args.session_feedback:

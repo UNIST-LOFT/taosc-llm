@@ -118,6 +118,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--provider-env", type=Path)
     parser.add_argument("--pi-sdk-root", type=Path)
     parser.add_argument("--max-rounds", type=_positive_int)
+    parser.add_argument("--synthesis-timeout", type=_positive_seconds,
+                        help="overall LLM synthesis wall-clock budget in seconds across all rounds (default 10800)")
     parser.add_argument("--session-feedback", action="store_true")
     parser.add_argument("--llm-slots", type=_positive_int,
                         help="opt-in host-local synthesis capacity")
@@ -207,8 +209,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         if args.stop_after != "synthesis" or args.concrete_only:
             parser.error("--mode paired requires synthesis with owned mutation generation")
     if args.mode not in ("llm", "paired") and any((args.provider_env is not None, args.pi_sdk_root is not None,
-                                                   args.max_rounds is not None, args.session_feedback)):
-        parser.error("--provider-env, --pi-sdk-root, --max-rounds and --session-feedback require --mode llm or paired")
+                                                   args.max_rounds is not None, args.synthesis_timeout is not None,
+                                                   args.session_feedback)):
+        parser.error("--provider-env, --pi-sdk-root, --max-rounds, --synthesis-timeout and --session-feedback require --mode llm or paired")
+    if args.synthesis_timeout is not None and args.synthesis_timeout > 2147483:
+        parser.error("--synthesis-timeout must not exceed 2147483 seconds")
     if args.mode not in ("no-llm", "paired") and (args.search_timeout is not None or any(getattr(args, name) is not None for name in search_names)):
         parser.error("search options require --mode no-llm or paired")
     if args.max_rounds is not None and args.max_rounds > 16:
