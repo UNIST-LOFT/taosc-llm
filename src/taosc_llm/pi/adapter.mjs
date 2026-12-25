@@ -613,7 +613,7 @@ function toolBridge(tool) {
               ok: false,
               error: {
                 code: 'host_evaluation_budget_low',
-                message: `Remaining synthesis time (${Math.max(0, Math.round(remainingMs / 1000))}s) is shorter than the previous test_candidate duration (${Math.round(lastHostEvalMs / 1000)}s). Use evaluate_predicate offline if needed, then submit your best tested candidate or abstain.`,
+                message: `Remaining synthesis time (${Math.max(0, Math.round(remainingMs / 1000))}s) is shorter than the previous test_candidate duration (${Math.round(lastHostEvalMs / 1000)}s). Do not submit a new predicate that has only been screened offline with evaluate_predicate—post-proposal host evaluation shares this synthesis deadline and will likely time out without publishing. Submit your best already host-tested candidate (its completed host evaluation is reused immediately) or abstain.`,
               },
             }),
           }],
@@ -634,7 +634,15 @@ function toolBridge(tool) {
             usage_note: 'For get_case/list_cases host candidate witnesses use automatic_host_evaluation.result.result_id, not the outer offline result_id.',
           } };
         } else if (skipReason !== null) {
-          result = { ...result, automatic_host_evaluation_skipped: skipReason };
+          const extra = skipReason === 'host_evaluation_budget_low'
+            ? {
+                automatic_host_evaluation_note:
+                  `Remaining synthesis time (${Math.max(0, Math.round((synthesisDeadline - performance.now()) / 1000))}s)` +
+                  (lastHostEvalMs > 0 ? ` is low relative to the previous host evaluation (${Math.round(lastHostEvalMs / 1000)}s)` : ' is low') +
+                  '. Submitting a predicate that has not already been host-tested will trigger post-proposal host evaluation under this synthesis deadline and may time out without publishing. Submit your best already host-tested candidate (reused immediately) or abstain.',
+              }
+            : {};
+          result = { ...result, automatic_host_evaluation_skipped: skipReason, ...extra };
         }
       }
       return { content: [{ type: 'text', text: JSON.stringify(result) }], details: {} };

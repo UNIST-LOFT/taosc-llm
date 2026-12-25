@@ -685,6 +685,10 @@ def test_pi_offline_skip_respects_synthesis_time(adapter_context, tmp_path, monk
     last = replies[-1]
     assert last['mode'] == 'offline' and 'automatic_host_evaluation' not in last
     assert last['automatic_host_evaluation_skipped'] == reason
+    if reason == 'host_evaluation_budget_low':
+        assert 'already host-tested' in last['automatic_host_evaluation_note']
+    else:
+        assert 'automatic_host_evaluation_note' not in last
     assert last['budget']['synthesis_seconds'] == {'limit': 100, 'used': used, 'remaining': 100 - used}
     if mode == 'auto-low':
         assert [r['budget']['synthesis_seconds']['used'] for r in replies if 'nudge' in r['budget']] == [80]

@@ -83,13 +83,19 @@ def test_overview_shows_escaped_predicate_and_separate_unpublished_checkpoint(tm
     view = importlib.import_module('experiment_patch_view')
     left = {'stage': 'ok', 'predicate': 'r0 < 42 && r1 > 0', 'publication_status': 'published',
             'target_status': 'target_present', 'final_admission': 'eligible',
+            'target_baselines': 10, 'target_unobserved': 2, 'target_fixed': 8, 'target_normal': 6,
             'candidate_known': 3, 'candidate_total': 4, 'candidate_unknown': 1}
     right = {'stage': 'failed', 'target_status': 'no_candidate', 'checkpoint_predicate': '<script>saved</script>'}
     result = view._Result('project/a', {'no-llm': left, 'llm': right}, False, False)
     html = view._overview([result], {'run': 'old'}, '')
     assert 'r0 &lt; 42 &amp;&amp; r1 &gt; 0' in html and '75.0%' in html and '3/4' in html
+    assert '100.0%' in html and '8/8' in html and '6/8' in html
     assert 'Checkpoint only' in html and '&lt;script&gt;saved&lt;/script&gt;' in html
     assert '<script>' not in html
+    # All-unobserved target baselines yield N/A instead of 0% or 100%.
+    all_unknown = dict(left, target_baselines=3, target_unobserved=3, target_fixed=0, target_normal=0)
+    assert view._measure(all_unknown, '', 'target_fixed') == (None, 'N/A')
+    assert view._measure(all_unknown, '', 'target_normal') == (None, 'N/A')
     right.update(collection_error='stale report')
     assert 'saved' not in view._overview([result], {'run': 'old'}, '')
 

@@ -559,7 +559,9 @@ def call_tool(context: SynthesisContext, name, args, *, operation_check=None):
                 "message": (
                     "Host evaluation stopped before completing all cases to stay within "
                     "the remaining host evaluation budget. No result handle was published. "
-                    "Submit your best already-tested candidate or abstain."
+                    "Submit your best already host-tested candidate (its completed host "
+                    "evaluation is reused immediately) or abstain; do not submit a new "
+                    "predicate checked only offline."
                 ),
             },
         }

@@ -67,6 +67,7 @@ class _ResultStore(Mapping[str, dict]):
         self._on_host_evaluation = on_host_evaluation
         self._index: dict[str, _Retained] = {}
         self.host_predicates: set[str] = set()
+        self._host_by_descriptor: dict[str, str] = {}
         self._stream = None
         self._lock = Lock()
 
@@ -127,11 +128,14 @@ class _ResultStore(Mapping[str, dict]):
             host_evaluation = evaluation.get('evaluation_mode') == 'host' and 'predicate' in evaluation
             if host_evaluation:
                 self.host_predicates.add(evaluation['predicate'])
+                descriptor = evaluation.get('descriptor')
+                if isinstance(descriptor, str) and descriptor:
+                    self._host_by_descriptor[descriptor] = handle
         if host_evaluation and self._on_host_evaluation is not None:
             self._on_host_evaluation(context, evaluation, encoded, handle)
         return handle
 
-    def __getitem__(self, handle: str) -> dict:
+    def _read_encoded(self, handle: str) -> EncodedReport:
         with self._lock:
             record = self._index[handle]
             if isinstance(record.source, int):
@@ -151,12 +155,24 @@ class _ResultStore(Mapping[str, dict]):
                 raise ValueError('corrupt retained result')
         if len(encoded) != record.size or digest(encoded) != record.checksum:
             raise ValueError('retained result checksum mismatch')
-        return EncodedReport(encoded, record.fast).decode()
+        return EncodedReport(encoded, record.fast)
+
+    def read_host_encoded(self, descriptor: str) -> EncodedReport | None:
+        """Return the checksum-verified host report for an already host-tested descriptor."""
+        with self._lock:
+            handle = self._host_by_descriptor.get(descriptor)
+            if handle is None or handle not in self._index:
+                return None
+        return self._read_encoded(handle)
+
+    def __getitem__(self, handle: str) -> dict:
+        return self._read_encoded(handle).decode()
 
     def close(self):
         with self._lock:
             self._index.clear()
             self.host_predicates.clear()
+            self._host_by_descriptor.clear()
             self._on_host_evaluation = None
             if self._stream is not None:
                 self._stream.close()

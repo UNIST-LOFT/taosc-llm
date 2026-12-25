@@ -382,23 +382,33 @@ async def _synthesize(context: SynthesisContext, provider: ProviderConfig, comma
                         round_result.update(status="repeated_proposal",
                                             repeated_proposal_of=evaluated_rounds[descriptor])
                     else:
-                        from .evaluation import evaluate_dataset
-                        reports = []
-                        try:
-                            with evaluations.validation(current.dataset, check=check_synthesis_deadline) as validated:
-                                evaluation = await _blocking(evaluate_dataset, validated, proposal["predicate"],
-                                    workers=current.workers, execute=True, _encoded=reports.append,
-                                    cache_dir=current.cache_dir or current.run_dir / "cache",
-                                    replay_socket=current.replay_socket,
-                                    operation_check=check_synthesis_deadline)
-                        except _SynthesisWallTimeReached:
-                            round_result.update(
-                                status="wall_time_reached",
-                                reason="synthesis wall-clock timeout reached during post-proposal evaluation",
-                            )
-                            raise
+                        encoded = None
+                        reused = results.read_host_encoded(descriptor)
+                        if reused is not None:
+                            reused_eval = reused.decode()
+                            if (reused_eval.get("dataset_id") == current.dataset.dataset_id
+                                    and reused_eval.get("descriptor") == descriptor
+                                    and reused_eval.get("evaluation_mode") == "host"):
+                                evaluation = reused_eval
+                                encoded = reused
+                        if encoded is None:
+                            from .evaluation import evaluate_dataset
+                            reports = []
+                            try:
+                                with evaluations.validation(current.dataset, check=check_synthesis_deadline) as validated:
+                                    evaluation = await _blocking(evaluate_dataset, validated, proposal["predicate"],
+                                        workers=current.workers, execute=True, _encoded=reports.append,
+                                        cache_dir=current.cache_dir or current.run_dir / "cache",
+                                        replay_socket=current.replay_socket,
+                                        operation_check=check_synthesis_deadline)
+                            except _SynthesisWallTimeReached:
+                                round_result.update(
+                                    status="wall_time_reached",
+                                    reason="synthesis wall-clock timeout reached during post-proposal evaluation",
+                                )
+                                raise
+                            encoded = reports.pop() if reports else EncodedReport.encode(evaluation)
                         # The round number locates the durable report; result_id binds its exact bytes.
-                        encoded = reports.pop() if reports else EncodedReport.encode(evaluation)
                         path = run_dir / "candidates" / str(index + 1) / "evaluation.json"
                         _write_private(path, encoded.data)
                         public_result_id = results.retain(current, evaluation, encoded=encoded, saved=path)

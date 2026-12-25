@@ -431,7 +431,8 @@ uv run --project utils/taosc-llm taosc-llm \
 accepts an unambiguous JSON wrapper or non-operative notes, not a different guard,
 stale identity or invented citation. `address_like_operands` flags possible pointers
 from the plan and inline examples. Model tools and final proposals reject suspected
-absolute address cutoffs; use supported relations or object bounds instead. This
+absolute heap/stack/code address cutoffs (small fixed NULL/low-page offset guards
+remain distinct from ASLR layout cutoffs); use supported relations or object bounds instead. This
 heuristic is not a type guarantee and does not change the manual grammar.
 
 Pi automatically compacts long context through tool-free summaries using the same
@@ -492,7 +493,8 @@ For the web dashboard, `taosc_llm.collect_results.collect_report(spec, cases=Fal
 adds `target_normal` counts, saved ERM location/format, source dependencies and
 optional lightweight `case_rows` to the Python result. CLI fields are unchanged.
 For all, system or function cases, **Target removed** divides `target_fixed` by
-`target_baselines` (including unobserved outcomes in the denominator). **Target →
+observed target baselines (`target_baselines - target_unobserved`, excluding
+unobserved/unknown outcomes from the denominator). **Target →
 normal** uses the same denominator but counts only normal candidate outcomes.
 **Branch match** is the share of `branch_comparable` actual vectors with no
 regression; equality does not imply normal termination or semantic equivalence.

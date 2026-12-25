@@ -1489,6 +1489,87 @@ def test_overall_synthesis_timeout_interrupts_post_proposal_evaluation_and_retai
     assert (tmp_path / "result" / "candidate.json").exists()
 
 
+def test_post_proposal_reuses_completed_host_test_without_re_evaluating(tmp_path, monkeypatch):
+    from taosc_llm import evaluation
+    from taosc_llm.family import parse_candidate
+
+    dataset = make_dataset(tmp_path / "dataset")
+    context = prepare_context(dataset, run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    eval_calls = []
+
+    def fail_eval(*args, **kwargs):
+        eval_calls.append((args, kwargs))
+        raise AssertionError("post-proposal must reuse completed host test for same descriptor")
+
+    async def fake_run_adapter(current, round_provider, command, run_id, journal, *, on_complete=None):
+        pred = "rax < 0"
+        desc = parse_candidate(current.dataset.patch_format, pred).descriptor
+        # Retain an offline result first, then a completed host result for the same descriptor.
+        offline = quality_round(repaired=("t1",), misses=("t2",), normals=("n1",))["evaluation"] | {
+            "dataset_id": current.dataset.dataset_id, "predicate": pred, "descriptor": desc,
+            "evaluation_mode": "offline",
+        }
+        current._results.retain(current, offline)
+        host = quality_round(repaired=("t1", "t2"), misses=(), normals=("n1",))["evaluation"] | {
+            "dataset_id": current.dataset.dataset_id, "predicate": pred, "descriptor": desc,
+            "evaluation_mode": "host",
+        }
+        current._results.retain(current, host)
+        return terminal(current, proposal(current, predicate="rax  <  0"), [pred])
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "run_adapter", fake_run_adapter)
+    monkeypatch.setattr(synthesis, "publish_candidate", lambda ds, p, *, evaluation: {"status": "published", "predicate": p})
+    monkeypatch.setattr(evaluation, "evaluate_dataset", fail_eval)
+
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2, timeout=100.0))
+    assert eval_calls == []
+    assert result["status"] == "not_rejected"
+    assert result["termination"] == "observed_objective_minimum"
+    assert result["publication_status"] == "published"
+    assert result["selected_round"] == 1
+    assert (tmp_path / "result" / "candidates" / "1" / "evaluation.json").exists()
+    assert (tmp_path / "result" / "candidate.json").exists()
+
+
+def test_post_proposal_never_reuses_offline_only_evaluation(tmp_path, monkeypatch):
+    from taosc_llm import evaluation
+    from taosc_llm.family import parse_candidate
+
+    dataset = make_dataset(tmp_path / "dataset")
+    context = prepare_context(dataset, run_dir=tmp_path / "result")
+    provider = ProviderConfig(api_key="offline-only", base_url="https://example.invalid/v1", model="offline")
+    eval_calls = []
+
+    def fake_eval(ds, predicate, **kwargs):
+        eval_calls.append((predicate, kwargs.get("execute")))
+        desc = parse_candidate(ds.patch_format, predicate).descriptor
+        return quality_round(repaired=("t1", "t2"), misses=(), normals=("n1",))["evaluation"] | {
+            "dataset_id": ds.dataset_id, "predicate": predicate, "descriptor": desc,
+            "evaluation_mode": "host",
+        }
+
+    async def fake_run_adapter(current, round_provider, command, run_id, journal, *, on_complete=None):
+        pred = "rax < 0"
+        desc = parse_candidate(current.dataset.patch_format, pred).descriptor
+        offline = quality_round(repaired=("t1", "t2"), misses=(), normals=("n1",))["evaluation"] | {
+            "dataset_id": current.dataset.dataset_id, "predicate": pred, "descriptor": desc,
+            "evaluation_mode": "offline",
+        }
+        current._results.retain(current, offline)
+        return terminal(current, proposal(current, predicate=pred), [pred])
+
+    monkeypatch.setattr(synthesis, "adapter_command", lambda _: ["not-executed"])
+    monkeypatch.setattr(synthesis, "run_adapter", fake_run_adapter)
+    monkeypatch.setattr(synthesis, "publish_candidate", lambda ds, p, *, evaluation: {"status": "published", "predicate": p})
+    monkeypatch.setattr(evaluation, "evaluate_dataset", fake_eval)
+
+    result = asyncio.run(synthesis.synthesize_context(context, provider, max_rounds=2, timeout=100.0))
+    assert eval_calls == [("rax < 0", True)]
+    assert result["publication_status"] == "published"
+
+
 @pytest.mark.parametrize("bad_timeout", ["0", "-1", "inf", "nan", "2147484"])
 def test_cli_timeout_validation_and_manual_rejection(tmp_path, bad_timeout):
     from taosc_llm.cli import main
