@@ -59,25 +59,42 @@ def _run(command: list[str], stage: Path) -> None:
 
 
 def _instrument(stage: Path, binary: str, suffix: str,
-                location: int, action: str,
+                location: int, spec: predicates.InstrumentationSpec,
                 run: Callable[[list[str], Path], None], *,
                 allocator: predicates.AllocatorTrace | None = None,
-                plugin: str) -> None:
+                use_plt: bool = False,
+                action: str | None = None,
+                plugin: str | None = None,
+                excluded_optional_returns: set[int] | None = None) -> None:
     original = stage / f"{binary}.orig"
     output = stage / f"{binary}.{suffix}"
     metadata = Path(f"{output}.json")
-    spec = (predicates.build_instrumentation_spec(
-        allocator, f"0x{location:x}", action, plugin_name=plugin)
-        if allocator is not None else
-        predicates.InstrumentationSpec(((f"0x{location:x}", action),)))
-    spec = observation_plan.observation_instrumentation(stage, original, spec, plugin)
-    run(predicates.e9tool_command(spec, metadata, original, fmt="json"), stage)
-    run(predicates.e9tool_command(spec, output, original), stage)
-    # Sidecars are extracted from this exact binary/JSON pair, never copied
-    # between the fixed and selector-based artifacts.
-    with redirect_stdout(sys.stderr):
-        binradar_setup.extract_e9_runtime_metadata(
-            output, metadata, original, location)
+    excluded = excluded_optional_returns if excluded_optional_returns is not None else set()
+    current_spec = spec
+    for _ in range(4):
+        run(predicates.e9tool_command(current_spec, metadata, original, fmt="json"), stage)
+        run(predicates.e9tool_command(current_spec, output, original), stage)
+        # Sidecars are extracted from this exact binary/JSON pair, never copied
+        # between the fixed and selector-based artifacts.
+        try:
+            with redirect_stdout(sys.stderr):
+                binradar_setup.extract_e9_runtime_metadata(
+                    output, metadata, original, location,
+                    require_qemu_compatible=True)
+            break
+        except binradar_setup.QEMUIncompatibleE9ArtifactError as error:
+            if not (use_plt and allocator is not None and action and plugin):
+                raise
+            new_traps = binradar_setup.prune_cwe805_b0_optional_returns(
+                error, stage, original, allocator, excluded)
+            if not new_traps:
+                raise
+            excluded |= new_traps
+            current_spec, use_plt = observation_plan.cwe805_instrumentation(
+                stage, original, allocator, f"0x{location:x}", action, plugin,
+                exclude_optional_returns=excluded)
+    else:
+        raise RuntimeError(f"failed to eliminate E9 B0 traps for {output.name}")
     observation_plan.publish_artifact_observations(output, original)
 
 
@@ -168,16 +185,45 @@ def generate_patch(config: Path, workdir: Path, predicate: str, *,
         (stage / "taosc-llm-selector.c").write_text(
             '#include "predicate.h"\n#include "brpatch.c"\n', encoding="utf-8")
         compiler = paths.e9compile()
-        defines = ([] if allocator is None else
-                   ["-DBRPATCH_CWE805", f"-DBRPATCH_ALLOC_{allocator.kind.upper()}"])
+        staged_orig = stage / original.name
+        selector_action = "if dest(state)@taosc-llm-selector goto"
+        runtime_action = "if llm_dest(state)@taosc-llm-runtime goto"
+        use_plt = False
+        excluded_optional: set[int] = set()
+        if allocator is not None:
+            selector_spec, use_plt = observation_plan.cwe805_instrumentation(
+                stage, staged_orig, allocator, f"0x{location:x}",
+                selector_action, "taosc-llm-selector")
+            defines = ["-DBRPATCH_CWE805", f"-DBRPATCH_ALLOC_{allocator.kind.upper()}"]
+            if use_plt:
+                defines.append("-DBRPATCH_CWE805_PLT")
+        else:
+            selector_spec = observation_plan.observation_instrumentation(
+                stage, staged_orig,
+                predicates.InstrumentationSpec(((f"0x{location:x}", selector_action),)),
+                "taosc-llm-selector")
+            defines = []
         run([compiler, "taosc-llm-selector.c", *defines], stage)
-        _instrument(stage, binary, "brpatched", location,
-                    "if dest(state)@taosc-llm-selector goto", run,
-                    allocator=allocator, plugin="taosc-llm-selector")
+        _instrument(stage, binary, "brpatched", location, selector_spec, run,
+                    allocator=allocator, use_plt=use_plt,
+                    action=selector_action, plugin="taosc-llm-selector",
+                    excluded_optional_returns=excluded_optional)
+        if allocator is not None:
+            runtime_spec, runtime_plt = observation_plan.cwe805_instrumentation(
+                stage, staged_orig, allocator, f"0x{location:x}",
+                runtime_action, "taosc-llm-runtime",
+                exclude_optional_returns=excluded_optional)
+            assert use_plt == runtime_plt
+        else:
+            runtime_spec = observation_plan.observation_instrumentation(
+                stage, staged_orig,
+                predicates.InstrumentationSpec(((f"0x{location:x}", runtime_action),)),
+                "taosc-llm-runtime")
         run([compiler, "taosc-llm-runtime.c", *defines], stage)
-        _instrument(stage, binary, "patched", location,
-                    "if llm_dest(state)@taosc-llm-runtime goto", run,
-                    allocator=allocator, plugin="taosc-llm-runtime")
+        _instrument(stage, binary, "patched", location, runtime_spec, run,
+                    allocator=allocator, use_plt=use_plt,
+                    action=runtime_action, plugin="taosc-llm-runtime",
+                    excluded_optional_returns=excluded_optional)
         # Check the complete set before publishing, including the exact E9 maps.
         for name in names:
             if not (stage / name).is_file():

@@ -166,3 +166,63 @@ def test_native_failure_preserves_previous_artifacts(tmp_path, monkeypatch):
         generate_patch(config, workdir, "rax <= 0")
 
     assert snapshot(workdir) == before
+
+
+def test_instrument_requires_qemu_compatible_and_prunes_optional_b0_traps(tmp_path, monkeypatch):
+    from binradar import binradar_setup, binradar_taosc_predicates as predicates, observation_plan
+    from taosc_llm import builder
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    orig = stage / "prog.orig"
+    orig.write_bytes(b"ELF")
+
+    def fake_routes(original, *, required_returns=None, max_calls=4096):
+        del original, max_calls
+        allocators = [(0x401010, 0)]
+        calls = [
+            (0x401200, 0x401205, 0),
+            (0x401300, 0x401305, -1),  # PoC trace return (required)
+            (0x401500, 0x401505, -1),  # optional indirect return
+        ]
+        if required_returns is not None:
+            calls = [c for c in calls if c[2] >= 0 or c[1] in required_returns]
+        return allocators, calls
+
+    monkeypatch.setattr(observation_plan, "_allocator_routes", fake_routes)
+    monkeypatch.setattr(observation_plan, "publish_artifact_observations", lambda *a, **kw: None)
+    allocator = predicates.AllocatorTrace("malloc", [(0, "401300")], ["401305"])
+    spec, use_plt = observation_plan.cwe805_instrumentation(
+        stage, orig, allocator, "0x402000", "if dest(state)@p goto", "p")
+    assert use_plt is True
+
+    calls = []
+
+    def fake_extract(output, metadata, original, location, *, require_qemu_compatible=False):
+        del output, metadata, original, location
+        assert require_qemu_compatible is True
+        calls.append(1)
+        if len(calls) == 1:
+            raise binradar_setup.QEMUIncompatibleE9ArtifactError(
+                "B0 optional", num_traps=1, trap_addrs=(0x401505,))
+        return binradar_setup.E9RuntimeMetadata((), ())
+
+    monkeypatch.setattr(binradar_setup, "extract_e9_runtime_metadata", fake_extract)
+    excluded: set[int] = set()
+    builder._instrument(
+        stage, "prog", "brpatched", 0x402000, spec, lambda cmd, cwd: None,
+        allocator=allocator, use_plt=True, action="if dest(state)@p goto",
+        plugin="p", excluded_optional_returns=excluded)
+    assert len(calls) == 2 and excluded == {0x401505}
+
+    # Required trap (0x401305) must never be pruned.
+    monkeypatch.setattr(
+        binradar_setup, "extract_e9_runtime_metadata",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            binradar_setup.QEMUIncompatibleE9ArtifactError(
+                "B0 required", num_traps=1, trap_addrs=(0x401305,))))
+    with pytest.raises(ValueError, match="B0 required"):
+        builder._instrument(
+            stage, "prog", "patched", 0x402000, spec, lambda cmd, cwd: None,
+            allocator=allocator, use_plt=True, action="if llm_dest(state)@p goto",
+            plugin="p", excluded_optional_returns=set())
