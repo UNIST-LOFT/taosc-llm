@@ -247,8 +247,10 @@ any failure makes the overall exit nonzero. It does not run `paired` or FINAL. R
 - `just experiment-web [RUN] [--bind ADDRESS] [--port PORT]` serves the same snapshot at
   `http://127.0.0.1:8080/` by default. `--bind 0.0.0.0` exposes the history and logs
   on all IPv4 interfaces without authentication. **History** lists run IDs and
-  workdirs, including both cohorts when served from `benchmarks/`. Use search, filters and
-  elapsed sorting; click a stage for the last 100 lines (up to 64 KiB) of stdout
+  workdirs. From `benchmarks/`, combined runs replace their cohort mirrors in
+  the menu; standalone runs and direct cohort links remain available. Sort by
+  subject or a stage's running status or duration, toggle **Hide stage times**,
+  and click a stage for the last 100 lines (up to 64 KiB) of stdout
   or stderr. Live updates stop on completion or owner loss. Ctrl-C stops only the
   viewer. Python's standard library and bundled HTMX suffice; no CDN or build.
   **Patches** reads the exact saved runner directories from that campaign, not
@@ -261,7 +263,12 @@ any failure makes the overall exit nonzero. It does not run `paired` or FINAL. R
   and verification status, then **Inspect cases** for observations.
   Independent arms are shown without deltas. Paired deltas require finished,
   matching evidence and eligible candidates; displayed denominators can differ.
-  Single selections show native diagnostics, not ERM scores.
+  Single filtering recognizes explicit downstream skips. A **Prior SELECT** label
+  identifies the unique matching earlier run when SELECT was skipped. Native
+  concrete transitions are not ERM scores. **Branch 0 only** counts normal →
+  normal cases with no firing on a complete nonempty candidate trace. **All 0 +
+  same hits** also requires equal site visit counts. **Branch match** is N/A
+  without both vectors; native originals usually record hits only.
 - `just experiment-log SUBJECT [STAGE [RUN]]` follows stdout and stderr.
 
 `RUN` defaults to `latest` under `logs/experiment-taosc-llm/` and is resolved once.

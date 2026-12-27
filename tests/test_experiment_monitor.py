@@ -484,6 +484,23 @@ def test_web_history_disambiguates_same_id_and_keeps_local_views_local(tmp_path,
     local_get('/', 400, run='loftix/old/campaign')
 
 
+def test_history_hides_only_cohort_mirrors_even_across_archives(tmp_path, dashboard):
+    launch = tmp_path / 'benchmarks'
+    joint, manifest, _ = make_campaign(launch / 'logs/experiment-taosc-llm', subjects=('loftix/a', 'arvo/b'))
+    save(joint / 'manifest.json', dict(manifest, cohorts=['loftix', 'arvo'], workdir='shared'))
+    for cohort, logs in [('arvo', 'logs'), ('loftix', 'logs/old')]:
+        local, manifest, _ = make_campaign(launch / cohort / logs / 'experiment-taosc-llm')
+        save(local / 'manifest.json', dict(manifest, cohort=cohort, workdir='shared'))
+    get = dashboard(joint)
+    for view in ('progress', 'patches'):
+        menu = get('/runs', view=view)[1]
+        assert 'Combined' in menu and menu.count('shared') == 1
+        assert 'Loftix' not in menu and 'ARVO' not in menu
+    assert 'Loftix' in get('/', run='loftix/old/campaign')[1]
+    assert 'ARVO' in get('/patches', run='arvo/campaign')[1]
+    assert 'Loftix' in dashboard(local)('/runs')[1]
+
+
 def test_patch_type_filter_keeps_undecided_rows_and_combines_with_results(tmp_path, dashboard):
     root, _, state = make_campaign(tmp_path, subjects=('fixed/a', 'erm/b', 'pending/c', 'resumed/d'))
     for name, status, choice in [('fixed/a', 'ok', 'single'), ('erm/b', 'ok', 'erm'),
@@ -507,6 +524,22 @@ def test_patch_type_filter_keeps_undecided_rows_and_combines_with_results(tmp_pa
     _, detail = get('/patches', run=root.name, selection='hide', subject='erm/b')
     assert 'selection=hide' in detail and '← Subjects' in detail
     get('/patches', 400, run=root.name, selection='invalid')
+
+
+@pytest.mark.parametrize('stages', [INDEPENDENT, PAIRED])
+def test_patch_filter_recognizes_explicit_downstream_single_skip_only(tmp_path, dashboard, stages):
+    root, _, state = make_campaign(tmp_path, stages=stages, subjects=('reused/a', 'other/b'))
+    for cells in state['subjects'].values():
+        for name in stages:
+            cells[name] = dict(status='skipped', reason=f'not rerun (--from-stage {stages[-1]})')
+    state['subjects']['reused/a'][stages[-1]]['reason'] = 'selected Single; no synthesis or FINAL'
+    save(root / 'state.json', state)
+    get = dashboard(root)
+    hidden = get('/patches', run=root.name)[1]
+    assert 'reused/a' not in hidden and 'other/b' in hidden
+    single = get('/patches', run=root.name, selection='single')[1]
+    assert 'reused/a' in single and 'other/b' not in single
+    assert 'SINGLE (skipped)' in get('/dashboard')[1]
 
 
 def test_web_combined_selection_stays_pinned_and_escapes_log_content(tmp_path, dashboard):
@@ -553,6 +586,31 @@ def test_web_elapsed_sort_uses_parallel_span_and_owner_loss_stops_polling(tmp_pa
     save(root / 'state.json', state)
     _, page = get('/dashboard')
     assert 'UNKNOWN' in page and 'WAIT_LLM' not in page and 'hx-trigger="every' not in page
+
+
+@pytest.mark.parametrize('stages', [INDEPENDENT, PAIRED])
+def test_web_stage_order_and_times_are_independent_of_subject_elapsed(tmp_path, dashboard, stages):
+    root, _, state = make_campaign(tmp_path, stages=stages, subjects=('slow', 'fast', 'active', 'missing'))
+    jobs = state['subjects']
+    stage = stages[1]
+    jobs['slow'][stage] = dict(status='failed', started=901, finished=990)
+    jobs['fast'][stage] = dict(status='ok', started=910, finished=910.5)
+    jobs['active'][stage] = dict(status='running', started=970)
+    jobs['active'][stages[-1]] = dict(status='blocked')
+    jobs['missing'][stage] = dict(status='skipped')
+    jobs['fast'][stages[2]] = dict(status='ok', selection='erm', started=911, finished=914)
+    save(root / 'state.json', state)
+    get = dashboard(root)
+    _, page = get('/', run=root.name, sort=f'{stage}:longest')
+    assert page.index('>slow<') < page.index('>active<') < page.index('>fast<') < page.index('>missing<')
+    assert 'FAILED<small>0:01:29' in page and 'ERM<small>0:00:03' in page
+    assert 'RUNNING<small>0:00:30' in page and 'SKIPPED<small>' not in page
+    assert f'value="{stages[-1]}:active"' in page
+    _, page = get('/dashboard', sort=f'{stage}:shortest', hide_times='1')
+    assert page.index('>fast<') < page.index('>active<') < page.index('>slow<') < page.index('>missing<')
+    assert '<small>0:' not in page and '>ERM</button>' in page
+    _, page = get('/dashboard', sort=f'{stage}:active', status='running')
+    assert page.index('>active<') < page.index('>slow<')
 
 
 def test_ctrl_c_watch_and_log_return_cleanly(tmp_path, monkeypatch):

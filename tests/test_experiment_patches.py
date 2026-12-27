@@ -115,3 +115,73 @@ def test_single_selection_checks_saved_trials_and_keeps_native_outcomes_separate
     marker['trials'][0]['evaluation']['sha256'] = 'f' * 64
     save(root / 'patch-selection.json', marker)
     assert 'no longer matches' in reader(*key)[0]['error']
+
+
+def test_single_concrete_rates_distinguish_nonactivation_from_vector_equality(tmp_path, reader):
+    view = importlib.import_module('experiment_patch_view')
+    def normal(i, before, after):
+        return {'id': i, 'scope': 'normal', 'status': 'preserved',
+                'original': {'outcome': 'normal', 'patch_hits': 1, 'branches': before},
+                'candidate': {'outcome': 'normal', 'patch_hits': 1, 'branches': after}}
+    observations = [
+        {'id': 1, 'scope': 'target', 'status': 'repaired', 'original': {'outcome': 'crash'},
+         'candidate': {'outcome': 'normal', 'patch_hits': 1, 'branches': [1]}},
+        {'id': 2, 'scope': 'other-crash', 'status': 'diagnostic', 'original': {'outcome': 'crash'},
+         'candidate': {'outcome': 'crash'}},
+        {'id': 3, 'scope': 'target', 'status': 'unavailable', 'original': {'outcome': 'crash'},
+         'candidate': None, 'reason': 'timeout'},
+        dict(normal(4, None, [0]), original={'outcome': 'normal', 'patch_hits': 2}),
+        normal(5, [0], [0]), normal(6, [0], [1]),
+        normal(7, [0], [False]), normal(8, [0], []), normal(9, [0], None),
+    ]
+    root = tmp_path / 'selected'
+    marker = selected_single(root, schema_version=4, observations=observations)
+    marker['trials'] = [{'status': 'accepted', 'evaluation': marker['evaluation']}]
+    save(root / 'patch-selection.json', marker)
+    stage = 'binradar-select-patch'
+    save(tmp_path / 'campaign' / stage / 'a', dict(marker, output=str(root)))
+    key = (tmp_path / 'campaign', 'a', stage)
+    arm = reader(*key, '')[0]['arms']['single']
+    assert arm['case_rows'] == [] and arm['native_counts']['gaps'] == 1
+    for metric, support in [('crash_normal', '1/2'), ('target_normal', '1/1'), ('normal_normal', '6/6'),
+                            ('branch_zero', '2/3'), ('zero_same_hits', '1/3'), ('branch_match', '1/2')]:
+        assert support in view._measure(arm, 'system_', metric)[1]
+        assert view._measure(arm, 'function_', metric) == (None, 'N/A')
+    detail = reader(*key, 'single')[0]['arms']['single']
+    assert [(case['branch'], case['repair']) for case in detail['case_rows'][3:]] == [
+        ('unavailable', 'not fired'), ('equal', 'not fired'), ('different', 'fired'),
+        ('unavailable', 'unavailable'), ('unavailable', 'unavailable'), ('unavailable', 'unavailable')]
+    result = view._Result('a', {'single': dict(detail, stage='ok')}, False, False)
+    assert view._matches(result, 'evaluated', '') and not view._matches(result, 'evaluated', 'function_')
+    assert view._matches(result, 'branch_regressions', '')
+    html = view._cases(result, {'cases': 'single', 'outcome': 'different'}, 0)
+    assert '<th>6</th>' in html and '<th>4</th>' not in html
+
+
+def test_skipped_single_needs_unique_matching_earlier_selector(tmp_path, reader):
+    data = importlib.import_module('experiment_patch_data')
+    selection = tmp_path / 'a' / 'patch'
+    marker = selected_single(selection, observations=[{'id': 1, 'scope': 'target', 'status': 'repaired',
+                              'original': {'outcome': 'crash'}, 'candidate': {'outcome': 'normal'}}])
+    marker['trials'] = [{'status': 'accepted', 'evaluation': marker['evaluation']}]
+    save(selection / 'patch-selection.json', marker)
+    base = tmp_path / 'logs' / 'experiment-taosc-llm'
+    rerun = base / 'retry'
+    manifest = dict(workdir='work', patchdir='patch', subjects=['a'])
+    save(rerun / 'manifest.json', dict(manifest, created=20))
+    key = (rerun, 'a', data.REUSED_SINGLE, '')
+    def prior(name, created):
+        save(base / name / 'manifest.json', dict(manifest, created=created))
+        job = dict(status='ok', selection='single', finished=created + 1)
+        save(base / name / 'state.json', {'subjects': {'a': {data.SELECT: job}}})
+        return save(base / name / data.SELECT / 'a', dict(marker, output=str(selection)))
+    prior('later', 21)
+    assert 'error' in reader(*key)[0]
+    stdout = prior('earlier', 10)
+    value, files = reader(*key)
+    arm = value['arms']['single']
+    assert stdout in files and arm['selector_run'] == 'earlier'
+    assert arm['native_counts']['target_normal'] == 1
+    assert importlib.import_module('experiment_patch_view')._measure(arm, '', 'branch_match') == (None, 'N/A')
+    prior('ambiguous', 5)
+    assert 'error' in reader(*key)[0]
