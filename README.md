@@ -178,8 +178,11 @@ Paired mode requires an authenticated selected ERM, `--prepared-run DIR` or a
 runtime-ready `--observation-plan FILE`, and explicit provider configuration.
 Provider/SDK and REA preflight apply before generation. One private cached
 runtime and resident producer serve both
-arms. Each arm freezes its own dataset, warms its own concrete cache and runs
-synthesis. Only the LLM arm prepares static views or receives provider options.
+arms. Both arms freeze their own datasets and warm their own concrete caches
+before either search starts. The searches run no-LLM then LLM on the same
+system case IDs: omit cases left unstarted by either warm deadline, except the
+original PoC. All function cases remain in scope. Only the LLM arm prepares
+static views or receives provider options.
 The runner checks the live endpoint owner and retained inventory, and compares
 all frozen evidence except static views and dataset ID. Missing replay or a
 corpus mismatch fails the pair, never switches to offline evaluation. Empty
@@ -344,13 +347,38 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--prepared-run DIR` | Reuse a completed preparation; no new E9 build. Independent runs own separate resident producers and outputs. |
 | `--mount-namespace` | Off by default. Give the owned mutation producer a private Linux user/mount namespace and stable `/mnt` workdir; see below. |
 | `--generation-timeout` | Per-phase generation cap in seconds (`7200`; `0` disables). |
-| `--stage-timeout` | Optional wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). |
+| `--warm-timeout` | Soft neutral warm-up limit per arm (`7200` seconds; `0` unlimited). Loftix and ARVO synthesis recipes accept `TAOSC_LLM_WARM_TIMEOUT`. |
+| `--stage-timeout` | Independent hard wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). This can interrupt active workers. |
 | `--execution-workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |
 | `--search-policy` | `balanced` (default) or `stratified-v2` (default when observation slots are enabled), plus `baseline`, `boundaries`, `refine`, `composed`, `adaptive`. |
 | `--max-rounds` / `--session-feedback` | LLM refinement rounds (`1..16`, default `4`) and optional tool-free post-run review (`session-feedback.md`). |
 | `--synthesis-timeout` | Overall LLM synthesis wall-clock budget in seconds shared across all refinement rounds (default `10800`; `taosc-llm --timeout`). On expiry, terminates gracefully with `termination="wall-time-reached"`, publishing any incumbent without promoting an unproposed checkpoint. |
 
 ---
+
+### Warm-up and synthesis coverage
+
+Warm-up prioritizes the frozen PoC, then normal controls, then other inputs.
+The report keeps dataset order. At the soft cutoff the runner stops launching
+new cases and waits for active workers to finish and save their observations.
+`warm.json` marks unstarted rows `unavailable` / `warm-timeout`; this is not a
+failed stage. The runner continues unless `--stop-after warm` was requested.
+
+`run.json` records `warm.warm_budget` and `synthesis_scope` (original and selected
+counts, exclusions by original outcome). For a reduced population, `warm-scope.json`
+pins the included system IDs and exclusions. The runner passes its path and digest
+to synthesis and reuses them on no-LLM resume. Excluded cases do not drive search,
+tools, ranking or publication. Coverage applies only to the selected population;
+the dataset and independent FINAL verification are unchanged. A fresh run can
+warm the omitted cases. Full collector rows distinguish unstarted cases in this
+arm from the common exclusions in a pair.
+
+Standalone `taosc-llm-evaluate --dataset DATASET --warm [--timeout SECONDS]`
+accepts a positive finite soft budget and otherwise warms without a deadline.
+It does not narrow a subsequent independent evaluation. A completed execution
+that hit the BRCH capture limit can avoid a repeat for the exact same input,
+runtime and descriptor, including nonneutral candidates. Its partial trace
+remains unavailable for inference and cannot represent another candidate.
 
 ### Stable mutation generation paths (Linux)
 

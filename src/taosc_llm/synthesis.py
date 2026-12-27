@@ -81,6 +81,8 @@ def _check_output(output: Path | None, *, overwrite=False, inputs=()) -> None:
 
 def _start_run(context: SynthesisContext, result: dict) -> None:
     """Reserve the exact output once, before execution or provider work."""
+    from .warm import scope_fields
+    result.update(scope_fields(context.dataset))
     run_dir = context.run_dir
     _check_output(run_dir)
     # Exclusive creation closes the race between concurrent empty-directory checks.

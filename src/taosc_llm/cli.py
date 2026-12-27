@@ -70,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
         description="Synthesize or build an ERM predicate from a prepared dataset; not final repair verification.",
     )
     parser.add_argument("--dataset", type=Path, required=True, help="prepared directory or manifest.json")
+    parser.add_argument("--warm-scope", nargs=2, metavar=("FILE", "SHA256"),
+                        help="runner-owned warm selection for this synthesis only")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--predicate", help="manual family-specific predicate, evaluated before building")
     mode.add_argument("--provider-env", type=Path, help="explicit provider file; enables isolated Pi refinement")
@@ -99,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("provider options require --provider-env")
 
     def execute():
+        if args.warm_scope:
+            from .warm import scoped_dataset
+            args.dataset = scoped_dataset(args.dataset, *args.warm_scope)
         if args.predicate is not None:
             from .synthesis import generate_manual
             return generate_manual(args.dataset, args.predicate,
@@ -162,7 +167,10 @@ def evaluate_main(argv: list[str] | None = None) -> int:
     mode.add_argument("--verify", action="store_true", help="verify all dataset file hashes without executing targets")
     parser.add_argument("--strict-verify", action="store_true", help="verify all dataset file hashes before evaluation")
     parser.add_argument("--case", dest="case_ids", action="append", help="scoped case ID; repeat to select development cases")
+    from .runner_options import _positive_seconds
     parser.add_argument("--workers", type=_positive, default=1)
+    parser.add_argument("--timeout", type=_positive_seconds, metavar="SECONDS",
+                        help="stop admitting new --warm executions after this budget; drain active workers")
     parser.add_argument("--offline", action="store_true", help="never execute a target")
     parser.add_argument("--cache-dir", type=Path, help="private evaluator cache; does not modify source producer files")
     parser.add_argument(
@@ -171,6 +179,8 @@ def evaluate_main(argv: list[str] | None = None) -> int:
               "resident --generate-binradar --replay-server snapshot; requires "
               "--predicate and a dataset prepared with --binradar-run"))
     args = parser.parse_args(argv)
+    if args.timeout is not None and not args.warm:
+        parser.error("--timeout requires --warm")
     if args.warm and (args.offline or args.case_ids):
         parser.error("--warm captures the dataset's concrete cases; it cannot be combined with --offline or --case")
     if args.replay_socket is not None and (args.warm or args.offline or args.verify):
@@ -185,7 +195,8 @@ def evaluate_main(argv: list[str] | None = None) -> int:
                 return {"status": "dataset_valid", "dataset_id": dataset.dataset_id,
                         "verified": False, "binradar_verification": "not_run"}
         if args.warm:
-            return warm_dataset(args.dataset, workers=args.workers, cache_dir=args.cache_dir)
+            return warm_dataset(args.dataset, workers=args.workers, cache_dir=args.cache_dir,
+                                timeout=args.timeout)
         return evaluate_dataset(args.dataset, args.predicate, case_ids=args.case_ids,
                                 workers=args.workers, execute=not args.offline, cache_dir=args.cache_dir,
                                 replay_socket=args.replay_socket)

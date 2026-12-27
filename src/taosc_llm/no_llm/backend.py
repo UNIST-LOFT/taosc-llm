@@ -12,6 +12,7 @@ from ..dataset import PreparedDataset, _case_rows, canonical
 from ..execution import _versioned_runtime, execution_identity
 from ..family import parse_candidate
 from ..poc import COLLECTOR_VERSION
+from ..warm import scope_fields
 from .model import ATOM_POLICY_VERSION, SearchLimits, SearchStopped
 
 
@@ -26,7 +27,7 @@ def session_identity(dataset: PreparedDataset, limits: SearchLimits, *, workers:
             "capture_protocol": "BRCHv3-schema3-observation-strict-trap",
             **({"atom_policy_version": ATOM_POLICY_VERSION}
                if limits.search_policy == "stratified-v2" else {}),
-            "dataset_id": dataset.dataset_id, "manifest": dataset.manifest,
+            "dataset_id": dataset.dataset_id, "manifest": dataset.manifest, **scope_fields(dataset),
             "environment": dataset.execution_environment(), "runtime": execution_identity(),
             "session_version": SESSION_VERSION, "evaluator": evaluation.EVALUATOR_VERSION,
             "collector": COLLECTOR_VERSION,
@@ -271,6 +272,7 @@ class Backend:
             if legacy is None or result.get('candidate_id') != evaluation._digest({**identity, 'base': legacy}):
                 raise ValueError('journal evaluation identity mismatch')
         if (result["dataset_id"] != dataset.dataset_id
+                or result.get('synthesis_scope') != scope_fields(dataset).get('synthesis_scope')
                 or result.get("observation") != dataset.observation_binding()
                 or (descriptor == "p0" and result["predicate"] is not None)
                 or (descriptor != "p0" and parse_candidate(dataset.patch_format, result["predicate"],

@@ -220,6 +220,45 @@ def test_compressed_warm_capture_reuses_normal_vector_and_survives_publication(t
         assert [state.stack for state in backend.snapshots(restored)["system:0"]] == [stack, stack]
 
 
+def test_exact_truncated_diagnostics_survive_search_without_brch(tmp_path, monkeypatch):
+    from test_poc import prepared as poc_dataset
+    from test_context_tools import prepare_context, query
+
+    dataset = poc_dataset(tmp_path / 'dataset', matches=(1,), captured=False)
+    cache, directory = tmp_path / 'cache', tmp_path / 'search'
+    calls = []
+    def execute(ds, case, descriptor, states):
+        calls.append(descriptor)
+        return {'path': str(states / 'not-written.brch'), 'sha256': '0' * 64,
+                'artifact_sha256': ds.manifest['artifacts']['fixture.brcached']['sha256'],
+                'complete': False, 'reason': 'cached snapshot capture truncated',
+                'descriptor': descriptor, 'observation': ds.observation_binding(),
+                'outcome': {'oracle': 'qasan-main-v2', 'outcome': 'normal'},
+                'branches': None, 'branches_rle': [[int(descriptor != 'p0'), 65_537]], 'total_hits': 65_537}
+    monkeypatch.setattr(evaluation, 'execute_capture', execute)
+    evaluation.warm_dataset(dataset, cache_dir=cache)
+    evaluation.evaluate_dataset(dataset, 'rax > 1', cache_dir=cache)
+    context = prepare_context(dataset, run_dir=tmp_path / 'context', cache_dir=cache)
+    detail = query(context, 'get_case', case_id='system:1')
+    assert detail['ok'] and 'states' not in detail and 'zero_hits' not in detail
+    with Journal(directory, {'case': 'truncated'}) as journal:
+        backend = Backend(dataset, journal, SearchLimits(), cache_dir=cache)
+        baseline = backend.baseline()
+        assert baseline['cases'][0]['status'] == 'unavailable'
+        result, reference = backend.evaluate('rax > 1')
+        assert result['cases'][0]['source'] == 'cache'
+        assert backend.snapshots(result) == {}
+        backend.close()
+    assert len(calls) == 2 and not list((directory / 'payloads').glob('*.brch*'))
+    with Journal(directory, {'case': 'truncated'}, resume=True) as journal:
+        backend = Backend(dataset, journal, SearchLimits(), cache_dir=cache)
+        restored = backend.load(reference)
+        row, = restored['cases']
+        assert row['reason'] == 'capture-truncated' and row['status'] == 'unavailable'
+        assert row['report']['activation']['status'] == 'unknown' and backend.snapshots(restored) == {}
+        backend.close()
+
+
 def offline_result(dataset, directory):
     with dataset.validation() as view:
         return evaluation._evaluate(view, None, "p0", case_ids=["function:2"], workers=1,

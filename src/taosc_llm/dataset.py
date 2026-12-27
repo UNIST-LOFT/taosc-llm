@@ -15,6 +15,8 @@ from binradar import binradar_config, binradar_setup, observation_plan, qasan_ex
 from binradar import binradar_taosc_predicates as predicates
 from binradar.binradar_capture import decompress_capture_bytes, read_capture_bytes, read_compressed_capture
 
+from .warm import WarmScope
+
 
 def _encoded_record(record: dict) -> bool:
     # Owned absolute cache/journal names carry their own codec. Relative
@@ -118,6 +120,7 @@ class PreparedDataset:
     manifest: dict
     # Explicitly constructed in-memory revisions have no backing manifest file.
     _manifest_name: str | None = field(default=None, init=False, repr=False, compare=False)
+    _warm_scope: WarmScope | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def dataset_id(self) -> str:
@@ -236,7 +239,11 @@ class PreparedDataset:
         # Internal readers must not mutate these rows or expose them to callers.
         path = self._verify(self.manifest["cases"])
         with path.open() as stream:
-            return [json.loads(line) for line in stream if line.strip()]
+            rows = (json.loads(line) for line in stream if line.strip())
+            if self._warm_scope is None:
+                return list(rows)
+            excluded = self._warm_scope.excluded
+            return [row for row in rows if row['id'] not in excluded]
 
     def cases(self, domain: str = "all") -> list[dict]:
         if domain not in ("all", "system", "function"):
@@ -471,6 +478,8 @@ class _ValidatedDataset(PreparedDataset):
         object.__setattr__(self, "root", root)
         object.__setattr__(self, "manifest", deepcopy(source.manifest))
         object.__setattr__(self, "_manifest_name", source._manifest_name)
+        # An explicit strict audit still visits every original input.
+        object.__setattr__(self, '_warm_scope', None if strict_verify else source._warm_scope)
         object.__setattr__(self, "_full", full)
         object.__setattr__(self, "_strict_verify", strict_verify)
         object.__setattr__(self, "_loading", loading and not strict_verify)
@@ -544,7 +553,7 @@ class _ValidatedDataset(PreparedDataset):
     _SESSION_KEYS = frozenset({
         'execution-context', 'execution-digest', 'capture-metadata', 'worker-files',
         'worker-runtime', 'producer-metadata', 'producer-descriptor', 'mutation-provenance',
-        'case-domain', 'poc-case', 'retained-cases', 'case-list-ids',
+        'case-domain', 'poc-case', 'retained-cases', 'case-list-ids', 'execution-failures',
     })
 
     def _memo(self, namespace, key, factory):

@@ -30,6 +30,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="taosc-llm-no-llm",
         description="Bounded ERM branch-selection synthesis without a model; not FINAL verification.")
     parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--warm-scope", nargs=2, metavar=("FILE", "SHA256"),
+                        help="runner-owned warm selection for this synthesis only")
     parser.add_argument("--output", type=Path, required=True, help="private result directory; existing sessions require --resume")
     restart = parser.add_mutually_exclusive_group()
     restart.add_argument("--resume", action="store_true", help="resume this identity-bound append-only search journal")
@@ -75,6 +77,9 @@ def main(argv=None) -> int:
     try:
         from .run import synthesize
         with _diagnostics():
+            if args.warm_scope:
+                from ..warm import scoped_dataset
+                args.dataset = scoped_dataset(args.dataset, *args.warm_scope)
             result = synthesize(args.dataset, output=args.output, limits=limits,
                                 execution_workers=args.execution_workers, cache_dir=args.cache_dir,
                                 replay_socket=args.replay_socket, resume=args.resume, cancelled=cancelled,

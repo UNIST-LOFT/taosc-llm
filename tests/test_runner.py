@@ -12,10 +12,25 @@ from binradar import binradar_taosc_predicates as predicates
 from taosc_llm.runner import _directory_lock, main
 
 
+def _warm_response(dataset_id, *, skipped=(), functions=0):
+    cases = []
+    for i in range(3):
+        row = {'case_id': f'system:{i}', 'domain': 'system', 'status': 'not_rejected'}
+        if i in skipped:
+            row.update(status='unavailable', reason='warm-timeout', source='unavailable',
+                       report={'original_baseline': {'outcome': 'target_crash'}})
+        cases.append(row)
+    return {'dataset_id': dataset_id, 'status': 'not_rejected', 'verified': False, 'predicate': None,
+            'cases': cases, 'warm_budget': {'timeout_seconds': 7200, 'elapsed_seconds': 1,
+            'completed_cases': len(cases) - len(skipped), 'unstarted_cases': len(skipped),
+            'timed_out': bool(skipped), 'poc_case_id': 'system:0', 'function_cases': functions,
+            'unstarted_by_outcome': {'target_crash': len(skipped)} if skipped else {}}}
+
+
 @pytest.fixture
 def child_contract(tmp_path, monkeypatch):
     from taosc_llm import runner
-    warm = {"status": "reject_same_crash", "predicate": None, "verified": False,
+    warm = {**_warm_response('fixture'), "status": "reject_same_crash",
             "quality": {"status": "rejected"}, "summary": {"reject_same_crash": 1}}
     synthesis = {"schema_version": 1, "engine": "taosc-llm-no-llm",
                  "termination": "evidence-unavailable", "predicate": None, "coverage": "partial",
@@ -117,9 +132,61 @@ def test_runner_warm_boundary_is_completed_evaluation(capsys, child_contract, st
     assert main(child_contract["arguments"] + ["--stop-after", "warm"]) == 0
     record = json.loads(capsys.readouterr().out)
     assert record["status"] == "finished"
-    assert record["warm"] == child_contract["warm"]
+    assert record['warm'] == {key: value for key, value in child_contract['warm'].items()
+                              if key not in ('dataset_id', 'cases')}
     assert "synthesis" not in record
     assert [stage["name"] for stage in record["attempts"][-1]["stages"]] == ["warm"]
+
+
+@pytest.mark.parametrize('mode', ['manual', 'no-llm'])
+def test_runner_warm_timeout_scopes_search_without_removing_poc(tmp_path, capsys, monkeypatch, mode):
+    import os
+    from test_poc import prepared
+    from taosc_llm.collect_results import RunSpec, collect_run
+
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p))
+    dataset = prepared(tmp_path / 'dataset', matches=(1, 5, 7))
+    root = tmp_path / 'run'
+    extra = ['--predicate', 'rax == 0'] if mode == 'manual' else ['--max-evaluations', '1']
+    args = ['--dataset', str(dataset.root), '--output', str(root), '--mode', mode, *extra]
+    # A sub-tick budget expires before admission. The prepared PoC already
+    # contains its own full trace; neither the host nor a provider must run it.
+    assert main([*args, '--warm-timeout', '1e-30']) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record['warm']['warm_budget']['unstarted_cases'] == 3
+    assert record['synthesis_scope']['system_selected'] == 1
+    assert record['synthesis_scope']['excluded_by_outcome']['target_crash'] == 2
+    assert json.loads((root / 'warm-scope.json').read_text())['selection']['system_ids'] == ['system:1']
+    result = json.loads(Path(record['synthesis_result']).read_text())
+    assert result['synthesis_scope'] == record['synthesis_scope'] and not result['verified']
+    assert len(dataset.cases()) == 3
+    collected = collect_run(RunSpec('fixture', root))
+    assert collected['synthesis_total_cases'] == collected['warm_unstarted_cases'] == 3
+    assert collected['synthesis_selected_cases'] == 1 and collected['warm_excluded_target_crash'] == 2
+    if mode == 'manual':
+        assert [item['case_id'] for item in result['evaluation']['cases']] == ['system:1']
+        assert result['candidate']['synthesis_scope'] == record['synthesis_scope']
+    else:
+        assert main([*args, '--resume']) == 0
+        resumed = json.loads(capsys.readouterr().out)
+        assert resumed['synthesis_scope'] == record['synthesis_scope']
+        assert [s['name'] for s in resumed['attempts'][-1]['stages']] == ['synthesis']
+        (root / 'warm-scope.json').write_text('{}')
+        assert main([*args, '--resume']) == 1
+
+
+def test_runner_unlimited_warm_stop_keeps_every_input(tmp_path, capsys, monkeypatch):
+    import os
+    from test_poc import prepared
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p))
+    dataset = prepared(tmp_path / 'dataset', matches=(1, 5))
+    root = tmp_path / 'run'
+    assert main(['--dataset', str(dataset.root), '--output', str(root),
+                 '--warm-timeout', '0', '--stop-after', 'warm']) == 0
+    record = json.loads(capsys.readouterr().out)
+    assert record['warm']['warm_budget']['completed_cases'] == 2
+    assert record['synthesis_scope']['excluded_cases'] == 0
+    assert not (root / 'warm-scope.json').exists() and not (root / 'result').exists()
 
 
 def subject(tmp_path, patch_format="ERM generic"):
@@ -914,8 +981,12 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
         contract["calls"].append((entry, args))
         if entry == "evaluate_main":
             cache = args[args.index("--cache-dir") + 1]
-            return [sys.executable, "-c", f"from pathlib import Path; Path({cache!r}).mkdir(); "
-                    "print('{\"status\":\"not_rejected\",\"verified\":false,\"predicate\":null}')"]
+            setup = next(values for name, values in reversed(contract['calls']) if name == 'setup_main')
+            identity = 'static' if '--rea' in setup else 'neutral'
+            gaps = contract.get('warm_skips', {}).get(identity, ())
+            output = _warm_response(identity, skipped=gaps, functions=1)
+            return [sys.executable, '-c', f'from pathlib import Path; Path({cache!r}).mkdir(); '
+                    f'print({json.dumps(output)!r})']
         assert entry == "setup_main"
         return [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir()",
                 args[args.index("--output") + 1]]
@@ -929,7 +1000,8 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
         case = {"domain": "function", "id": f"function:{identity}",
                 "capture": {"timeout_excluded": True, "outcome": {"outcome": "normal"}}}
         path = root / "cases.jsonl"
-        path.write_text(json.dumps(case) + "\n")
+        system = [{'id': f'system:{i}', 'domain': 'system', 'capture': None} for i in range(3)]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in (*system, case)))
         copied = Path(args[args.index("--workdir") + 1]) / "observation-plan.json"
         manifest = {"dataset_id": "static" if second else "neutral", "analysis": ["view"] if second else [],
                     "sources": {k: args[args.index("--" + k.replace("_", "-")) + 1]
@@ -974,6 +1046,10 @@ finally:
         assert module in ("taosc_llm.no_llm", "taosc_llm")
         mode = "no-llm" if module == "taosc_llm.no_llm" else "llm"
         result = {"verified": False, "binradar_verification": "not_run", "predicate": None}
+        if '--warm-scope' in args:
+            from taosc_llm.warm import scope_summary
+            selection = json.loads(Path(args[args.index('--warm-scope') + 1]).read_text())['selection']
+            result['synthesis_scope'] = scope_summary(selection)
         if mode == "no-llm":
             result.update(schema_version=1, engine="taosc-llm-no-llm", termination="evidence-unavailable")
         else:
@@ -1190,15 +1266,15 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(
                                   "--objective-stall-evaluations", "2"]) == 0
     pair = json.loads(capsys.readouterr().out)
     names = [name for name, _ in c["calls"]]
-    assert names == ["preflight", "binradar.binradar_setup", "binradar.cli", "taosc_llm.replay",
-                     "setup_main", "evaluate_main", "taosc_llm.no_llm", "setup_main", "evaluate_main",
-                     "taosc_llm", "taosc_llm.replay"]
+    assert names.count('binradar.cli') == 1 and names.count('evaluate_main') == 2
+    assert max(i for i, name in enumerate(names) if name == 'evaluate_main') < names.index('taosc_llm.no_llm')
+    assert names.index('taosc_llm.no_llm') < names.index('taosc_llm')
     assert c["authentications"] == 2 and pair["sources"]["owns_binradar"]
     assert not Path(pair["replay_socket"]).exists() and pair["verified"] is False
     assert pair["paired_evidence"]["retained_mutations"] == coverage
     inventory = tmp_path / "subjects.list"
     inventory.write_text(c["subject"].name + "\n")
-    for mode, start in (("no-llm", 4), ("llm", 7)):
+    for mode in ('no-llm', 'llm'):
         prefix = "post-patch-paired-" + mode
         spec, = discover_runs(inventory, workdir=c["workdir"].name, run_prefix=prefix)
         row = collect_run(spec)
@@ -1209,7 +1285,10 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(
         assert record["pair_directory"] == pair["run_directory"] and not record["sources"]["owns_binradar"]
         assert record["paired_evidence"] == pair["paired_evidence"] and record["verified"] is False
         assert [stage["name"] for stage in record["attempts"][0]["stages"]] == ["dataset", "warm", "synthesis"]
-        setup, warm, synthesis = [args for _, args in c["calls"][start:start+3]]
+        setup, warm, synthesis = [args for name, args in c['calls']
+                                  if name in ('setup_main', 'evaluate_main', 'taosc_llm.no_llm', 'taosc_llm')
+                                  and str(root / 'dataset') in args]
+        assert float(warm[warm.index('--timeout') + 1]) == 7200
         assert setup[setup.index("--binradar-run") + 1] == pair["sources"]["binradar_run"]
         assert setup[setup.index("--workdir") + 1] == pair["preparation_workdir"]
         for args in (warm, synthesis):
@@ -1234,9 +1313,9 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(
 
 
 @pytest.mark.parametrize("defect,code,first,second", [
-    ("no-llm", 1, "failed", "not_run"), ("llm", 1, "finished", "failed"),
-    ("changed-corpus", 1, "finished", "failed"),
-    ("lost", 1, "failed", "not_run"), ("interrupt", 143, "interrupted", "not_run"),
+    ("no-llm", 1, "failed", "skipped"), ("llm", 1, "finished", "failed"),
+    ("changed-corpus", 1, "skipped", "failed"),
+    ("lost", 1, "failed", "skipped"), ("interrupt", 143, "interrupted", "skipped"),
 ])
 def test_paired_failure_stops_without_restart_or_offline_fallback(
         tmp_path, capsys, paired_contract, defect, code, first, second):
@@ -1260,6 +1339,29 @@ def test_paired_failure_stops_without_restart_or_offline_fallback(
         assert "disagree on frozen evidence" in pair["error"]
     if defect == "lost":
         assert "resident producer exited" in pair["error"]
+
+
+def test_paired_cutoffs_select_identical_cases_before_either_synthesis(tmp_path, capsys, paired_contract):
+    from taosc_llm.dataset import sha256
+    c = paired_contract
+    c['warm_skips'] = {'neutral': (1,), 'static': (2,)}
+    root = tmp_path / 'pair'
+    assert main(c['arguments'] + ['--output', str(root), '--warm-timeout', '1.25']) == 0
+    pair = json.loads(capsys.readouterr().out)
+    assert pair['synthesis_scope']['selected_cases'] == 2  # PoC and the retained mutation
+    assert pair['synthesis_scope']['excluded_by_outcome']['target_crash'] == 2
+    for mode in ('no-llm', 'llm'):
+        record = json.loads((root / mode / 'run.json').read_text())
+        assert record['warm']['warm_budget']['unstarted_cases'] == 1
+        assert record['synthesis_scope'] == pair['synthesis_scope']
+        path = root / mode / 'warm-scope.json'
+        assert sha256(path) == record['warm_scope_sha256']
+        scope = json.loads(path.read_text())
+        assert scope['dataset_id'] == record['dataset_id']
+        assert scope['selection']['system_ids'] == ['system:0']
+    for name, args in c['calls']:
+        if name == 'evaluate_main':
+            assert float(args[args.index('--timeout') + 1]) == 1.25
 
 
 def test_paired_socket_replacement_cannot_receive_second_arm_or_shutdown(tmp_path, capsys, paired_contract):
@@ -1487,7 +1589,9 @@ from taosc_llm import runner
 base, pool, capacity, mode, behavior, deadline = sys.argv[1:]
 base, pool = Path(base), Path(pool)
 runner._preflight = lambda args: None
-warm = {"status": "not_rejected", "predicate": None, "verified": False}
+warm = {"status": "not_rejected", "predicate": None, "verified": False, "dataset_id": "fixture",
+        "cases": [], "warm_budget": {"completed_cases": 0, "unstarted_cases": 0,
+        "timed_out": False, "unstarted_by_outcome": {}, "function_cases": 0}}
 runner._cli = lambda *args: [sys.executable, "-c",
     "from pathlib import Path; Path(" + repr(str(base / "warm")) + ").touch(); print(" + repr(json.dumps(warm)) + ")"]
 payload = r"""
@@ -1740,7 +1844,7 @@ def test_paired_admission_waits_until_neutral_arm_and_llm_warm_finish(
     pair = json.loads(capsys.readouterr().out)
     model = json.loads((root / "llm/run.json").read_text())
     assert pair["llm_gate"] == model["llm_gate"]
-    assert phases.index("no_llm") < phases.index("llm:warm") < phases.index("wait_llm") < phases.index("llm")
+    assert phases.index("llm:warm") < phases.index("no_llm") < phases.index("wait_llm") < phases.index("llm")
     assert phases.count("finished") == 1 and phases[-1] == "finished"
     terminal = json.loads(progress.read_text())
     assert terminal["status"] == terminal["phase"] == "finished"

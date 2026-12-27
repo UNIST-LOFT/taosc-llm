@@ -89,6 +89,8 @@ def synthesize(dataset, *, output: Path, limits: SearchLimits | None = None,
         backend.checkpoint_budget()
         result["budgets"] = {"elapsed": backend.elapsed, "evaluations": backend.evaluations}
         result["limits"] = limits.to_dict()
+        if 'synthesis_scope' in identity:
+            result['synthesis_scope'] = identity['synthesis_scope']
         result["coverage"] = result.get("score", {}).get("coverage", "partial")
         if "evaluation" in result:
             result["evaluation"] = journal.public_json(result["evaluation"])

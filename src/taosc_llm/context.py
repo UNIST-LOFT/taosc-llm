@@ -367,6 +367,10 @@ def prepare_context(dataset, *, run_dir: Path | None = None, workers: int = 1,
                         for domain, target in targets.items() if target is not None},
             "function_replay_configured": replay_socket is not None,
         }
+        if validated._warm_scope is not None:
+            scope = validated._warm_scope.summary
+            projection['example_scope'].update(warm_timeout_excluded=scope['excluded_cases'],
+                                               original_system_cases=scope['system_total'])
         from .model_policy import address_like_operands
         projection['address_like_operands'] = address_like_operands(projection)
         projection['corpus_separation_hints'] = corpus_separation_hints(

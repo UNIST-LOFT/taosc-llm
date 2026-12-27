@@ -23,6 +23,7 @@ from . import prepared_run
 from .cli import COMPLETED_SYNTHESIS_STATUSES
 from .llm_slots import LlmSlots
 from .runner_options import allocate_run, parse_args
+from .warm import scope_summary, select_population, warm_population
 
 _SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "partial_stall_evaluations",
                    "objective_stall_evaluations", "max_atoms", "beam_width", "max_clauses",
@@ -785,10 +786,14 @@ class Experiment:
                 self.supervisor.held_fds = held
 
     def synthesize(self, dataset: Path) -> int:
+        if self.owner is not None and self.owner.pinned_socket is not None:
+            self.owner._owned_endpoint()
         args = self.args
         command = _python("taosc_llm.no_llm" if args.mode == "no-llm" else "taosc_llm",
                           "--dataset", dataset, "--output", self.root / "result",
                           "--cache-dir", self.root / "cache", "--execution-workers", args.execution_workers)
+        if 'warm_scope_sha256' in self.record:
+            command.extend(('--warm-scope', str(self.root / 'warm-scope.json'), self.record['warm_scope_sha256']))
         if args.replay_socket is not None:
             command.extend(("--replay-socket", str(args.replay_socket)))
         if args.mode == "no-llm":
@@ -821,6 +826,7 @@ class Experiment:
         else:
             completed = result.get("status") in COMPLETED_SYNTHESIS_STATUSES
         if (not completed or (args.mode == "no-llm" and "predicate" not in result)
+                or ('warm_scope_sha256' in self.record and result.get('synthesis_scope') != self.record['synthesis_scope'])
                 or result.get("verified") is not False
                 or result.get("binradar_verification") != "not_run"):
             raise StageFailure(f"synthesis did not return a completed scoped result: {output}")
@@ -947,31 +953,51 @@ class Experiment:
         return 0 if sources is None else self._evaluate(self._freeze_dataset(*sources))
 
     def _evaluate(self, dataset: Path) -> int:
+        population = self._warm(dataset)
+        if population is not None:
+            self._select_scope(select_population(population))
+        if self.args.stop_after in ('dataset', 'warm'):
+            return 0
+        return self.synthesize(dataset)
+
+    def _warm(self, dataset: Path) -> dict | None:
         args = self.args
         self.record["dataset"] = str(dataset)
         if self.owner is not None:
             self._bind_pair(dataset)
         self.record["replay_socket"] = str(args.replay_socket) if args.replay_socket else None
         self.persist()
-        if args.stop_after == "dataset":
-            return 0
-        if not args.resume:
-            self.stage("warm", _cli("evaluate_main", "--dataset", dataset, "--warm",
-                                    "--workers", args.execution_workers, "--cache-dir", self.root / "cache"))
-            output = self.log / "warm.json"
-            result = _read_json(output)
-            if (result.get("status") not in ("not_rejected", "reject_same_crash", "unavailable")
-                    or result.get("verified") is not False or result.get("predicate") is not None):
-                raise StageFailure(f"warm did not return a completed neutral evaluation: {output}")
-            self.record["warm_result"] = str(output)
-            self.record["warm"] = {key: result[key] for key in (
-                "status", "predicate", "quality", "summary", "verified") if key in result}
-            self.persist()
-            if args.stop_after == "warm":
-                return 0
-        if self.owner is not None and self.owner.pinned_socket is not None:
-            self.owner._owned_endpoint()
-        return self.synthesize(dataset)
+        if args.stop_after == 'dataset' or args.resume:
+            return None
+        command = _cli('evaluate_main', '--dataset', dataset, '--warm',
+                       '--workers', args.execution_workers, '--cache-dir', self.root / 'cache')
+        if args.warm_timeout:
+            command.extend(('--timeout', str(args.warm_timeout)))
+        self.stage('warm', command)
+        output = self.log / 'warm.json'
+        result = _read_json(output)
+        if (result.get('status') not in ('not_rejected', 'reject_same_crash', 'unavailable')
+                or result.get('verified') is not False or result.get('predicate') is not None
+                or not isinstance(result.get('dataset_id'), str)
+                or result['dataset_id'] != self.record.get('dataset_id', result['dataset_id'])):
+            raise StageFailure(f'warm did not return a completed neutral evaluation: {output}')
+        population = warm_population(result)
+        self.record['dataset_id'] = result['dataset_id']
+        self.record['warm_result'] = str(output)
+        self.record['warm'] = {key: result[key] for key in (
+            'status', 'predicate', 'quality', 'summary', 'verified', 'warm_budget') if key in result}
+        self.persist()
+        return population
+
+    def _select_scope(self, selection: dict) -> None:
+        self.record['synthesis_scope'] = scope_summary(selection)
+        if selection['excluded']:
+            from .dataset import sha256
+            from .evaluation import _atomic
+            path = self.root / 'warm-scope.json'
+            _atomic(path, {'dataset_id': self.record['dataset_id'], 'selection': selection})
+            self.record['warm_scope_sha256'] = sha256(path)
+        self.persist()
 
     def shutdown(self):
         """Only the producer launched by this invocation is ours to shut down."""
@@ -1014,6 +1040,7 @@ class Experiment:
 
 def _execute(args, root, record, *, held_fds=()) -> int:
     experiment = arm = None
+    warmed = []
     code = 1
     try:
         with ExitStack() as lifetime:
@@ -1036,9 +1063,22 @@ def _execute(args, root, record, *, held_fds=()) -> int:
             try:
                 if arms:
                     sources = experiment.prepare()
+                    # Independent warm deadlines can miss different cases. Freeze
+                    # their intersection before either search consumes evidence.
+                    populations = []
                     for reservation in arms:
                         arm = experiment._begin_arm(*reservation)
-                        code = arm._evaluate(arm._freeze_dataset(*sources))
+                        dataset = arm._freeze_dataset(*sources)
+                        populations.append(arm._warm(dataset))
+                        warmed.append((arm, dataset))
+                        arm = None
+                    selection = select_population(*populations)
+                    record['synthesis_scope'] = scope_summary(selection)
+                    experiment.persist()
+                    for arm, _ in warmed:
+                        arm._select_scope(selection)
+                    for arm, dataset in warmed:
+                        code = arm.synthesize(dataset)
                         arm._end_attempt("finished", code)
                         arm = None
                 else:
@@ -1067,6 +1107,9 @@ def _execute(args, root, record, *, held_fds=()) -> int:
         record.update(status="interrupted", error="interrupted")
     if arm is not None:
         arm._end_attempt(record["status"], code, record.get("error"))
+    for pending, _ in warmed:
+        if pending.record['status'] == 'running':
+            pending._end_attempt('skipped', code, 'pair stopped before synthesis')
     if experiment is not None:
         verification = record.get("verification")
         if isinstance(verification, dict) and verification.get("status") == "failed":

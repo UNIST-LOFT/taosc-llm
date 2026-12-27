@@ -33,13 +33,16 @@ ROW_FIELDS = (
     "binradar_verification", "selection", "patch_format", "patch_location", "patch_destination",
     "artifact_kind", "artifact_path", "artifact_sha256", "verification_status", "final_observed",
     "evaluation_source", "collection_status", "collection_error",
+    "warm_timed_out", "warm_unstarted_cases", "synthesis_scope_id",
+    "synthesis_total_cases", "synthesis_selected_cases", "warm_excluded_normal",
+    "warm_excluded_target_crash", "warm_excluded_other_crash", "warm_excluded_unknown",
 )
 COLUMNS = ROW_FIELDS + METRIC_FIELDS
 _COMPACT_COLUMNS = (
     "subject", "mode", "observation_fallback", "observation_analysis_status",
     "predicate", "final_admission", "target_status", "candidate_known", "candidate_normal",
     "system_candidate_target_crashes", "function_candidate_target_crashes",
-    "branch_comparable", "branch_regressions",
+    "branch_comparable", "branch_regressions", "synthesis_total_cases", "synthesis_selected_cases",
 )
 _MODES = ("llm", "manual", "no-llm", "single")
 _PAYLOAD = re.compile(r"payloads/([0-9a-f]{64})\.([A-Za-z0-9][A-Za-z0-9._-]{0,31})")
@@ -154,7 +157,7 @@ def _path(value: object, base: Path) -> Path:
 def _compact(record: dict) -> dict:
     """Discard repeated round evaluations before opening the selected report."""
     keys = ("engine", "mode", "status", "exit_code", "error", "predicate", "termination",
-            "descriptor", "patch_format", "family",
+            "descriptor", "patch_format", "family", "synthesis_scope",
             "selected_round", "quality", "publication_status", "verified", "checkpoint",
             "binradar_verification", "result_record", "result_directory", "synthesis_result")
     result = {key: record[key] for key in keys if key in record}
@@ -251,6 +254,18 @@ def _mode(record: dict) -> str:
 
 
 def _apply_metadata(row: dict, summary: dict) -> None:
+    warm = summary.get('warm')
+    if isinstance(warm, dict) and isinstance(warm.get('warm_budget'), dict):
+        budget = warm['warm_budget']
+        row['warm_timed_out'] = budget.get('timed_out')
+        row['warm_unstarted_cases'] = budget.get('unstarted_cases')
+    scope = summary.get('synthesis_scope')
+    if isinstance(scope, dict):
+        for key in ('scope_id', 'total_cases', 'selected_cases'):
+            row['synthesis_' + key] = scope.get(key)
+        excluded = scope.get('excluded_by_outcome', {})
+        for label in ('normal', 'target_crash', 'other_crash', 'unknown'):
+            row['warm_excluded_' + label] = excluded.get(label)
     checkpoint = summary.get("checkpoint")
     if isinstance(checkpoint, dict):
         if isinstance(checkpoint.get("predicate"), str):

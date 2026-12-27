@@ -11,6 +11,7 @@ from ._report import encode_report
 from .collection_metrics import candidate_admission
 from .dataset import PreparedDataset, _case_rows
 from .family import parse_candidate
+from .warm import scope_fields
 
 
 def _candidate_record(dataset, predicate, evaluation):
@@ -19,8 +20,10 @@ def _candidate_record(dataset, predicate, evaluation):
     stack_size = str(dataset.execution_environment().get('BRCACHE_STACK_SIZE', '0'))
     if parsed.required_stack_bytes > int(stack_size):
         raise ValueError('candidate stack cell exceeds prepared stack-size')
+    scope = scope_fields(dataset)
     if (not isinstance(evaluation, dict)
             or evaluation.get('dataset_id') != dataset.dataset_id
+            or evaluation.get('synthesis_scope') != scope.get('synthesis_scope')
             or evaluation.get('observation') != dataset.observation_binding()
             or evaluation.get('descriptor') != parsed.descriptor
             or parse_candidate(dataset.patch_format, evaluation.get('predicate')).descriptor != parsed.descriptor):
@@ -38,7 +41,7 @@ def _candidate_record(dataset, predicate, evaluation):
         raise ValueError('publication requires a full candidate evaluation including original POC')
     name = dataset.binary + '.brcached'
     return {
-        'schema_version': 3,
+        'schema_version': 3, **scope,
         'observation': dataset.observation_binding(),
         'runtime_sidecar': dict(dataset.manifest['artifacts'][name + '.brobs.json']),
         'observation_plan': (dict(dataset.manifest['artifacts']['observation-plan.json'])

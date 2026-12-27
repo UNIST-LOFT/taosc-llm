@@ -133,6 +133,26 @@ def test_timed_out_neutral_capture_preserves_original_and_unavailable_reason(tmp
     assert dataset.case('system:861') == before
 
 
+def test_timeout_is_bounded_per_exact_descriptor_in_one_tool_session(tmp_path, monkeypatch):
+    dataset = prepared(tmp_path / 'dataset', matches=(4,), captured=False)
+    calls = []
+    def timeout(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        raise ExecutionUnavailable('timeout')
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    session = evaluation._EvaluationSession()
+    try:
+        for predicate in ('rax > 1', 'rax > 1', 'rax > 2'):
+            with session.validation(dataset) as view:
+                row, = evaluation.evaluate_dataset(view, predicate, cache_dir=tmp_path / 'cache')['cases']
+                assert row['reason'] == 'timeout' and row['status'] == 'unavailable'
+        assert len(calls) == len(set(calls)) == 3 and calls.count('p0') == 1
+    finally:
+        session.close()
+    evaluation.warm_dataset(dataset, cache_dir=tmp_path / 'cache')
+    assert calls.count('p0') == 2  # No durable timeout verdict.
+
+
 def test_absent_prepared_case_is_frozen_poc_not_manifest_mutation(tmp_path, monkeypatch):
     dataset = prepared(tmp_path / 'dataset')
     before = (dataset.root / 'manifest.json').read_bytes(), (dataset.root / 'cases.jsonl').read_bytes()
@@ -150,6 +170,60 @@ def test_absent_prepared_case_is_frozen_poc_not_manifest_mutation(tmp_path, monk
                                             cache_dir=tmp_path / 'cache')
     assert [row['case_id'] for row in candidate['cases']] == [case['id']]
     assert before == ((dataset.root / 'manifest.json').read_bytes(), (dataset.root / 'cases.jsonl').read_bytes())
+
+
+def test_run_scope_keeps_synthetic_poc_and_mutations_without_rewriting_inputs(tmp_path, monkeypatch):
+    import hashlib
+    from taosc_llm import warm
+    from taosc_llm.context import prepare_context
+    from taosc_llm.publication import publish_candidate
+    from test_context_tools import query
+
+    root = tmp_path / 'dataset'
+    original = make_dataset(root, count=1, concrete_run=None)
+    manifest = copy.deepcopy(original.manifest)
+    (root / 'workdir/poc').write_bytes(b'held poc')
+    manifest['artifacts']['poc'] = {'path': 'workdir/poc', 'sha256': sha256(root / 'workdir/poc')}
+    (root / 'other').write_bytes(b'other input')
+    rows = original.cases() + [{'id': 'system:17', 'domain': 'system', 'capture': None,
+            'source': {}, 'input_path': 'other', 'input_sha256': sha256(root / 'other'),
+            'observation': {'exit': 'ok', 'concrete-oracle': 'qasan-main-v2'}}]
+    (root / 'cases.jsonl').write_bytes(b''.join(canonical(row) + b'\n' for row in rows))
+    manifest['cases']['sha256'] = sha256(root / 'cases.jsonl')
+    manifest.pop('dataset_id')
+    manifest['dataset_id'] = hashlib.sha256(canonical(manifest)).hexdigest()
+    (root / 'manifest.json').write_bytes(canonical(manifest))
+    original = load_dataset(root)
+    monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
+    result = evaluation.warm_dataset(original, timeout=1e-30, cache_dir=tmp_path / 'cache')
+    selected = warm.select_population(warm.warm_population(result))
+    assert selected['system_ids'] == ['system:18'] and selected['excluded'] == {'system:17': 'normal'}
+    scope = tmp_path / 'selection.json'
+    scope.write_bytes(canonical({'dataset_id': original.dataset_id, 'selection': selected}))
+    digest = sha256(scope)
+    view = warm.scoped_dataset(root, str(scope), digest)
+    assert poc.poc_case(view)['id'] == 'system:18'
+    assert [row['id'] for row in view.cases()] == ['function:0']
+    with pytest.raises(ValueError, match='unknown dataset case: system:17'):
+        view.case('system:17')
+    ctx = prepare_context(view, run_dir=tmp_path / 'context')
+    assert query(ctx, 'get_case', case_id='system:17')['error']['code'] == 'out_of_scope'
+    result = evaluation.evaluate_dataset(view, 'rax > 0', execute=False, cache_dir=tmp_path / 'cache')
+    assert [row['case_id'] for row in result['cases']] == ['function:0', 'system:18']
+    assert result['synthesis_scope']['system_total'] == 2
+    with pytest.raises(ValueError, match='identity mismatch'):
+        publish_candidate(original, 'rax > 0', evaluation=result)
+    assert load_dataset(root).cases() == rows
+    selected['excluded']['system:18'] = 'unknown'
+    selected['system_ids'].clear()
+    scope.write_bytes(canonical({'dataset_id': original.dataset_id, 'selection': selected}))
+    with pytest.raises(ValueError, match='digest mismatch'):
+        warm.scoped_dataset(root, str(scope), digest)
+    with pytest.raises(ValueError, match='PoC'):
+        warm.scoped_dataset(root, str(scope), sha256(scope))
+    (root / 'other').write_bytes(b'changed')
+    with pytest.raises(ValueError, match='hash mismatch'):
+        view.verify_artifacts(strict_verify=True)
 
 
 def test_missing_original_is_collected_once_and_runtime_bound(tmp_path, monkeypatch):

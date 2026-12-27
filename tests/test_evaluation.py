@@ -604,6 +604,17 @@ def test_absolute_capture_descriptor_must_match_dataset_family(dataset, tmp_path
     assert result['cases'][0]['reason'] == 'capture-descriptor-family-mismatch'
 
 
+@pytest.mark.parametrize('args', [
+    ['--warm', '--timeout', '0'], ['--warm', '--timeout', 'inf'], ['--warm', '--timeout', '-1'],
+    ['--warm', '--timeout', 'nan'], ['--verify', '--timeout', '2'], ['--predicate', '0', '--timeout', '2'],
+])
+def test_evaluator_timeout_is_for_positive_warm_budgets_only(tmp_path, args):
+    from taosc_llm.cli import evaluate_main
+    with pytest.raises(SystemExit) as exc:
+        evaluate_main(['--dataset', str(tmp_path), *args])
+    assert exc.value.code == 2
+
+
 def test_warm_is_explicit_neutral_descriptor(dataset, tmp_path, monkeypatch):
     dataset.patch_format = 'ERM CWE-805'
     calls = []
@@ -616,6 +627,76 @@ def test_warm_is_explicit_neutral_descriptor(dataset, tmp_path, monkeypatch):
     assert calls == ['p0']
     assert result['predicate'] is None
     assert result['verified'] is False
+
+
+@pytest.mark.parametrize('workers', [1, 2])
+def test_warm_prioritizes_poc_then_controls_and_drains_only_active_jobs(
+        dataset, tmp_path, monkeypatch, workers):
+    from types import SimpleNamespace
+    from taosc_llm import poc
+
+    original = dataset.rows[0]
+    target = {'outcome': 'crash', 'oracle': 'qasan-main-v2', 'fault_valid': True, 'fault_addr': 33}
+    dataset.rows = [{**original, 'id': f'system:{i}', 'observation': observation}
+                    for i, observation in enumerate((target, target, {**target, 'fault_addr': 42},
+                                                      {'exit': 'ok', 'concrete-oracle': 'qasan-main-v2'}))]
+    monkeypatch.setattr(poc, 'poc_case', lambda ds: ds.rows[1])
+    now = [0.0]
+    monkeypatch.setattr(evaluation, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    calls = []
+    barrier = threading.Barrier(workers)
+
+    def run(ds, case, descriptor, directory):
+        calls.append(case['id'])
+        barrier.wait(timeout=3)
+        if len(calls) >= 2:
+            now[0] = 11.0
+        return capture(ds, normal=case['id'] == 'system:3', values=(int(case['id'][-1]),))
+
+    monkeypatch.setattr(evaluation, 'execute_capture', run)
+    cache = tmp_path / 'cache'
+    result = evaluation.warm_dataset(dataset, cache_dir=cache, workers=workers, timeout=10)
+    assert sorted(calls) == ['system:1', 'system:3']
+    if workers == 1:
+        assert calls[0] == 'system:1'
+    assert [item['case_id'] for item in result['cases']] == [row['id'] for row in dataset.rows]
+    budget = result['warm_budget']
+    assert budget['timed_out'] and budget['unstarted_cases'] == budget['completed_cases'] == 2
+    assert budget['unstarted_by_outcome'] == {'target_crash': 1, 'other_crash': 1}
+    assert budget['elapsed_seconds'] == 11 and budget['timeout_seconds'] == 10
+    for row in result['cases'][::2]:
+        assert row['source'] == row['status'] == 'unavailable' and row['reason'] == 'warm-timeout'
+        assert row['capture'] is row['branches'] is row['outcome'] is None
+        for role in ('candidate', 'neutral_baseline'):
+            projected = row['report'][role]
+            assert projected['outcome'] == 'unknown' and projected['reason'] == 'warm-timeout'
+            assert projected['capture'] == {'status': 'unavailable', 'total_hits': None}
+    records = [json.loads(path.read_text()) for path in cache.glob('evaluation-v3/*/*.json')]
+    assert sorted(rec['identity']['case'] for rec in records) == sorted(calls)
+    # A new invocation can still warm omitted cases. Drained executions persisted.
+    second = evaluation.warm_dataset(dataset, cache_dir=cache, workers=workers)
+    assert not second['warm_budget']['timed_out']
+    assert sorted(calls[2:]) == ['system:0', 'system:2']
+
+
+def test_warm_expiring_during_cache_lookup_does_not_launch(dataset, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    now = [0.0]
+    monkeypatch.setattr(evaluation, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    def miss(*args):
+        now[0] = 1.0
+    monkeypatch.setattr(evaluation, '_cache_record', miss)
+    monkeypatch.setattr(evaluation, 'execute_capture', lambda *_: pytest.fail('late launch'))
+    cache = tmp_path / 'cache'
+    result = evaluation.warm_dataset(dataset, cache_dir=cache, timeout=1)
+    assert result['status'] == 'unavailable' and result['cases'][0]['reason'] == 'warm-timeout'
+    assert not list(cache.rglob('*.json'))
+
+
+@pytest.mark.parametrize('timeout', [0, -1, True, float('inf'), float('nan')])
+def test_warm_rejects_invalid_budget_before_execution(dataset, timeout, tmp_path):
+    with pytest.raises(ValueError, match='positive finite'):
+        evaluation.warm_dataset(dataset, cache_dir=tmp_path / 'cache', timeout=timeout)
 
 
 def test_compressed_normal_representative_requires_entire_ordered_vector(dataset, tmp_path):
@@ -1002,6 +1083,89 @@ def test_timeout_memo_requires_exact_fresh_execution_identity(dataset, tmp_path,
     assert result['cases'][0]['status'] == 'unavailable'
     assert result['cases'][0]['reason'] == 'timeout'
     assert not result['cases'][0].get('timeout_memoized')
+
+
+def _limited_capture(ds, descriptor, *, rle):
+    result = capture(ds, descriptor=descriptor, branches=(int(descriptor != 'p0'),), normal=True)
+    Path(result['path']).unlink()
+    result.update(complete=False, reason='cached snapshot capture truncated')
+    if rle:
+        runs = [[0, 56_417_565]] if descriptor == 'p0' else [[0, 56_417_564], [1, 1]]
+        result.update(branches=None, branches_rle=runs, total_hits=56_417_565)
+    return result
+
+
+@pytest.mark.parametrize('rle', [False, True])
+def test_truncated_own_cache_is_diagnostic_only_for_each_descriptor(dataset, tmp_path, monkeypatch, rle):
+    calls = []
+    def run(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        return _limited_capture(ds, descriptor, rle=rle)
+    monkeypatch.setattr(evaluation, 'execute_capture', run)
+    cache = tmp_path / 'cache'
+    evaluation.warm_dataset(dataset, cache_dir=cache)
+    warm = evaluation.warm_dataset(dataset, cache_dir=cache)
+    assert warm['cases'][0]['source'] == 'cache' and calls == ['p0']
+    first = evaluation.evaluate_dataset(dataset, 'rax > 1', cache_dir=cache)['cases'][0]
+    assert first['source'] == 'executed' and len(calls) == 2
+    for execute in (False, True):
+        result = evaluation.evaluate_dataset(dataset, 'rax > 1', execute=execute, cache_dir=cache)
+        row, = result['cases']
+        assert row['report']['activation']['status'] == 'unknown'
+        assert row['report']['neutral_baseline']['compatible_control'] is False
+        for record in (row, row['neutral_baseline']):
+            assert record['status'] == 'unavailable' and record['source'] == 'cache'
+            assert record['reason'] == 'capture-truncated' and record.get('reuse') is None
+            assert record['capture']['complete'] is False and record['offline_reference'] is None
+            assert record['outcome']['outcome'] == 'normal'
+            if rle:
+                assert record['branches'] is None and record['capture']['total_hits'] == 56_417_565
+        assert row['report']['candidate']['capture']['status'] == 'incomplete'
+        assert not result['verified'] and len(calls) == 2
+    other = evaluation.evaluate_dataset(dataset, 'rax > 2', cache_dir=cache)['cases'][0]
+    assert other['source'] == 'executed' and len(set(calls)) == len(calls) == 3
+    assert not list(cache.rglob('*.representatives.json'))
+
+
+@pytest.mark.parametrize('damage', ['digest', 'identity', 'runtime', 'timeout', 'plan', 'artifact',
+                                    'wrong-descriptor', 'missing-brch', 'stop', 'bad-run', 'fired', 'length'])
+def test_truncated_diagnostic_rejects_stale_or_invalid_evidence(dataset, tmp_path, monkeypatch, damage):
+    calls = []
+    def run(ds, case, descriptor, directory):
+        calls.append(descriptor)
+        return _limited_capture(ds, descriptor, rle=True)
+    monkeypatch.setattr(evaluation, 'execute_capture', run)
+    cache = tmp_path / 'cache'
+    evaluation.warm_dataset(dataset, cache_dir=cache)
+    path, = cache.glob('evaluation-v3/*/*.json')
+    record = json.loads(path.read_text())
+    item = record['capture']
+    if damage == 'identity':
+        record['identity']['case'] = 'system:1'
+    elif damage == 'runtime':
+        monkeypatch.setattr(evaluation, 'execution_identity', lambda: {'qemu': 'replacement'})
+    elif damage == 'timeout':
+        item['outcome']['outcome'] = 'timeout'
+    elif damage == 'plan':
+        item['observation']['plan_sha256'] = '1' * 64
+    elif damage == 'artifact':
+        item['artifact_sha256'] = '1' * 64
+    elif damage == 'wrong-descriptor':
+        item['descriptor'] = 'p1'
+    elif damage == 'missing-brch':
+        item['reason'] = 'missing-brch'
+    elif damage == 'stop':
+        item['finding_stopped'] = True
+    elif damage == 'bad-run':
+        item['branches_rle'] = [[0, True], [0, item['total_hits'] - 1]]
+    elif damage == 'fired':
+        item['branches_rle'][0][0] = 1
+    elif damage == 'length':
+        item['total_hits'] += 1
+    record['capture_digest'] = 'f' * 64 if damage == 'digest' else evaluation._digest(item)
+    path.write_text(json.dumps(record))
+    row, = evaluation.warm_dataset(dataset, cache_dir=cache)['cases']
+    assert calls == ['p0', 'p0'] and row['source'] == 'executed'
 
 
 def test_timeout_prefix_cannot_represent_a_different_candidate(dataset, tmp_path, monkeypatch):

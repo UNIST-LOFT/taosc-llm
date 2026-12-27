@@ -40,8 +40,14 @@ def _poc_case(dataset):
     for case in cases:
         if case.get('input_sha256') == artifact['sha256']:
             return case
-    number = max((int(case['id'].split(':')[1]) for case in cases), default=-1) + 1
-    return {'id': f'system:{number}', 'domain': 'system',
+    scope = getattr(dataset, '_warm_scope', None)
+    if scope is not None:
+        # A removed high-numbered input must not renumber the frozen PoC.
+        identifier = scope.poc_case_id
+    else:
+        number = max((int(case['id'].split(':')[1]) for case in cases), default=-1) + 1
+        identifier = f'system:{number}'
+    return {'id': identifier, 'domain': 'system',
             'input_path': artifact['path'], 'input_sha256': artifact['sha256'],
             'source': {'kind': 'frozen-poc'}, 'observation': None, 'capture': None}
 

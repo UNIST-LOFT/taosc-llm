@@ -359,6 +359,7 @@ def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recip
     monkeypatch.setenv("LOFTIX_ARVO_PATH", "/arvo-packages")
     monkeypatch.setenv("BINRADAR_QASAN_QEMU", "/overlay/bin/afl-qemu-trace")
     monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "1" if gated else "0")
+    monkeypatch.setenv("TAOSC_LLM_WARM_TIMEOUT", "0" if gated else "7.25")
     if gated:
         monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOTS", "3")
         monkeypatch.setenv("BINRADAR_EXPERIMENT_LLM_SLOT_DIR", str(subject.parent / "slots"))
@@ -373,6 +374,7 @@ def test_post_patch_reuses_prepared_run_with_provider_only_static_analysis(recip
     assert args[args.index("--prepared-run") + 1] == "saved plan"
     assert not {"--observation-plan", "--plan-observations", "--concrete-run"}.intersection(args)
     assert ("--mount-namespace" in args) == gated
+    assert args[args.index('--warm-timeout') + 1] == ('0' if gated else '7.25')
     environment = json.loads(capture.with_suffix('.env.json').read_text())
     assert environment["GUIX_PACKAGE_PATH"].split(":")[:2] == ["/temporary-overlay", "/inherited-packages"]
     assert environment["BINRADAR_QASAN_QEMU"] == "/overlay/bin/afl-qemu-trace"

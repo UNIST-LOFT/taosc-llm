@@ -6,13 +6,14 @@ branch equivalence nor a normal process exit is a claim of repair verification.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -33,7 +34,8 @@ from binradar.native_exec import ExecutionUnavailable, sha256
 
 from ._report import EncodedReport, finalize_report
 from binradar.binradar_capture import read_capture_bytes
-from .dataset import PreparedDataset, _case_rows, _copy_json, load_dataset
+from .dataset import PreparedDataset, _case_rows, _copy_json, _finding_stopped, load_dataset
+from .warm import scope_fields
 from .execution import _Workspaces, _is_pie, _versioned_runtime, execute_capture, execution_identity
 from .family import parse_candidate
 
@@ -165,7 +167,6 @@ def _snapshots(dataset, capture):
 
 
 def _validated_snapshots(dataset, capture, metadata):
-    from .dataset import _finding_stopped
     _finding_stopped(capture)
     # Mutation captures use the resident tracer's separate, normalized oracle.
     # Never infer concrete PIE capability from a neutral or legacy observation.
@@ -520,6 +521,9 @@ class _RepresentativeIndex:
     def remember_record(self, path, capture):
         branches = capture.get('branches')
         size = 3072 + (8 * len(branches) if isinstance(branches, list) else 0) + len(str(capture.get('descriptor', '')))
+        runs = capture.get('branches_rle')
+        if isinstance(runs, list):
+            size += 128 * len(runs)
         self._put(path, _copy_json(capture), size)
 
     def remember_pool(self, path, pool):
@@ -629,14 +633,56 @@ class _ExecutionFailures:
                 self._keys.popitem(last=False)
 
 
-def _case_result(dataset, case, candidate, descriptor, execute, root, base_identity,
-                 metadata, producer, operation_check=None, execution_failures=None):
-    if operation_check is not None:
-        operation_check()
-    base = {'case_id': case['id'], 'domain': case['domain'], 'source': 'unavailable',
-            'status': 'unavailable', 'reason': 'capture-unavailable', 'branches': None,
+def _truncated_diagnostic(capture, descriptor, metadata, binding):
+    """Only a completed private execution with the native BRCH limit marker."""
+    outcome = capture.get('outcome')
+    if (capture.get('complete') is not False
+            or capture.get('reason') != 'cached snapshot capture truncated'
+            or capture.get('descriptor') != descriptor
+            or capture.get('artifact_sha256') != metadata.artifact_sha256
+            or capture.get('observation') != binding
+            or not isinstance(outcome, dict) or outcome.get('outcome') not in ('normal', 'crash')
+            or outcome.get('oracle') != CONCRETE_ORACLE):
+        return False
+    try:
+        _finding_stopped(capture)
+    except ValueError:
+        return False
+    # PATCH_RLE_FD is independent of the truncated state stream. Never
+    # expand long traces, admit a trap, or accept a firing neutral selector.
+    allowed = (0,) if descriptor == 'p0' else (0, 1)
+    branches = capture.get('branches')
+    if isinstance(branches, list):
+        return (bool(branches) and 'branches_rle' not in capture and 'total_hits' not in capture
+                and all(type(b) is int and b in allowed for b in branches))
+    runs, total = capture.get('branches_rle'), capture.get('total_hits')
+    if (branches is not None or not isinstance(runs, list) or type(total) is not int or total <= 0):
+        return False
+    remaining = total
+    for run in runs:
+        if (not isinstance(run, list) or len(run) != 2 or type(run[0]) is not int
+                or run[0] not in allowed or type(run[1]) is not int or not 0 < run[1] <= remaining):
+            return False
+        remaining -= run[1]
+    return remaining == 0
+
+
+def _unavailable(case, descriptor, reason='capture-unavailable'):
+    return {'case_id': case['id'], 'domain': case['domain'], 'source': 'unavailable',
+            'status': 'unavailable', 'reason': reason, 'branches': None,
             'descriptor': descriptor, 'offline_branches': None, 'first_divergence': None,
             'offline_reference': None}
+
+
+def _warm_gap(case):
+    return {**_unavailable(case, 'p0', 'warm-timeout'), 'capture': None, 'outcome': None}
+
+
+def _case_result(dataset, case, candidate, descriptor, execute, root, base_identity,
+                 metadata, producer, operation_check=None, execution_failures=None, *, warm_deadline=None):
+    if operation_check is not None:
+        operation_check()
+    base = _unavailable(case, descriptor)
     if candidate is not None and candidate.required_stack_bytes > metadata.stack_bytes:
         return {**base, 'reason': 'candidate-stack-unavailable'}
     concrete = case['domain'] == 'system'
@@ -661,6 +707,11 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
     with lock:
         if operation_check is not None:
             operation_check()
+        own = read_record(record_path, identity) if concrete else None
+        if own and own.get('complete') is False and _truncated_diagnostic(
+                own, descriptor, metadata, dataset.observation_binding()):
+            return {**base, 'source': 'cache', 'reason': 'capture-truncated',
+                    'branches': own.get('branches'), 'outcome': own['outcome'], 'capture': own}
         routes = None
         position = None
         deferred = False
@@ -683,7 +734,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 key = {**pool_identity, 'descriptor': representative}
                 path = root / (_digest(key) + '.json')
                 capture = read_record(path, key)
-                if capture is not None:
+                if capture is not None and capture.get('complete') is True:
                     yield capture, 'cache'
 
         def captures():
@@ -693,7 +744,6 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 if case.get('capture'):
                     yield case['capture'], 'offline'
                 return
-            own = read_record(record_path, identity)
             if own:
                 yield own, 'cache'
             # Only a matched v1 journal can reconstruct the opaque old context
@@ -718,7 +768,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             if descriptor != 'p0':
                 neutral_identity = {**pool_identity, 'descriptor': 'p0'}
                 neutral = read_record(root / (_digest(neutral_identity) + '.json'), neutral_identity)
-                if neutral:
+                if neutral and neutral.get('complete') is True:
                     yield neutral, 'cache'
             routes = index.get(pool_path) if index is not None else None
             if routes is None:
@@ -777,6 +827,8 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
         if execution_failures is not None and failure_key in execution_failures:
             return {**base, 'reason': 'timeout', 'ignored': True,
                     'timeout_memoized': True, 'branches': None, 'capture': None}
+        if warm_deadline is not None and time.monotonic() >= warm_deadline:
+            return _warm_gap(case)
         try:
             capture = execute_capture(dataset, case, descriptor, root / 'states')
             # Save actual executions even when BRCH is unavailable. Such entries
@@ -869,9 +921,38 @@ def _detach_capture(item, capture, owned):
             record['offline_reference'] = owned
 
 
+class _WarmBudget:
+    def __init__(self, timeout):
+        if timeout is not None and (type(timeout) not in (float, int)
+                                    or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError('warm timeout must be positive finite seconds')
+        self.started = time.monotonic()
+        self.timeout = timeout
+        self.deadline = None if timeout is None else self.started + timeout
+
+    @staticmethod
+    def order(cases, poc):
+        def priority(index):
+            case = cases[index]
+            if poc is not None and case['id'] == poc['id']:
+                return 0
+            original = case.get('observation') or {}
+            return 1 if original.get('exit') == 'ok' or original.get('outcome') == 'normal' else 2
+        return sorted(range(len(cases)), key=priority)
+
+    def summary(self, results, poc, functions):
+        skipped = Counter(row['report']['original_baseline']['outcome'] for row in results
+                          if row['reason'] == 'warm-timeout')
+        count = sum(skipped.values())
+        return {'timeout_seconds': self.timeout or 0.0, 'elapsed_seconds': time.monotonic() - self.started,
+                'timed_out': bool(count), 'completed_cases': len(results) - count,
+                'unstarted_cases': count, 'unstarted_by_outcome': dict(skipped),
+                'poc_case_id': poc['id'] if poc is not None else None, 'function_cases': functions}
+
+
 def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cache_dir,
               replay_socket=None, include_poc=True, operation_check=None,
-              execution_failures=None, journaled=False, _encoded=None):
+              execution_failures=None, journaled=False, _encoded=None, warm=None):
     """Evaluate one candidate inside the caller's active validation scope.
 
     ``replay_socket`` selects the trusted live host bridge for **function**
@@ -891,7 +972,8 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     # Public entry points hold a validation scope until all worker threads settle.
     from .poc import poc_case
     original_poc = poc_case(dataset) if include_poc else None
-    prepared = _case_rows(dataset)
+    prepared = _case_rows(dataset, 'system' if warm is not None else 'all')
+    deadline = warm.deadline if warm is not None else None
     if case_ids is None:
         cases = prepared
     else:
@@ -944,7 +1026,8 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         # Finish the p0 operation before taking the candidate lock. Equal keys
         # (warming/neutral candidates) must never recursively acquire flock.
         return _case_result(dataset, case, None, 'p0', execute, root,
-                            base_identity, metadata, producer, operation_check, execution_failures)
+                            base_identity, metadata, producer, operation_check, execution_failures,
+                            warm_deadline=deadline)
 
     def evaluate(case):
         if operation_check is not None:
@@ -964,25 +1047,36 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
                                          socket_path=replay_socket,
                                          operation_check=operation_check)
         live = {item['case_id']: item for item in replay_result['cases']}
+    # Schedule by priority only during warm-up. Each result retains its
+    # original index; an expired budget stops admission, never an active child.
+    order = range(len(cases)) if warm is None else warm.order(cases, original_poc)
+    results = [None] * len(cases)
     if workers == 1:
-        results = [evaluate(case) for case in cases]
+        for index in order:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            results[index] = evaluate(cases[index])
     else:
         session = getattr(dataset, '_evaluation_session', None)
         executor = (nullcontext(session.executor(workers)) if session is not None
                     else ThreadPoolExecutor(max_workers=workers))
         with executor as pool:
-            # A slow native case must not idle the other workers. Bound queued
-            # work, preserve input order and drain before the view expires.
             pending = {}
-            results = [None] * len(cases)
+            limit = workers if deadline is not None else 2 * workers
             position = 0
             try:
-                while pending or position < len(cases):
-                    while position < len(cases) and len(pending) < 2 * workers:
+                while pending or position < len(order):
+                    while position < len(order) and len(pending) < limit:
                         if operation_check is not None:
                             operation_check()
-                        pending[pool.submit(evaluate, cases[position])] = position
+                        if deadline is not None and time.monotonic() >= deadline:
+                            position = len(order)
+                            break
+                        index = order[position]
+                        pending[pool.submit(evaluate, cases[index])] = index
                         position += 1
+                    if not pending:
+                        break
                     if operation_check is not None:
                         operation_check()
                         done, _ = wait(pending, timeout=0.25, return_when=FIRST_COMPLETED)
@@ -997,7 +1091,10 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
                 raise
     from .evidence import _project_case, summarize_quality, summarize_reports
     checked_arrays = set()
-    for case, item in zip(cases, results):
+    for index, (case, item) in enumerate(zip(cases, results)):
+        if item is None and deadline is not None:
+            neutral = _warm_gap(case)
+            results[index] = item = {**neutral, 'neutral_baseline': neutral}
         if operation_check is not None:
             operation_check()
         from .cases import _original_case
@@ -1037,6 +1134,11 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
               'evaluation_mode': 'host' if execute else 'offline',
               'quality': summarize_quality(item['report'] for item in results),
               'report_summary': summarize_reports(item['report'] for item in results)}
+    if warm is not None:
+        result['warm_budget'] = warm.summary(results, original_poc, len(_case_rows(dataset, 'function')))
+        if not result['warm_budget']['completed_cases']:
+            result['status'] = 'unavailable'
+    result.update(scope_fields(dataset))
     if 'generation_exclusions' in dataset.manifest:
         result['generation_exclusions'] = dict(dataset.manifest['generation_exclusions'])
     if replay_result is not None:
@@ -1047,11 +1149,12 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
     if journaled:
         # The journal hashes the definitive report after capture relocation.
         return result
-    if _encoded is not None or (execute and getattr(dataset, '_inventory', None) is None):
+    save_result = warm is None and execute and getattr(dataset, '_inventory', None) is None
+    if _encoded is not None or save_result:
         encoded = finalize_report(result, _checked_arrays=checked_arrays)
         if _encoded is not None:
             _encoded(encoded)
-        if execute and getattr(dataset, '_inventory', None) is None:
+        if save_result:
             _atomic(root / (result['result_id'] + '.result.json'), encoded.data)
     else:
         data = EncodedReport.encode(result, _checked_arrays=checked_arrays).data
@@ -1083,11 +1186,12 @@ def evaluate_dataset(dataset, predicate: str, *, case_ids: list[str] | None = No
                          operation_check=operation_check, _encoded=_encoded)
 
 
-def warm_dataset(dataset, *, workers: int = 1, cache_dir: Path | None = None) -> dict:
-    """Collect neutral p0 concrete observations, including empty manifests."""
+def warm_dataset(dataset, *, workers: int = 1, cache_dir: Path | None = None,
+                 timeout: float | None = None) -> dict:
+    """Warm neutral p0, draining admitted executions after the optional soft cutoff."""
+    budget = _WarmBudget(timeout)
     if isinstance(dataset, (str, Path)):
         dataset = load_dataset(Path(dataset))
     with closing(_EvaluationSession()) as session, session.validation(dataset) as validated:
-        return _evaluate(validated, None, 'p0',
-                         case_ids=[c['id'] for c in _case_rows(validated, 'system')],
-                         workers=workers, execute=True, cache_dir=cache_dir)
+        return _evaluate(validated, None, 'p0', case_ids=None, workers=workers,
+                         execute=True, cache_dir=cache_dir, warm=budget)
