@@ -177,11 +177,12 @@ uv run --project utils/taosc-llm taosc-llm-run \
 Paired mode requires an authenticated selected ERM, `--prepared-run DIR` or a
 runtime-ready `--observation-plan FILE`, and explicit provider configuration.
 Provider/SDK and REA preflight apply before generation. One private cached
-runtime and resident producer serve both
-arms. Both arms freeze their own datasets and warm their own concrete caches
-before either search starts. The searches run no-LLM then LLM on the same
-system case IDs: omit cases left unstarted by either warm deadline, except the
-original PoC. All function cases remain in scope. Only the LLM arm prepares
+runtime and resident producer serve both arms. The coordinator warms neutral
+concrete cases **once**. Both arms read that cache and keep private candidate
+caches. Keep the coordinator directory with its arms. Both datasets freeze
+before either search starts. No-LLM then LLM use the same system case IDs:
+omit cases left unstarted at the shared cutoff, except the original PoC.
+All function cases remain in scope. Only the LLM arm prepares
 static views or receives provider options.
 The runner checks the live endpoint owner and retained inventory, and compares
 all frozen evidence except static views and dataset ID. Missing replay or a
@@ -347,7 +348,7 @@ uv run --project utils/taosc-llm taosc-llm-run \
 | `--prepared-run DIR` | Reuse a completed preparation; no new E9 build. Independent runs own separate resident producers and outputs. |
 | `--mount-namespace` | Off by default. Give the owned mutation producer a private Linux user/mount namespace and stable `/mnt` workdir; see below. |
 | `--generation-timeout` | Per-phase generation cap in seconds (`7200`; `0` disables). |
-| `--warm-timeout` | Soft neutral warm-up limit per arm (`7200` seconds; `0` unlimited). Loftix and ARVO synthesis recipes accept `TAOSC_LLM_WARM_TIMEOUT`. |
+| `--warm-timeout` | Soft neutral warm-up limit per run, shared in `paired` (`7200` seconds; `0` unlimited). Loftix and ARVO synthesis recipes accept `TAOSC_LLM_WARM_TIMEOUT`. |
 | `--stage-timeout` | Independent hard wall cap for planning/setup/dataset/warm/synthesis (`0` disabled). This can interrupt active workers. |
 | `--execution-workers` | Parallel concrete evaluation workers (`1..32`, default `4`). |
 | `--search-policy` | `balanced` (default) or `stratified-v2` (default when observation slots are enabled), plus `baseline`, `boundaries`, `refine`, `composed`, `adaptive`. |
@@ -357,6 +358,15 @@ uv run --project utils/taosc-llm taosc-llm-run \
 ---
 
 ### Warm-up and synthesis coverage
+
+With `--concrete-run` or a selected ERM, a fresh mutation producer and neutral
+warm-up run concurrently for `--stop-after warm` and synthesis. The runner
+prepares a temporary system-only dataset without REA, then waits for both
+warm-up and replay readiness before freezing the final dataset. `--ready-timeout`
+still covers readiness during warm-up. Reduce `--execution-workers` or campaign
+job counts if the extra CPU or memory load slows generation. When the runner
+also generates concrete cases, reuses a mutation run or has no resident,
+warm-up follows dataset preparation. Generation and dataset stops never warm.
 
 Warm-up prioritizes the frozen PoC, then normal controls, then other inputs.
 The report keeps dataset order. At the soft cutoff the runner stops launching
@@ -370,8 +380,17 @@ pins the included system IDs and exclusions. The runner passes its path and dige
 to synthesis and reuses them on no-LLM resume. Excluded cases do not drive search,
 tools, ranking or publication. Coverage applies only to the selected population;
 the dataset and independent FINAL verification are unchanged. A fresh run can
-warm the omitted cases. Full collector rows distinguish unstarted cases in this
-arm from the common exclusions in a pair.
+warm the omitted cases. `warm_dataset_id` identifies the input to `warm.json`,
+not necessarily the final `dataset_id`. The runner checks the concrete execution
+context, ordered inputs and PoC before applying early exclusions. Use
+`synthesis_scope.function_cases` for the final function count. A pair reports
+the same warm budget in both arm rows; do not add those counts together.
+
+System captures under `evaluation-v3/` are keyed by concrete execution context
+and case, not by mutation evidence or static analysis. Matching complete
+captures still require authenticated bytes and equal ordered branch vectors.
+Old dataset-keyed caches may need warming again. Candidate reports and search
+journals remain bound to their actual dataset.
 
 Standalone `taosc-llm-evaluate --dataset DATASET --warm [--timeout SECONDS]`
 accepts a positive finite soft budget and otherwise warms without a deadline.

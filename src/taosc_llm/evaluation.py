@@ -143,6 +143,39 @@ def _execution_context(dataset):
     return _memo(dataset, 'execution-context', None, read)
 
 
+def _concrete_digest(dataset, base):
+    """Only execution inputs belong in the system pool, not the search identity."""
+    from .execution import _worker_artifacts
+
+    def compute():
+        oracles = base['oracles'] or {}
+        return _digest({
+            'artifacts': dict(_worker_artifacts(dataset, False, base['environment'].get('TEST_CMD', ''))),
+            'oracles': {key: oracles.get(key) for key in ('concrete', 'concrete_reference')},
+            **{key: base[key] for key in ('observation', 'environment', 'family', 'patch',
+                                          'runtime', 'evaluator', 'timeout')},
+        })
+    return _memo(dataset, 'execution-digest', None, compute)
+
+
+def _concrete_cache(dataset, cache_base, base):
+    context = _concrete_digest(dataset, base)
+    root = cache_base / 'evaluation-v3' / context
+    # Paired runs expose only the coordinator's completed p0 cache. Never
+    # publish arm-local captures or routing hints into that read-only layer.
+    seed = cache_base / 'warm' / 'evaluation-v3' / context
+    return root, seed if seed.is_dir() else None
+
+
+def _warm_input_digest(context, cases):
+    """Bind admission (including skipped rows) to the ordered concrete inventory."""
+    from .dataset import canonical
+    digest = hashlib.sha256(context.encode())
+    for case in cases:
+        digest.update(canonical(case))
+    return digest.hexdigest()
+
+
 def _legacy_context(base, saved):
     """Use a matched journal's original fields to reproduce opaque v1 digests."""
     if (saved is None or base['evaluator'] != 1
@@ -679,7 +712,7 @@ def _warm_gap(case):
 
 
 def _case_result(dataset, case, candidate, descriptor, execute, root, base_identity,
-                 metadata, producer, operation_check=None, execution_failures=None, *, warm_deadline=None):
+                 metadata, producer, operation_check=None, execution_failures=None, *, warm_deadline=None, seed=None):
     if operation_check is not None:
         operation_check()
     base = _unavailable(case, descriptor)
@@ -689,10 +722,8 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
     session = getattr(dataset, '_evaluation_session', None)
     index = session.index if session is not None else None
     if concrete:
-        # Bind the complete host identity once, rather than serializing the
-        # artifact inventory and environment for every descriptor lookup.
-        context = _memo(dataset, 'execution-digest', None, lambda: _digest(base_identity))
-        pool_identity = {'context': context, 'input': case.get('input_sha256'), 'case': case['id'],
+        pool_identity = {'context': root.name, 'input': case.get('input_sha256'), 'case': case['id'],
+                         'input_path': case.get('input_path'),
                          'case_observation': case.get('observation'), 'source': case.get('source')}
         identity = {**pool_identity, 'descriptor': descriptor}
         record_path = root / (_digest(identity) + '.json')
@@ -704,10 +735,17 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
     lock = (_lock(root / (pool_key + '.lock'), operation_check=operation_check)
             if execute and concrete and session is None else nullcontext())
     read_record = index.record if index is not None else _cache_record
+
+    def lookup(path, key):
+        record = read_record(path, key)
+        if record is None and seed is not None and key['descriptor'] == 'p0':
+            return read_record(seed / path.name, key)
+        return record
+
     with lock:
         if operation_check is not None:
             operation_check()
-        own = read_record(record_path, identity) if concrete else None
+        own = lookup(record_path, identity) if concrete else None
         if own and own.get('complete') is False and _truncated_diagnostic(
                 own, descriptor, metadata, dataset.observation_binding()):
             return {**base, 'source': 'cache', 'reason': 'capture-truncated',
@@ -755,10 +793,12 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 old_context = _memo(dataset, 'legacy-execution-digest', None, legacy_digest)
                 if old_context is not None:
                     old_pool = {**pool_identity, 'context': old_context}
-                    old_path = root / (_digest(old_pool) + '.representatives.json')
+                    old_pool.pop('input_path')
+                    old_root = root.parent / _digest(dataset.dataset_id)
+                    old_path = old_root / (_digest(old_pool) + '.representatives.json')
                     for text in dict.fromkeys((descriptor, 'p0', *_pool_descriptors(old_path, old_pool))):
                         key = {**old_pool, 'descriptor': text}
-                        saved = read_record(root / (_digest(key) + '.json'), key)
+                        saved = read_record(old_root / (_digest(key) + '.json'), key)
                         if saved:
                             yield saved, 'cache'
             if case.get('capture'):
@@ -767,7 +807,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
                 yield capture, 'cache'
             if descriptor != 'p0':
                 neutral_identity = {**pool_identity, 'descriptor': 'p0'}
-                neutral = read_record(root / (_digest(neutral_identity) + '.json'), neutral_identity)
+                neutral = lookup(root / (_digest(neutral_identity) + '.json'), neutral_identity)
                 if neutral and neutral.get('complete') is True:
                     yield neutral, 'cache'
             routes = index.get(pool_path) if index is not None else None
@@ -822,7 +862,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             return base
         if operation_check is not None:
             operation_check()
-        failure_key = _digest({'identity': identity, 'case': case,
+        failure_key = _digest({'identity': identity, 'dataset': dataset.dataset_id, 'case': case,
                                'root': str(dataset.root), 'metadata': vars(metadata)})
         if execution_failures is not None and failure_key in execution_failures:
             return {**base, 'reason': 'timeout', 'ignored': True,
@@ -1009,12 +1049,14 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         live_cases = [case for case in live_cases if case['id'] in retained_ids]
     use_replay = replay_socket is not None and bool(live_cases)
     cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
-    root = cache_base / 'evaluation-v3' / _digest(dataset.dataset_id)
+    base_identity = _execution_context(dataset)
+    root, seed = _concrete_cache(dataset, cache_base, base_identity)
     if execute:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if getattr(dataset, '_inventory', None) is not None:
+    if getattr(dataset, '_evaluation_session', None) is not None:
         object.__setattr__(dataset, '_state_directory', root.resolve() / 'states')
-    base_identity = _execution_context(dataset)
+        if seed is not None:
+            object.__setattr__(dataset, '_warm_state_directory', seed.resolve() / 'states')
     if execution_failures is None:
         execution_failures = _memo(dataset, 'execution-failures', None, _ExecutionFailures)
     metadata = _capture_metadata(dataset)
@@ -1027,7 +1069,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         # (warming/neutral candidates) must never recursively acquire flock.
         return _case_result(dataset, case, None, 'p0', execute, root,
                             base_identity, metadata, producer, operation_check, execution_failures,
-                            warm_deadline=deadline)
+                            warm_deadline=deadline, seed=seed)
 
     def evaluate(case):
         if operation_check is not None:
@@ -1036,7 +1078,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
         item = (dict(live[case['id']]) if case['id'] in live else
                 neutral.copy() if descriptor == 'p0' else
                 _case_result(dataset, case, candidate, descriptor, execute, root,
-                             base_identity, metadata, producer, operation_check, execution_failures))
+                             base_identity, metadata, producer, operation_check, execution_failures, seed=seed))
         item['neutral_baseline'] = neutral
         return item
     live = {}
@@ -1135,6 +1177,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
               'quality': summarize_quality(item['report'] for item in results),
               'report_summary': summarize_reports(item['report'] for item in results)}
     if warm is not None:
+        result['warm_input_sha256'] = _warm_input_digest(root.name, prepared)
         result['warm_budget'] = warm.summary(results, original_poc, len(_case_rows(dataset, 'function')))
         if not result['warm_budget']['completed_cases']:
             result['status'] = 'unavailable'

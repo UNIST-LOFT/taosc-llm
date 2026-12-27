@@ -597,7 +597,8 @@ class _ValidatedDataset(PreparedDataset):
             absolute = path.is_absolute()
             if not absolute:
                 path = self._path(record["path"])
-            owned = (absolute and brch and path.parent == getattr(self, '_state_directory', None)
+            owned = (absolute and brch and path.parent in (getattr(self, '_state_directory', None),
+                                                           getattr(self, '_warm_state_directory', None))
                      and path.name in (record['sha256'] + '.brch', record['sha256'] + '.brch.zlib'))
             if owned:
                 cached = self._evaluation_session.index.get(('brch', key))

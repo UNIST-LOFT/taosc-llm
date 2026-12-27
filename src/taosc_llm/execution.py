@@ -47,8 +47,8 @@ def _copy_artifact(source: Path, destination: Path, *, preserve_mode=True) -> No
         shutil.copystat(source, destination)
 
 
-def _worker_files(dataset, original: bool, test_cmd: str):
-    """Keep auxiliary resources, but not host build inputs or provenance."""
+def _worker_artifacts(dataset, original: bool, test_cmd: str):
+    """The concrete cache and worker must agree on all guest-visible files."""
     cached = dataset.binary + '.brcached'
     host_only = {cached + '.json', 'brobs_plan.inc', 'br-observation.h', 'predicates',
                  'patch-location', 'patch-destination', 'patch-format', 'stack-size',
@@ -56,12 +56,20 @@ def _worker_files(dataset, original: bool, test_cmd: str):
     if original:
         host_only.update((cached, cached + '.brobs.json', cached + '.e9map.json',
                           'observation-plan.json'))
-    files = []
-    directories = set()
-    root = dataset.workdir
     for name, record in dataset.manifest['artifacts'].items():
         if name in host_only and name not in test_cmd:
             continue
+        # Probe and mutation metadata live under sources/, not the guest cwd.
+        if 'path' not in record or record['path'].startswith('workdir/'):
+            yield name, record
+
+
+def _worker_files(dataset, original: bool, test_cmd: str):
+    cached = dataset.binary + '.brcached'
+    files = []
+    directories = set()
+    root = dataset.workdir
+    for name, record in _worker_artifacts(dataset, original, test_cmd):
         source = dataset.artifact(name)
         if name in (cached, dataset.binary + '.orig') and source != root / name:
             raise ExecutionUnavailable('copied-artifact-mismatch')

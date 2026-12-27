@@ -142,7 +142,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--concrete-timeout", type=_seconds, default=0.0,
                         help="optional concrete wall cap from launch, including PROBE and minimizer drain; default 0")
     parser.add_argument("--warm-timeout", type=_seconds, default=7200.0,
-                        help="soft neutral warm-up budget per arm in seconds (default 7200; 0: unlimited)")
+                        help="soft neutral warm-up seconds, shared by paired arms (default 7200; 0: unlimited)")
     parser.add_argument("--stage-timeout", type=_seconds, default=0.0,
                         help="optional planning/setup/dataset/warm/synthesis wall cap; default 0, independent of generation")
     parser.add_argument("--graceful-timeout", type=_positive_seconds, default=10.0)

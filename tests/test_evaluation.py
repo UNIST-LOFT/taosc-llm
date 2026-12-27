@@ -832,16 +832,18 @@ def test_parallel_equivalent_descriptors_share_real_representative(dataset, tmp_
     assert all(result['cases'][0]['capture']['descriptor'] == executions[0] for result in results)
 
 
-@pytest.mark.parametrize('change', ['dataset', 'input', 'case', 'source', 'observation',
+@pytest.mark.parametrize('change', ['patch', 'input', 'case', 'source', 'observation', 'input_path',
                                     'environment', 'oracle', 'runtime', 'evaluator'])
-def test_representative_pool_retains_every_non_descriptor_identity(dataset, tmp_path, monkeypatch, change):
+def test_representative_pool_retains_concrete_execution_identity(dataset, tmp_path, monkeypatch, change):
     expressions, candidates, values = representative_scenario(dataset, False)
     monkeypatch.setattr(evaluation, 'execute_capture', lambda ds, case, descriptor, directory:
                         capture(ds, values=values, branches=(1, 0, 1), descriptor=descriptor, normal=True))
     cache = tmp_path / 'cache'
     assert evaluation.evaluate_dataset(dataset, expressions[0], cache_dir=cache)['status'] == 'not_rejected'
-    if change == 'dataset':
-        dataset.dataset_id = 'other-dataset'
+    if change == 'patch':
+        dataset.manifest['patch']['destination'] = '0x30'
+    elif change == 'input_path':
+        dataset.rows[0]['input_path'] = 'input.pdf'
     elif change == 'input':
         dataset.rows[0]['input_sha256'] = 'f' * 64
     elif change == 'case':
@@ -873,7 +875,7 @@ def test_damaged_durable_representative_never_becomes_success(dataset, tmp_path,
     cache = tmp_path / 'cache'
     first = evaluation.evaluate_dataset(dataset, expressions[0], cache_dir=cache)
     saved = first['cases'][0]['capture']
-    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    root, = (cache / 'evaluation-v3').iterdir()
     index_path = next(root.glob('*.representatives.json'))
     index = json.loads(index_path.read_text())
     identity = {**index['identity'], 'descriptor': candidates[0].descriptor}
@@ -942,7 +944,7 @@ def test_unusable_real_execution_is_not_published_as_representative(dataset, tmp
     assert second['status'] == 'not_rejected'
     assert second['cases'][0]['status'] == 'unavailable'
     assert second['cases'][0]['branches'] is None
-    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    root, = (cache / 'evaluation-v3').iterdir()
     assert not list(root.glob('*.representatives.json'))
 
 
@@ -964,7 +966,7 @@ def test_operation_stop_propagates_and_prevents_remaining_concrete_cases(dataset
     with pytest.raises(SearchStopped, match='cancelled'):
         evaluation.evaluate_dataset(dataset, '1', workers=1, cache_dir=cache, operation_check=check)
     assert executions == [('system:0', 'p0')]
-    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    root, = (cache / 'evaluation-v3').iterdir()
     assert not list(root.glob('*.result.json'))
 
 
@@ -1191,7 +1193,7 @@ def test_timeout_prefix_cannot_represent_a_different_candidate(dataset, tmp_path
         assert row['branches'] is None
         assert row.get('capture') is None
         assert row['offline_reference'] is None
-    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    root, = (cache / 'evaluation-v3').iterdir()
     assert not list(root.glob('*.representatives.json'))
 
 
@@ -1207,7 +1209,7 @@ def test_timeout_failure_memory_does_not_survive_a_new_host_operation(dataset, t
     assert len(calls) == 4
     assert first['cases'][0]['status'] == second['cases'][0]['status'] == 'unavailable'
     assert not second['cases'][0].get('timeout_memoized')
-    root = cache / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
+    root, = (cache / 'evaluation-v3').iterdir()
     assert not list(root.glob('*.representatives.json'))
 
 

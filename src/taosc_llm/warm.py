@@ -65,15 +65,36 @@ def warm_population(result: dict) -> dict:
     return {'system_ids': ids, 'poc_case_id': poc, 'function_cases': functions, 'excluded': skipped}
 
 
-def select_population(first: dict, second: dict | None = None) -> dict:
-    """Use the intersection of admitted system cases, in original order."""
-    excluded = first['excluded'].copy()
-    if second is not None:
-        if any(first[k] != second[k] for k in ('system_ids', 'poc_case_id', 'function_cases')):
-            raise ValueError('paired warm case inventories disagree')
-        excluded.update(second['excluded'])
-    return {**first, 'system_ids': [key for key in first['system_ids'] if key not in excluded],
-            'excluded': excluded, 'reason': 'warm-timeout', 'schema_version': 1}
+def _inventory(view):
+    from .dataset import _case_rows
+    from .poc import poc_case
+
+    poc = poc_case(view)
+    poc_id = poc['id'] if poc is not None else None
+    system = [case['id'] for case in _case_rows(view, 'system')]
+    if poc_id is not None and poc_id not in system:
+        system.append(poc_id)
+    return system, poc_id, len(_case_rows(view, 'function'))
+
+
+def bind_population(dataset, population: dict, warm_input_sha256: str) -> dict:
+    """Only mutation rows and analysis may differ after a concrete-only warm."""
+    from .dataset import _case_rows
+    from .evaluation import _concrete_digest, _execution_context, _warm_input_digest
+
+    with dataset.read_validation() as view:
+        system, poc_id, functions = _inventory(view)
+        context = _concrete_digest(view, _execution_context(view))
+        if (system != population['system_ids'] or poc_id != population['poc_case_id']
+                or _warm_input_digest(context, _case_rows(view, 'system')) != warm_input_sha256):
+            raise ValueError('warm inputs disagree with the frozen concrete inventory or execution context')
+    return {**population, 'function_cases': functions}
+
+
+def select_population(population: dict) -> dict:
+    """Keep all function rows and the original PoC even after a cutoff."""
+    return {**population, 'system_ids': [key for key in population['system_ids'] if key not in population['excluded']],
+            'reason': 'warm-timeout', 'schema_version': 1}
 
 
 def scope_summary(selection: dict) -> dict:
@@ -92,8 +113,7 @@ def scope_summary(selection: dict) -> dict:
 
 def scoped_dataset(path: Path, scope_path: str, digest: str):
     """Bind one runner handoff to the original, untouched case inventory."""
-    from .dataset import _case_rows, load_dataset
-    from .poc import poc_case
+    from .dataset import load_dataset
 
     raw = Path(scope_path).read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -109,13 +129,9 @@ def scoped_dataset(path: Path, scope_path: str, digest: str):
         raise ValueError('invalid warm scope')
     excluded = frozenset(selection['excluded'])
     with dataset.read_validation() as view:
-        poc = poc_case(view)
-        poc_id = poc['id'] if poc is not None else None
-        system = [case['id'] for case in _case_rows(view, 'system')]
-        if poc_id is not None and poc_id not in system:
-            system.append(poc_id)
+        system, poc_id, functions = _inventory(view)
         if (poc_id != selection.get('poc_case_id') or poc_id in excluded or not excluded.issubset(system)
-                or selection.get('function_cases') != len(_case_rows(view, 'function'))
+                or selection.get('function_cases') != functions
                 or selection.get('system_ids') != [key for key in system if key not in excluded]):
             raise ValueError('warm scope disagrees with the frozen population or PoC')
     object.__setattr__(dataset, '_warm_scope', WarmScope(excluded, poc_id, scope_summary(selection)))

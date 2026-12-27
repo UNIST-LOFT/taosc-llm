@@ -49,15 +49,15 @@ def _neutral_record(dataset, case, cache_dir=None, *, check=None):
         from . import evaluation
 
         def resources():
-            root = Path(cache_dir) / 'evaluation-v3' / evaluation._digest(dataset.dataset_id)
             identity = evaluation._execution_context(dataset)
-            return root, identity, evaluation._capture_metadata(dataset)
+            root, seed = evaluation._concrete_cache(dataset, Path(cache_dir), identity)
+            return root, seed, identity, evaluation._capture_metadata(dataset)
 
-        root, identity, metadata = evaluation._memo(dataset, 'discovery-cache', str(cache_dir), resources)
+        root, seed, identity, metadata = evaluation._memo(dataset, 'discovery-cache', str(cache_dir), resources)
         producer = (evaluation._producer_metadata(dataset, identity['runtime'])
                     if type(case.get('source', {}).get('case_id')) is int else None)
         neutral = evaluation._case_result(dataset, case, None, 'p0', False, root,
-                                          identity, metadata, producer, operation_check=check)
+                                          identity, metadata, producer, operation_check=check, seed=seed)
     case = _original_case(dataset, case, cache_dir)
     report = project_case(dataset, case, {'neutral_baseline': neutral} if neutral is not None else None)
     return {'case': case, 'evaluated': None, 'dataset': dataset, 'neutral': neutral, 'report': report}

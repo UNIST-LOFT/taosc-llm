@@ -299,6 +299,73 @@ def test_reused_mutation_endpoint_and_outputs_are_not_owned(tmp_path, capsys, de
             accepted.close()
 
 
+@pytest.mark.parametrize('reuse', [True, False])
+def test_warm_overlaps_only_completed_concrete_and_binds_final_scope(tmp_path, monkeypatch, capsys, reuse):
+    import os
+    from taosc_llm import runner
+    from taosc_llm.warm import scoped_dataset
+    from test_preparation import mutation_inputs, preparation_inputs
+
+    config, work, concrete = preparation_inputs(tmp_path)
+    config.write_text(config.read_text() + 'POC_DIR=.\n')
+    mutation = mutation_inputs(tmp_path, work)
+    root = tmp_path / 'run'
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p))
+    python = runner._python
+
+    def producer(module, *values):
+        if module == 'binradar.binradar_setup':
+            # Inert ELF fixture: verify the files in place of a native rebuild.
+            return [sys.executable, '-c', 'from pathlib import Path; assert Path("work/fixture.brcached").is_file()']
+        if module != 'binradar.cli':
+            return python(module, *values)
+        output = values[values.index('--output') + 1]
+        if '--generate-concrete' in values:
+            return [sys.executable, '-c', 'import os,sys; os.rename(*sys.argv[1:])', str(concrete), str(output)]
+        # In the reuse case readiness depends on the completed warm report:
+        # a serial runner hits the watchdog instead of passing by luck.
+        return [sys.executable, '-c', '''
+import os, sys, time
+from pathlib import Path
+from binradar.binradar_replay import ReplayServer
+source, output, family, reuse = sys.argv[1:]
+os.rename(source, output)
+server = ReplayServer(output, family)
+try:
+    server.start()
+    if reuse == 'True':
+        warm = Path(output).parent / 'logs/attempt-00000/warm.json'
+        while not warm.exists() or not warm.stat().st_size:
+            time.sleep(.01)
+    server._mutation_ids = [2]
+    server.update_generation(state='ready', retained_mutations=1)
+    assert server.shutdown_requested.wait(10)
+finally:
+    server.close()
+''', str(mutation), str(output), predicates.PredicateFamily.GENERIC_ERM.value, str(reuse)]
+
+    monkeypatch.setattr(runner, '_python', producer)
+    args = arguments(tmp_path, work, root) + ['--stop-after', 'warm', '--ready-timeout', '5',
+                                            '--warm-timeout', '1e-30', '--graceful-timeout', '1']
+    if reuse:
+        args.extend(('--concrete-run', str(concrete)))
+    assert main(args) == 0
+    record = json.loads(capsys.readouterr().out)
+    stages = {s['name']: s for s in record['attempts'][0]['stages']}
+    if reuse:
+        assert stages['ready']['started_at'] <= stages['warm']['started_at'] < stages['ready']['ended_at']
+        assert max(stages[k]['ended_at'] for k in ('ready', 'warm')) <= stages['dataset']['started_at']
+        assert record['warm_dataset_id'] != record['dataset_id']
+    else:
+        assert 'warm-dataset' not in stages and record['warm_dataset_id'] == record['dataset_id']
+        assert stages['concrete']['ended_at'] <= stages['dataset']['started_at'] < stages['warm']['started_at']
+    final = scoped_dataset(root / 'dataset', root / 'warm-scope.json', record['warm_scope_sha256'])
+    assert final.dataset_id == record['dataset_id'] and record['synthesis_scope']['selected_cases'] == 2
+    assert final._warm_scope.poc_case_id == 'system:1' and final._warm_scope.excluded == {'system:0'}
+    assert [row['id'] for row in final.cases()] == ['function:2']
+    assert 'synthesis' not in stages and not (root / 'binradar/replay.sock').exists()
+
+
 def test_workdir_has_one_runner_owner_without_lock_file_mutation(tmp_path, capsys):
     directory, workdir = subject(tmp_path)
     concrete = tmp_path / "concrete"
@@ -976,20 +1043,48 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
     monkeypatch.setattr(runner, "_provider_preflight", lambda args: contract["calls"].append(("preflight", args.provider_env)))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(Path(p).absolute()) for p in sys.path if p))
 
+    from contextlib import nullcontext
+    from taosc_llm import evaluation
+
+    class Frozen(dataset.PreparedDataset):
+        # The fixture has no native runtime, but real system/PoC bindings.
+        def validation(self):
+            return nullcontext(self)
+
+        read_validation = validation
+
+        def execution_environment(self):
+            return {'BINARY': 'fixture', 'TEST_CMD': '@@'}
+
+        def observation_binding(self):
+            return self.manifest['observation']
+
+    system = [{'id': f'system:{i}', 'domain': 'system', 'input_sha256': str(i), 'capture': None}
+              for i in range(3)]
+
+    def inputs(workdir):
+        copied = Path(workdir) / 'observation-plan.json'
+        return {'binary': 'fixture', 'patch_format': 'ERM generic', 'patch': {'location': 1},
+                'observation': runner._selected_observation_plan(copied, selected)['binding'],
+                'artifacts': {'observation-plan.json': {'sha256': dataset.sha256(copied)},
+                              'poc': {'sha256': '0'}}}
+
     def cli(entry, *values):
         args = list(map(str, values))
         contract["calls"].append((entry, args))
         if entry == "evaluate_main":
             cache = args[args.index("--cache-dir") + 1]
             setup = next(values for name, values in reversed(contract['calls']) if name == 'setup_main')
-            identity = 'static' if '--rea' in setup else 'neutral'
-            gaps = contract.get('warm_skips', {}).get(identity, ())
-            output = _warm_response(identity, skipped=gaps, functions=1)
+            identity = 'snapshot' if Path(setup[setup.index('--output') + 1]).name == 'warm-dataset' else 'neutral'
+            view = Frozen(tmp_path, {**inputs(setup[setup.index('--workdir') + 1]), 'dataset_id': identity})
+            context = evaluation._concrete_digest(view, evaluation._execution_context(view))
+            output = _warm_response(identity, skipped=contract.get('warm_skips', ()))
+            output['warm_input_sha256'] = evaluation._warm_input_digest(context, system)
             return [sys.executable, '-c', f'from pathlib import Path; Path({cache!r}).mkdir(); '
-                    f'print({json.dumps(output)!r})']
+                    + contract.get('warm_script', '') + f'print({json.dumps(output)!r})']
         assert entry == "setup_main"
-        return [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir()",
-                args[args.index("--output") + 1]]
+        return [sys.executable, "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).mkdir(); "
+                "print('{\"dataset_id\": \"snapshot\"}')", args[args.index("--output") + 1]]
 
     def frozen(root):
         # Replace only native dataset import. Use real checksummed case rows and
@@ -1000,20 +1095,23 @@ def paired_contract(tmp_path, monkeypatch, observation_contract):
         case = {"domain": "function", "id": f"function:{identity}",
                 "capture": {"timeout_excluded": True, "outcome": {"outcome": "normal"}}}
         path = root / "cases.jsonl"
-        system = [{'id': f'system:{i}', 'domain': 'system', 'capture': None} for i in range(3)]
-        path.write_text(''.join(json.dumps(row) + '\n' for row in (*system, case)))
-        copied = Path(args[args.index("--workdir") + 1]) / "observation-plan.json"
-        manifest = {"dataset_id": "static" if second else "neutral", "analysis": ["view"] if second else [],
+        rows = [dict(row) for row in system]
+        if contract['defect'] == 'changed-input':
+            rows[1]['input_sha256'] = 'other'
+        if '--binradar-run' in args:
+            rows.append(case)
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        manifest = {**inputs(args[args.index('--workdir') + 1]),
+                    "dataset_id": "static" if second else "neutral", "analysis": ["view"] if second else [],
                     "sources": {k: args[args.index("--" + k.replace("_", "-")) + 1]
+                                if '--' + k.replace('_', '-') in args else None
                                 for k in ("binradar_run", "concrete_run")},
-                    "observation": runner._selected_observation_plan(copied, selected)["binding"],
-                    "artifacts": {"observation-plan.json": {"sha256": dataset.sha256(copied)}},
                     "cases": {"path": path.name, "sha256": dataset.sha256(path)}}
         if second and "replacement" in contract:
             link = Path(manifest["sources"]["binradar_run"]) / "replay.sock"
             link.unlink()
             link.symlink_to(contract["replacement"])
-        return dataset.PreparedDataset(root, manifest)
+        return Frozen(root, manifest)
 
     planner = runner._python
 
@@ -1042,6 +1140,8 @@ finally:
 ''', args[args.index("--output") + 1], predicates.PredicateFamily.GENERIC_ERM.value,
                     json.dumps(contract.get("live_ids", [2]))]
         if module == "taosc_llm.replay":
+            if args[0] == 'wait' and 'ready_script' in contract:
+                return [sys.executable, '-c', contract['ready_script']]
             return contract["python"](module, *args)
         assert module in ("taosc_llm.no_llm", "taosc_llm")
         mode = "no-llm" if module == "taosc_llm.no_llm" else "llm"
@@ -1054,6 +1154,9 @@ finally:
             result.update(schema_version=1, engine="taosc-llm-no-llm", termination="evidence-unavailable")
         else:
             result.update(status="abstained")
+        if '--replay-socket' not in args:
+            assert '--binradar-run' not in next(a for entry, a in reversed(contract['calls']) if entry == 'setup_main')
+            return [sys.executable, '-c', f'print({json.dumps(result)!r})']
         script = '''
 import os, sys, signal, time
 from pathlib import Path
@@ -1180,7 +1283,11 @@ def test_prepared_run_supplies_private_copies_to_independent_and_paired_producer
         names = [name for name, _ in c["calls"]]
         assert "binradar.plan_observations" not in names and "binradar.binradar_setup" not in names
         assert names.count("binradar.cli") == 1 and names.count("preflight") == int(mode != "no-llm")
-        assert names.count("setup_main") == (2 if mode == "paired" else 1)
+        assert names.count('setup_main') == (3 if mode == 'paired' else 2)
+        assert names.count('evaluate_main') == 1
+        assert record['warm_dataset_id'] == 'snapshot'
+        assert record['synthesis_scope']['function_cases'] == 1
+        assert not (root / 'warm-dataset').exists()
         private = Path(record["preparation_workdir"])
         assert private.is_relative_to(root) and record["sources"]["binradar_run"] == str(root / "binradar")
         for name, args in c["calls"]:
@@ -1266,8 +1373,15 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(
                                   "--objective-stall-evaluations", "2"]) == 0
     pair = json.loads(capsys.readouterr().out)
     names = [name for name, _ in c["calls"]]
-    assert names.count('binradar.cli') == 1 and names.count('evaluate_main') == 2
-    assert max(i for i, name in enumerate(names) if name == 'evaluate_main') < names.index('taosc_llm.no_llm')
+    assert names.count('binradar.cli') == 1 and names.count('evaluate_main') == 1
+    assert names.index('evaluate_main') < names.index('taosc_llm.no_llm')
+    snapshot = next(args for name, args in c['calls'] if name == 'setup_main')
+    assert '--binradar-run' not in snapshot and '--rea' not in snapshot
+    assert snapshot[snapshot.index('--analysis-provider') + 1] == 'none'
+    warm, = [args for name, args in c['calls'] if name == 'evaluate_main']
+    assert float(warm[warm.index('--timeout') + 1]) == 7200
+    assert warm[warm.index('--dataset') + 1] == snapshot[snapshot.index('--output') + 1]
+    shared = Path(warm[warm.index('--cache-dir') + 1])
     assert names.index('taosc_llm.no_llm') < names.index('taosc_llm')
     assert c["authentications"] == 2 and pair["sources"]["owns_binradar"]
     assert not Path(pair["replay_socket"]).exists() and pair["verified"] is False
@@ -1284,16 +1398,17 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(
         record = json.loads((root / "run.json").read_text())
         assert record["pair_directory"] == pair["run_directory"] and not record["sources"]["owns_binradar"]
         assert record["paired_evidence"] == pair["paired_evidence"] and record["verified"] is False
-        assert [stage["name"] for stage in record["attempts"][0]["stages"]] == ["dataset", "warm", "synthesis"]
-        setup, warm, synthesis = [args for name, args in c['calls']
-                                  if name in ('setup_main', 'evaluate_main', 'taosc_llm.no_llm', 'taosc_llm')
-                                  and str(root / 'dataset') in args]
-        assert float(warm[warm.index('--timeout') + 1]) == 7200
+        assert record['warm_result'] == pair['warm_result']
+        assert record['warm_dataset_id'] == 'snapshot' != record['dataset_id']
+        assert record['synthesis_scope']['function_cases'] == 1
+        assert [stage['name'] for stage in record['attempts'][0]['stages']] == ['dataset', 'synthesis']
+        setup, synthesis = [args for name, args in c['calls']
+                            if name in ('setup_main', 'taosc_llm.no_llm', 'taosc_llm') and str(root / 'dataset') in args]
         assert setup[setup.index("--binradar-run") + 1] == pair["sources"]["binradar_run"]
         assert setup[setup.index("--workdir") + 1] == pair["preparation_workdir"]
-        for args in (warm, synthesis):
-            assert args[args.index("--cache-dir") + 1] == str(root / "cache")
-            assert args[args.index("--dataset") + 1] == str(root / "dataset")
+        assert synthesis[synthesis.index('--cache-dir') + 1] == str(root / 'cache')
+        assert (root / 'cache/warm').samefile(shared) and not (root / 'cache').samefile(shared)
+        assert synthesis[synthesis.index('--dataset') + 1] == str(root / 'dataset')
         assert synthesis[synthesis.index("--replay-socket") + 1] == pair["replay_socket"]
         if mode == "no-llm":
             assert setup[setup.index("--analysis-provider") + 1] == "none" and "--rea" not in setup
@@ -1314,7 +1429,7 @@ def test_paired_runner_shares_live_producer_not_search_or_model_state(
 
 @pytest.mark.parametrize("defect,code,first,second", [
     ("no-llm", 1, "failed", "skipped"), ("llm", 1, "finished", "failed"),
-    ("changed-corpus", 1, "skipped", "failed"),
+    ("changed-corpus", 1, "skipped", "failed"), ("changed-input", 1, "failed", "not_run"),
     ("lost", 1, "failed", "skipped"), ("interrupt", 143, "interrupted", "skipped"),
 ])
 def test_paired_failure_stops_without_restart_or_offline_fallback(
@@ -1337,14 +1452,48 @@ def test_paired_failure_stops_without_restart_or_offline_fallback(
     assert ("taosc_llm" in names) == (defect == "llm")
     if defect == "changed-corpus":
         assert "disagree on frozen evidence" in pair["error"]
+    if defect == 'changed-input':
+        assert 'warm inputs disagree' in pair['error'] and 'taosc_llm.no_llm' not in names
     if defect == "lost":
         assert "resident producer exited" in pair["error"]
+
+
+@pytest.mark.parametrize('failure,code', [('warm', 1), ('ready', 1), ('ready-timeout', 124), ('warm-timeout', 124)])
+def test_parallel_stage_failure_drains_owned_children_before_search(tmp_path, capsys, paired_contract, failure, code):
+    import os
+    c = paired_contract
+    root = tmp_path / 'pair'
+    wait = 'import time; time.sleep(15); '
+    c['warm_script'] = 'raise SystemExit(7); ' if failure == 'warm' else wait
+    c['ready_script'] = wait
+    extra = []
+    if failure == 'ready':
+        c['ready_script'] = f'''from pathlib import Path
+import time
+while not Path({str(root / 'cache')!r}).exists():
+    time.sleep(.01)
+raise SystemExit(8)
+'''
+    elif failure == 'ready-timeout':
+        extra = ['--ready-timeout', '.6']
+    elif failure == 'warm-timeout':
+        extra = ['--stage-timeout', '.6']
+    assert main(c['arguments'] + ['--output', str(root), '--graceful-timeout', '.2', *extra]) == code
+    record = json.loads(capsys.readouterr().out)
+    name = failure.split('-')[0]
+    reason = 'exceeded' if code == 124 else 'failed'
+    assert f'{name} {reason}' in record['error']
+    assert all(arm['status'] == 'not_run' for arm in record['arms'].values())
+    for stage in record['attempts'][0]['stages']:
+        if stage['name'] in ('binradar', 'warm', 'ready'):
+            with pytest.raises(ProcessLookupError):
+                os.kill(stage['pid'], 0)
 
 
 def test_paired_cutoffs_select_identical_cases_before_either_synthesis(tmp_path, capsys, paired_contract):
     from taosc_llm.dataset import sha256
     c = paired_contract
-    c['warm_skips'] = {'neutral': (1,), 'static': (2,)}
+    c['warm_skips'] = (1, 2)
     root = tmp_path / 'pair'
     assert main(c['arguments'] + ['--output', str(root), '--warm-timeout', '1.25']) == 0
     pair = json.loads(capsys.readouterr().out)
@@ -1352,7 +1501,9 @@ def test_paired_cutoffs_select_identical_cases_before_either_synthesis(tmp_path,
     assert pair['synthesis_scope']['excluded_by_outcome']['target_crash'] == 2
     for mode in ('no-llm', 'llm'):
         record = json.loads((root / mode / 'run.json').read_text())
-        assert record['warm']['warm_budget']['unstarted_cases'] == 1
+        assert record['warm']['warm_budget']['unstarted_cases'] == 2
+        assert record['warm']['warm_budget']['function_cases'] == 0
+        assert record['synthesis_scope']['function_cases'] == 1
         assert record['synthesis_scope'] == pair['synthesis_scope']
         path = root / mode / 'warm-scope.json'
         assert sha256(path) == record['warm_scope_sha256']
@@ -1362,6 +1513,22 @@ def test_paired_cutoffs_select_identical_cases_before_either_synthesis(tmp_path,
     for name, args in c['calls']:
         if name == 'evaluate_main':
             assert float(args[args.index('--timeout') + 1]) == 1.25
+
+
+def test_paired_k0_fallback_warms_first_final_dataset_once(tmp_path, capsys, paired_contract):
+    c = paired_contract
+    plan = json.loads(c['plan'].read_text())
+    plan.update(analysis_status='timeout', k0_fallback=True)
+    c['plan'].write_text(json.dumps(plan))
+    root = tmp_path / 'pair'
+    assert main(c['arguments'] + ['--output', str(root)]) == 0
+    pair = json.loads(capsys.readouterr().out)
+    assert pair['sources']['binradar_skipped_reason'] == 'observation-k0-fallback'
+    assert pair['synthesis_scope']['function_cases'] == 0 and pair['warm_dataset_id'] == 'neutral'
+    assert all(arm['status'] == 'finished' for arm in pair['arms'].values())
+    names = [name for name, _ in c['calls']]
+    assert 'binradar.cli' not in names and names.count('evaluate_main') == 1
+    assert names.index('setup_main') < names.index('evaluate_main') < names.index('taosc_llm.no_llm')
 
 
 def test_paired_socket_replacement_cannot_receive_second_arm_or_shutdown(tmp_path, capsys, paired_contract):
@@ -1830,7 +1997,8 @@ def test_paired_admission_waits_until_neutral_arm_and_llm_warm_finish(
             model = json.loads((root / "llm/run.json").read_text())
             assert neutral["status"] == "finished" and "llm_gate" not in neutral
             assert neutral["options"]["llm_slots"] is None and neutral["options"]["llm_slot_dir"] is None
-            assert [stage["name"] for stage in model["attempts"][0]["stages"]] == ["dataset", "warm"]
+            assert [stage['name'] for stage in model['attempts'][0]['stages']] == ['dataset']
+            assert model['warm_result'] == neutral['warm_result']
             assert model["warm"]["status"] == "not_rejected"
             assert "taosc_llm" not in [name for name, _ in paired_contract["calls"]]
         finally:
@@ -1844,7 +2012,8 @@ def test_paired_admission_waits_until_neutral_arm_and_llm_warm_finish(
     pair = json.loads(capsys.readouterr().out)
     model = json.loads((root / "llm/run.json").read_text())
     assert pair["llm_gate"] == model["llm_gate"]
-    assert phases.index("llm:warm") < phases.index("no_llm") < phases.index("wait_llm") < phases.index("llm")
+    warm = next(i for i, phase in enumerate(phases) if phase in ('paired:ready+warm', 'paired:warm'))
+    assert warm < phases.index('no_llm') < phases.index('wait_llm') < phases.index('llm')
     assert phases.count("finished") == 1 and phases[-1] == "finished"
     terminal = json.loads(progress.read_text())
     assert terminal["status"] == terminal["phase"] == "finished"

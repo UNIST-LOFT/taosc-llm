@@ -23,7 +23,7 @@ from . import prepared_run
 from .cli import COMPLETED_SYNTHESIS_STATUSES
 from .llm_slots import LlmSlots
 from .runner_options import allocate_run, parse_args
-from .warm import scope_summary, select_population, warm_population
+from .warm import bind_population, scope_summary, select_population, warm_population
 
 _SEARCH_OPTIONS = ("search_timeout", "max_evaluations", "partial_stall_evaluations",
                    "objective_stall_evaluations", "max_atoms", "beam_width", "max_clauses",
@@ -396,8 +396,9 @@ class Experiment:
         self.args, self.root, self.record, self.supervisor = args, root, record, supervisor
         self.owner = owner
         self.pinned_socket = None
-        self.concrete_job = self.resident_job = None
-        self.concrete_started = None
+        self.concrete_job = self.resident_job = self.ready_job = None
+        self.concrete_started = self.ready_started = None
+        self.warm_population = None
         self.shutting_down = False
         attempts = record.setdefault("attempts", [])
         self.log = root / "logs" / f"attempt-{len(attempts):05d}"
@@ -429,7 +430,8 @@ class Experiment:
         self.persist()
         phase = ({"llm": "llm", "no-llm": "no_llm"}.get(self.args.mode)
                  if name == "synthesis" else None)
-        self.progress(phase or f"{self.args.mode}:{name}")
+        operation = f"ready+{name}" if self.ready_job is not None else name
+        self.progress(phase or f"{self.args.mode}:{operation}")
         job = self.supervisor.start(command, cwd=cwd, stdout=stdout, stderr=stderr, name=name)
         stage["pid"] = job.pid
         self.persist()
@@ -461,16 +463,31 @@ class Experiment:
                 self._finish(self.resident_job, code)
                 raise StageFailure(f"resident producer exited before shutdown (exit {code}); see {self.log}")
 
+        if self.ready_job is not None:
+            job = self.ready_job
+            code = job.poll()
+            if code is not None:
+                self._complete_stage(job, code)
+                self.ready_job = None
+                active = self.attempt['stages'][-1]
+                if active['status'] == 'running':
+                    self.progress(f"{self.args.mode}:{active['name']}")
+            elif self.args.ready_timeout and time.monotonic() - self.ready_started >= self.args.ready_timeout:
+                raise RunnerTimeout(job, self.args.ready_timeout)
+
+    def _complete_stage(self, job, code):
+        self._finish(job, code)
+        if code == 130:
+            raise RunnerInterrupted()
+        if code != 0:
+            raise StageFailure(f"{job.name} failed (exit {code}); see {self.log}")
+
     def stage(self, name, command, *, timeout=None, cwd=None, structured=True):
         job = self._start(name, command, cwd=cwd, structured=structured)
         code = self.supervisor.wait(job, timeout=self.args.stage_timeout if timeout is None else timeout,
                                     tick=self.health)
-        self._finish(job, code)
+        self._complete_stage(job, code)
         self.health()
-        if code == 130:
-            raise RunnerInterrupted()
-        if code != 0:
-            raise StageFailure(f"{name} failed (exit {code}); see {self.log}")
         return code
 
     def resolve_rea(self) -> str:
@@ -657,7 +674,22 @@ class Experiment:
                               "--timeout", 0)
             if self.resident_job is not None:
                 command.extend(("--pid", str(self.resident_job.pid)))
-            self.stage("ready", command, timeout=args.ready_timeout)
+            if (self.resident_job is not None and args.concrete_run is not None
+                    and args.stop_after in ('warm', 'synthesis')):
+                # Keep both children under the same guardian/health loop. The
+                # readiness watchdog runs even during import and QASAN work.
+                self.ready_job = self._start('ready', command)
+                self.ready_started = time.monotonic()
+                snapshot = self._freeze_dataset(subject, workdir, concrete, None, None, warm_only=True)
+                snapshot_id = _read_json(self.log / 'warm-dataset.json').get('dataset_id')
+                if not isinstance(snapshot_id, str) or not snapshot_id:
+                    raise StageFailure('concrete setup returned no dataset identity')
+                self.warm_population = self._run_warm(snapshot, snapshot_id)
+                if self.warm_population['function_cases']:
+                    raise StageFailure('concrete warm unexpectedly included function cases')
+                shutil.rmtree(snapshot)
+            else:
+                self.stage('ready', command, timeout=args.ready_timeout)
         if self.concrete_job is not None:
             job = self.concrete_job
             code = self.supervisor.wait(job, tick=self.health)
@@ -680,20 +712,21 @@ class Experiment:
             self.persist()
         return subject, workdir, concrete, mutation, rea
 
-    def _freeze_dataset(self, subject, workdir, concrete, mutation, rea) -> Path:
+    def _freeze_dataset(self, subject, workdir, concrete, mutation, rea, *, warm_only=False) -> Path:
         args = self.args
-        dataset = self.root / "dataset"
+        name = 'warm-dataset' if warm_only else 'dataset'
+        dataset = self.root / name
         command = _cli("setup_main", "--config", subject / "config.env", "--workdir", workdir,
                        "--concrete-run", concrete, "--output", dataset,
                        "--analysis-timeout", args.analysis_timeout,
                        "--analysis-query-timeout", args.analysis_query_timeout)
-        if args.mode == "no-llm":
+        if warm_only or args.mode == "no-llm":
             command.extend(("--analysis-provider", "none"))
         else:
             command.extend(("--rea", rea))
         if mutation is not None:
             command.extend(("--binradar-run", str(mutation)))
-        self.stage("dataset", command, cwd=subject)
+        self.stage(name, command, cwd=subject)
         return dataset
 
     def _owned_endpoint(self) -> Path:
@@ -726,16 +759,15 @@ class Experiment:
         self.persist()
         return Experiment(args, root, record, self.supervisor, owner=self)
 
-    def _bind_pair(self, dataset: Path) -> None:
+    def _bind_pair(self, frozen) -> None:
         from . import replay
-        from .dataset import canonical, load_dataset
+        from .dataset import canonical
 
         owner = self.owner
-        frozen = load_dataset(dataset)
         manifest = frozen.manifest
-        expected_sources = {"concrete_run": str(self.args.concrete_run.resolve())}
-        if self.args.binradar_run is not None:
-            expected_sources["binradar_run"] = str(self.args.binradar_run.resolve())
+        mutation = self.args.binradar_run
+        expected_sources = {'concrete_run': str(self.args.concrete_run.resolve()),
+                            'binradar_run': str(mutation.resolve()) if mutation is not None else None}
         if manifest["sources"] != expected_sources:
             raise StageFailure("paired dataset does not bind the shared producers")
         plan = self.record["observation_plan"]
@@ -752,7 +784,7 @@ class Experiment:
         common = {k: v for k, v in manifest.items() if k not in ("analysis", "dataset_id")}
         evidence = {"sha256": hashlib.sha256(canonical(common)).hexdigest(),
                     "cases_sha256": manifest["cases"]["sha256"], "retained_mutations": retained}
-        self.record.update(dataset_id=frozen.dataset_id, paired_evidence=evidence)
+        self.record['paired_evidence'] = evidence
         if owner.record.setdefault("paired_evidence", evidence) != evidence:
             raise StageFailure("paired datasets disagree on frozen evidence")
         owner.persist()
@@ -963,26 +995,56 @@ class Experiment:
     def _warm(self, dataset: Path) -> dict | None:
         args = self.args
         self.record["dataset"] = str(dataset)
-        if self.owner is not None:
-            self._bind_pair(dataset)
         self.record["replay_socket"] = str(args.replay_socket) if args.replay_socket else None
         self.persist()
         if args.stop_after == 'dataset' or args.resume:
             return None
+        if self.owner is None and self.warm_population is None:
+            population = self._run_warm(dataset)
+            self.record['dataset_id'] = self.record['warm_dataset_id']
+            return population
+
+        from .dataset import load_dataset
+        frozen = load_dataset(dataset)
+        self.record['dataset_id'] = frozen.dataset_id
+        coordinator = self.owner or self
+        if self.owner is not None:
+            self._bind_pair(frozen)
+            if coordinator.warm_population is None:
+                # Explicit K=0 fallback has no resident to overlap. Warm the
+                # first frozen arm once, still outside both search caches.
+                coordinator.warm_population = coordinator._run_warm(dataset, frozen.dataset_id)
+            for key in ('warm', 'warm_result', 'warm_dataset_id', 'warm_input_sha256'):
+                self.record[key] = coordinator.record[key]
+            cache = self.root / 'cache'
+            cache.mkdir(mode=0o700)
+            (cache / 'warm').symlink_to(os.path.relpath(coordinator.root / 'cache', cache),
+                                        target_is_directory=True)
+        self.persist()
+        return bind_population(frozen, coordinator.warm_population, self.record['warm_input_sha256'])
+
+    def _run_warm(self, dataset: Path, expected_id: str | None = None) -> dict:
+        args = self.args
         command = _cli('evaluate_main', '--dataset', dataset, '--warm',
                        '--workers', args.execution_workers, '--cache-dir', self.root / 'cache')
         if args.warm_timeout:
             command.extend(('--timeout', str(args.warm_timeout)))
         self.stage('warm', command)
+        if self.ready_job is not None:
+            self.progress(f'{args.mode}:ready')
+            self.supervisor.wait(self.ready_job, tick=self.health)
+            self.health()
         output = self.log / 'warm.json'
         result = _read_json(output)
         if (result.get('status') not in ('not_rejected', 'reject_same_crash', 'unavailable')
                 or result.get('verified') is not False or result.get('predicate') is not None
                 or not isinstance(result.get('dataset_id'), str)
-                or result['dataset_id'] != self.record.get('dataset_id', result['dataset_id'])):
+                or (expected_id is not None and (result['dataset_id'] != expected_id
+                    or not isinstance(result.get('warm_input_sha256'), str)))):
             raise StageFailure(f'warm did not return a completed neutral evaluation: {output}')
         population = warm_population(result)
-        self.record['dataset_id'] = result['dataset_id']
+        self.record['warm_dataset_id'] = result['dataset_id']
+        self.record['warm_input_sha256'] = result.get('warm_input_sha256')
         self.record['warm_result'] = str(output)
         self.record['warm'] = {key: result[key] for key in (
             'status', 'predicate', 'quality', 'summary', 'verified', 'warm_budget') if key in result}
@@ -1001,7 +1063,7 @@ class Experiment:
 
     def shutdown(self):
         """Only the producer launched by this invocation is ours to shut down."""
-        if self.resident_job is None or self.supervisor.interrupted:
+        if self.resident_job is None or self.ready_job is not None or self.supervisor.interrupted:
             return
         endpoint = self.args.replay_socket
         if self.args.mode == "paired":
@@ -1063,16 +1125,15 @@ def _execute(args, root, record, *, held_fds=()) -> int:
             try:
                 if arms:
                     sources = experiment.prepare()
-                    # Independent warm deadlines can miss different cases. Freeze
-                    # their intersection before either search consumes evidence.
-                    populations = []
+                    # Both final inventories must match the same neutral run
+                    # and each other before either search can start.
                     for reservation in arms:
                         arm = experiment._begin_arm(*reservation)
                         dataset = arm._freeze_dataset(*sources)
-                        populations.append(arm._warm(dataset))
+                        population = arm._warm(dataset)
                         warmed.append((arm, dataset))
                         arm = None
-                    selection = select_population(*populations)
+                    selection = select_population(population)
                     record['synthesis_scope'] = scope_summary(selection)
                     experiment.persist()
                     for arm, _ in warmed:

@@ -300,6 +300,58 @@ def test_imports_committed_mutation_and_typed_oracle(tmp_path, family, stack_siz
     assert dataset.manifest["oracles"]["mutation_reference"]["address"] == 0x1234
 
 
+@pytest.mark.parametrize('paired', [False, True])
+def test_warm_cache_survives_mutation_import_but_not_execution_drift(tmp_path, monkeypatch, paired):
+    from taosc_llm import evaluation, warm
+    from taosc_llm.cases import _neutral_record
+    from taosc_llm.poc import poc_case
+
+    config, work, concrete = preparation_inputs(tmp_path)
+    early = prepare_dataset(config, work, concrete, None, output=tmp_path / 'early', analysis_provider='none')
+    cache = tmp_path / 'cache'
+    executions = []
+
+    def collect(ds, case, descriptor, directory):
+        executions.append((case['id'], descriptor))
+        directory.mkdir(exist_ok=True)
+        raw = (predicates.CACHED_SNAPSHOT_HEADER.pack(predicates.CACHED_SNAPSHOT_MAGIC, 3, 0, 0, 0, 0, 0, 0)
+               + predicates.CACHED_SNAPSHOT_REGS.pack(17, *([0] * 15)))
+        digest = hashlib.sha256(raw).hexdigest()
+        path = directory / (digest + '.brch')
+        path.write_bytes(raw)
+        return {'path': str(path), 'sha256': digest, 'complete': True,
+                'artifact_sha256': ds.manifest['artifacts']['fixture.brcached']['sha256'],
+                'observation': ds.observation_binding(), 'descriptor': descriptor, 'branches': [0],
+                'outcome': {'outcome': 'normal', 'oracle': binradar_verifier.CONCRETE_ORACLE}}
+
+    monkeypatch.setattr(evaluation, 'execute_capture', collect)
+    report = evaluation.warm_dataset(early, cache_dir=cache)
+    assert sorted(executions) == [('system:0', 'p0'), ('system:1', 'p0')]
+    mutation = mutation_inputs(tmp_path, work)
+    final = prepare_dataset(config, work, concrete, mutation, output=tmp_path / 'combined')
+    assert early.dataset_id != final.dataset_id
+    population = warm.bind_population(final, warm.warm_population(report), report['warm_input_sha256'])
+    assert population['function_cases'] == 1 and population['poc_case_id'] == 'system:1'
+    if paired:
+        arm = tmp_path / 'arm-cache'
+        arm.mkdir()
+        (arm / 'warm').symlink_to(cache, target_is_directory=True)
+        cache = arm
+    for case in [final.case('system:0'), poc_case(final)]:
+        assert _neutral_record(final, case, cache)['neutral']['source'] == 'cache'
+    result = evaluation.evaluate_dataset(final, 'rax == 42', cache_dir=cache)
+    assert result['dataset_id'] == final.dataset_id and len(executions) == 2
+    assert [row['source'] for row in result['cases']] == ['cache', 'offline', 'cache']
+    assert all(row['neutral_baseline']['source'] == 'cache' for row in result['cases'] if row['domain'] == 'system')
+    assert result['status'] == 'reject_same_crash' and result['verified'] is False
+    config.write_text(config.read_text() + 'BINRADAR_QEMU_EXEC_TIMEOUT=17\n')
+    changed = prepare_dataset(config, work, concrete, mutation, output=tmp_path / 'changed')
+    with pytest.raises(ValueError, match='warm inputs disagree'):
+        warm.bind_population(changed, population, report['warm_input_sha256'])
+    cold = evaluation.evaluate_dataset(changed, 'rax == 42', cache_dir=cache, execute=False)
+    assert all(row['status'] == 'unavailable' for row in cold['cases'] if row['domain'] == 'system')
+
+
 def test_finding_stop_import_supplies_only_authenticated_oracle_rejection(tmp_path):
     from taosc_llm import evaluation
     from taosc_llm.evidence import mutation_provenance
