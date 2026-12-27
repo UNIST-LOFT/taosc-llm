@@ -436,6 +436,21 @@ def test_light_load_skips_payloads_but_strict_scan_and_selected_reads_detect_dam
         load_dataset(dataset.root, strict_verify=True)
 
 
+@pytest.mark.parametrize('capture', [None, [], [0], '', 'capture', 0, 1, 1.5, False, True])
+def test_capture_validation_rejects_non_dict_json(dataset, capture):
+    from taosc_llm import evaluation
+
+    with pytest.raises(ValueError, match='^capture-record-invalid$'):
+        dataset.snapshots(capture)
+    with pytest.raises(ValueError, match='^capture-record-invalid$'):
+        dataset.capture_bytes(capture)
+    with dataset.validation() as view:
+        with pytest.raises(ValueError, match='^capture-record-invalid$'):
+            view.snapshots(capture)
+        with pytest.raises(ValueError, match='^capture-record-invalid$'):
+            evaluation._validated_snapshots(view, capture, evaluation._capture_metadata(view))
+
+
 def test_matching_digest_does_not_waive_brch_length_check(dataset):
     capture = dataset.case('function:2')['capture']
     path = dataset.root / capture['path']

@@ -74,6 +74,65 @@ def test_exact_original_input_reuses_real_observation_and_neutral_states(tmp_pat
     assert 'actual frozen POC' not in json.dumps(result)
 
 
+def test_offline_missing_neutral_capture_preserves_original_and_case_tools(tmp_path, monkeypatch):
+    from taosc_llm.context import prepare_context
+    from test_context_tools import query
+
+    dataset = prepared(tmp_path / 'dataset', matches=(861,), captured=False)
+    before = dataset.case('system:861')
+    cache = tmp_path / 'cache'
+    monkeypatch.setattr(poc, 'execute_original', no_execution)
+    monkeypatch.setattr(evaluation, 'execute_capture', no_execution)
+    result = poc.poc_observation(dataset, cache_dir=cache, execute=False)
+    assert result['original'] == {'basis': 'original-artifact', 'source': 'recorded', 'outcome': ORIGINAL}
+    assert result['case']['observation'] == ORIGINAL
+    neutral = result['neutral']
+    assert neutral['status'] == 'unavailable'
+    assert neutral['reason'] == 'capture-unavailable'
+    assert neutral.get('capture') is None and neutral['branches'] is None
+    assert 'first_hit_registers' not in neutral and 'total_hits' not in neutral
+    assert result['note'] == 'Original POC: complete neutral patch-site capture unavailable.'
+
+    # Context preflight and read-only case retrieval remain useful without
+    # substituting original outcomes for neutral states or zero-hit evidence.
+    context = prepare_context(dataset, run_dir=tmp_path / 'run', cache_dir=cache)
+    example = context.projection['original_poc']
+    assert example['original_baseline'] == 'target_crash'
+    assert example['warning'] == result['note']
+    assert 'neutral_baseline' not in example
+    assert 'registers' not in example and 'patch_hits' not in example
+    detail = query(context, 'get_case', case_id='system:861')
+    assert detail['ok'] and detail['case']['original_baseline'] == 'target_crash'
+    assert 'neutral_baseline' not in detail['case']
+    assert 'states' not in detail and 'zero_hits' not in detail
+    assert 'No authenticated captured registers' in detail['note']
+    assert dataset.case('system:861') == before
+
+
+def test_timed_out_neutral_capture_preserves_original_and_unavailable_reason(tmp_path, monkeypatch):
+    dataset = prepared(tmp_path / 'dataset', matches=(861,), captured=False)
+    before = dataset.case('system:861')
+    calls = []
+
+    def timeout(ds, case, descriptor, directory):
+        calls.append((case['id'], descriptor))
+        raise ExecutionUnavailable('timeout')
+
+    monkeypatch.setattr(poc, 'execute_original', no_execution)
+    monkeypatch.setattr(evaluation, 'execute_capture', timeout)
+    result = poc.poc_observation(dataset, cache_dir=tmp_path / 'cache', execute=True)
+    assert calls == [('system:861', 'p0')]
+    assert result['original'] == {'basis': 'original-artifact', 'source': 'recorded', 'outcome': ORIGINAL}
+    assert result['case']['observation'] == ORIGINAL
+    neutral = result['neutral']
+    assert neutral['status'] == 'unavailable' and neutral['reason'] == 'timeout'
+    assert neutral['ignored'] is True
+    assert neutral['capture'] is None and neutral['branches'] is None and neutral['outcome'] is None
+    assert 'first_hit_registers' not in neutral and 'total_hits' not in neutral
+    assert result['note'] == 'Original POC: complete neutral patch-site capture unavailable.'
+    assert dataset.case('system:861') == before
+
+
 def test_absent_prepared_case_is_frozen_poc_not_manifest_mutation(tmp_path, monkeypatch):
     dataset = prepared(tmp_path / 'dataset')
     before = (dataset.root / 'manifest.json').read_bytes(), (dataset.root / 'cases.jsonl').read_bytes()

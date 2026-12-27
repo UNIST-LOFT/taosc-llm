@@ -157,6 +157,8 @@ def poc_observation(dataset, *, cache_dir, execute: bool) -> dict:
         cache_base = Path(cache_dir) if cache_dir is not None else Path.home() / '.cache' / 'taosc-llm'
         metadata = evaluation._capture_metadata(validated)
         def admitted(item):
+            if not isinstance(item, dict) or not isinstance(item.get('capture'), dict):
+                return False
             try:
                 states = evaluation._validated_snapshots(validated, item['capture'], metadata)
                 return (item.get('branches') == [0] * len(states)

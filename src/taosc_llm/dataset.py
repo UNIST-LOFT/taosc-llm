@@ -83,6 +83,8 @@ def _capture_selector(capture: dict) -> int:
 
 def _finding_stopped(capture: dict, *, outcome=None) -> bool:
     """Validate controlled-stop metadata without inventing a guest outcome."""
+    if not isinstance(capture, dict):
+        raise ValueError("capture-record-invalid")
     if outcome is None:
         outcome = capture.get("outcome")
     outcome = outcome if isinstance(outcome, dict) else {}
