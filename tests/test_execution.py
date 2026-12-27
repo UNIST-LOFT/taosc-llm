@@ -661,5 +661,75 @@ def test_execution_rejects_unbound_observation_before_creating_worker(tmp_path, 
     assert not (tmp_path / 'owned').exists()
 
 
+def test_execute_capture_handles_large_truncated_rle_without_expanding_list(tmp_path, monkeypatch):
+    from binradar.binradar_taosc_predicates import (
+        CACHED_SNAPSHOT_FLAG_TRUNCATED, CACHED_SNAPSHOT_HEADER,
+        CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION)
+    from taosc_llm.evaluation import _copy_capture
+
+    dataset = FixtureDataset(tmp_path)
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
+    hits = 56_417_565
+
+    class Runner(PrivateQemuRunner):
+        def load_instruction_map(self, binary):
+            return {}
+        def e9_metadata_for_binary(self, binary):
+            return '', []
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            probe = execution.verifier.BinRadarProbeResult.from_log(
+                '[patch-info] [set true] [location 10]\n'
+                f'[patch-cov] [location 10] [covered true] [hits {hits}]\n'
+                '[qemu-exit] [kind crash] [detail target crash]\n[exit] [result crash]\n'
+                '[fault-addr] [idx 0] [addr 10] [symbol target]\n')
+            raw = CACHED_SNAPSHOT_HEADER.pack(
+                CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION, 0, 0, 0,
+                CACHED_SNAPSHOT_FLAG_TRUNCATED, 0, 0)
+            return probe, f'[patch-rle] [id 0] [br 0] [v 0] [n {hits}]\n'.encode(), raw
+
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    result = execution.execute_capture(dataset, case, 'p0', tmp_path / 'owned')
+    assert result['complete'] is False
+    assert result['branches'] is None
+    assert result['branches_rle'] == [[0, hits]]
+    assert result['total_hits'] == hits
+    copied = _copy_capture(result)
+    assert copied['branches'] is None
+    assert copied['branches_rle'] == [[0, hits]]
+
+
+def test_execute_capture_accepts_complete_rle_runs(tmp_path, monkeypatch):
+    from binradar.binradar_taosc_predicates import (
+        CACHED_SNAPSHOT_HEADER, CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_REGS, CACHED_SNAPSHOT_VERSION)
+
+    dataset = FixtureDataset(tmp_path)
+    case = {'input_path': 'input', 'input_sha256': sha256(tmp_path / 'input')}
+
+    class Runner(PrivateQemuRunner):
+        def load_instruction_map(self, binary):
+            return {}
+        def e9_metadata_for_binary(self, binary):
+            return '', []
+        def _test_with_capture(self, binary, patch_id, input_file, *, capture_cached, base_env):
+            self.run_results = SimpleNamespace(success=True, timed_out=False)
+            probe = execution.verifier.BinRadarProbeResult.from_log(
+                '[patch-info] [set true] [location 10]\n'
+                '[patch-cov] [location 10] [covered true] [hits 3]\n'
+                '[qemu-exit] [kind end] [detail exit]\n[exit] [result ok]\n')
+            raw = b''.join(
+                CACHED_SNAPSHOT_HEADER.pack(CACHED_SNAPSHOT_MAGIC, CACHED_SNAPSHOT_VERSION, 0, br, 0, 0, 0, 0)
+                + CACHED_SNAPSHOT_REGS.pack(*([0] * 16))
+                for br in (0, 0, 1)
+            )
+            return probe, b'[patch-rle] [id 0] [br 0] [v 0] [n 2]\n[patch-rle] [id 0] [br 1] [v 0] [n 1]\n', raw
+
+    monkeypatch.setattr(execution, 'PrivateQemuRunner', Runner)
+    result = execution.execute_capture(dataset, case, 'p0', tmp_path / 'owned')
+    assert result['complete'] is True
+    assert result['branches'] == [0, 0, 1]
+
+
+
 
 

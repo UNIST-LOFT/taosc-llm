@@ -306,21 +306,28 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
         if original:
             return {'artifact_sha256': artifact_hash, 'outcome': concrete_result(probe),
                     'patch_hits': getattr(probe, 'patch_hit_cnt', None)}
-        patch = verifier.BinRadarPatchResult.from_log(text.decode(errors='replace')) if text else None
+        parsed_runs = (verifier.BinRadarPatchResult.runs_from_log(text.decode(errors='replace'))
+                       if text else None)
         if probe.patch_hit_cnt == 0 and not text:
-            branches = []
-        elif (patch is None or patch.patch_id != int(patch_id)
-              or len(patch.br_selection) != probe.patch_hit_cnt):
+            branch_runs, total_hits = [], 0
+        elif (parsed_runs is None or parsed_runs[0] != int(patch_id)
+              or parsed_runs[2] != probe.patch_hit_cnt):
             raise ExecutionUnavailable('branch-capture-mismatch')
         else:
-            branches = patch.br_selection
+            branch_runs, total_hits = parsed_runs[1], parsed_runs[2]
         
         binding = dataset.observation_binding()
         snapshots, error = (parse_cached_snapshots(
             raw, expected_observation_count=binding['count'],
             expected_observation_plan_crc32=binding['plan_crc32'])
             if raw is not None else ([], 'missing-brch'))
-        complete = error is None and len(snapshots) == len(branches) and [s.branch for s in snapshots] == branches
+        if error is None and len(snapshots) == total_hits:
+            branches = [br for br, count in branch_runs for _ in range(count)]
+            complete = [s.branch for s in snapshots] == branches
+        else:
+            complete = False
+            branches = ([br for br, count in branch_runs for _ in range(count)]
+                        if total_hits <= 4096 else None)
         expected_cwe = dataset.patch_format == 'ERM CWE-805'
         if complete and any(s.patch_id != 0 or s.is_CWE805 != expected_cwe
                             or len(s.stack) != runner.brcache_stack_size
@@ -349,6 +356,8 @@ def _execute(dataset, case: dict, descriptor: str, directory: Path, *, original=
                     os.unlink(part)
         return {'path': str(state), 'sha256': digest, 'artifact_sha256': artifact_hash,
                 'branches': branches, 'descriptor': descriptor, 'complete': complete,
+                **({'branches_rle': [[br, count] for br, count in branch_runs],
+                    'total_hits': total_hits} if branches is None else {}),
                 **({"load_bias": probe.load_bias} if pie else {}),
                 'observation': binding,
                 'reason': error or ('none' if complete else 'capture-hit-mismatch'),

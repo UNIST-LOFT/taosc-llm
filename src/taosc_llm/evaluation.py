@@ -851,7 +851,7 @@ def _replay_evaluate(dataset, candidate, *, case_ids, socket_path, operation_che
 
 def _copy_capture(capture):
     # Only called for authenticated records: a branch is always an integer.
-    return {key: value.copy() if key == 'branches' else _copy_json(value)
+    return {key: value.copy() if key == 'branches' and isinstance(value, list) else _copy_json(value)
             for key, value in capture.items()}
 
 
@@ -1011,7 +1011,7 @@ def _evaluate(dataset, candidate, descriptor, *, case_ids, workers, execute, cac
                 _detach_capture(item, captured, owned)
                 # Only predictions and the validated copy held by this report
                 # have proved integer elements. Never trust caller-owned lists.
-                if len(owned['branches']) >= 256:
+                if isinstance(owned.get('branches'), list) and len(owned['branches']) >= 256:
                     checked_arrays.add(id(owned['branches']))
                     for row in records:
                         if row.get('offline_reference') is owned:
