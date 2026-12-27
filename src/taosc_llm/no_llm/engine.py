@@ -132,7 +132,6 @@ class SearchEngine:
             if set(self.state["atoms"]) != set(self.space.atoms):
                 raise ValueError("checkpoint atom corpus mismatch")
             self.space.atoms = tuple(self.state["atoms"])
-        self._scores = {canonical(self.state["evaluation"]): self.score}
         self._validate_branch(self.state, self.current, self.score)
         if type(self.state["rotation_pending"]) is not bool:
             raise ValueError("invalid checkpoint rotation schedule")
@@ -141,7 +140,6 @@ class SearchEngine:
         for branch in self.state["pending"]:
             evaluated = backend.load(branch["evaluation"])
             score = Score.from_evaluation(self.population, evaluated)
-            self._scores[canonical(branch["evaluation"])] = score
             self._working[canonical(branch["evaluation"])] = (evaluated, score)
             self._validate_branch(branch, evaluated, score)
         self.best_score = Score.from_evaluation(self.population, self.baseline)
@@ -372,7 +370,6 @@ class SearchEngine:
         with self.backend.operation():
             result, reference = self.backend.evaluate(expression)
             score = Score.from_evaluation(self.population, result)
-            self._scores[canonical(reference)] = score
             self._working[canonical(reference)] = (result, score)
             self._learn(clauses, result, score, reference)
             self._archive(clauses, result, score, reference)
@@ -782,12 +779,6 @@ class SearchEngine:
                 and not saved["clauses"]):
             saved["clauses"] = copy.deepcopy(clauses)
 
-    def _branch_score(self, branch):
-        key = canonical(branch["evaluation"])
-        if key not in self._scores:
-            self._scores[key] = Score.from_evaluation(self.population, self.backend.load(branch["evaluation"]))
-        return self._scores[key]
-
     @staticmethod
     def _diverse(pool, ranks, signatures, width, *, initial=(), xor_size=len):
         """Coverage, regression and farthest-membership turns; stable ties."""
@@ -833,7 +824,7 @@ class SearchEngine:
             keep = drafts[:1]
             ranks, signatures = {}, {}
             for index, row in enumerate(pool):
-                score = self._branch_score(row)
+                _, score = self._working[canonical(row["evaluation"])]
                 ranks[index] = (len(score.regressions), -len(score.covered),
                                 _cost(_clauses(row["clauses"])), self._branch_identity(row))
                 signatures[index] = (frozenset(("repair", case) for case in score.covered)
@@ -1070,7 +1061,6 @@ class SearchEngine:
             self.backend.check_operation()
             self.best_score, self.best_evaluation = score, evaluated
             self.best_sets = score.selection
-            self._scores[canonical(saved["evaluation"])] = score
 
     def _observed_goals_met(self):
         score = self.best_score

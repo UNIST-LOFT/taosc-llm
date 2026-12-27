@@ -794,7 +794,7 @@ def _case_result(dataset, case, candidate, descriptor, execute, root, base_ident
             snapshots = _validated_snapshots(dataset, capture, metadata)
             if capture['descriptor'] != descriptor:
                 raise ExecutionUnavailable('candidate-descriptor-mismatch')
-            if _vector(descriptor, snapshots, dataset=dataset) != capture['branches']:
+            if _borrow_vector(descriptor, snapshots, dataset) != capture['branches']:
                 raise ExecutionUnavailable('candidate-evaluator-mismatch')
             if 2 in capture['branches']:
                 return {**base, 'reason': 'predicate-trap'}

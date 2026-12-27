@@ -467,4 +467,13 @@ def test_batched_history_restoration_matches_sequential_union_predictions():
 def test_unknown_prediction_cases_do_not_offer_full_signature():
     space = Space(GENERIC, {"case": [row(1)]}, SearchLimits(max_atoms=8),
                   crashes=frozenset({"case", "missing"}))
-    assert space.prediction_signature((("rax == 1",),)) is None
+    program = (("rax == 1",),)
+    assert space.prediction_signature(program) is None
+    space.update({"missing": [], "excluded": []})
+    assert space.prediction_signature(program) is None
+    space.update({"missing": [row(1)]})
+    assert space.prediction_signature(program) == (b"\x01", b"\x00")
+    # A later empty trace changes the order view, not the observed union.
+    space.update({"case": []})
+    assert space.predict(program)["case"] == ()
+    assert space.prediction_signature(program) == (b"\x01", b"\x00")

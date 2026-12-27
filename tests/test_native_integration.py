@@ -666,13 +666,15 @@ def test_real_observation_plan_survives_prepare_evaluate_replay_and_publication(
     (dataset.root / 'manifest.json').write_bytes(canonical(manifest))
     replay_dataset = load_dataset(dataset.root)
     candidate = parse_candidate(dataset.patch_format, predicate, observation_count=1)
-    actual = result['cases'][0]['capture']
+    actual = next(case['capture'] for case in result['cases']
+                  if case['capture']['descriptor'] == candidate.descriptor)
+    assert actual['outcome']['outcome'] == 'normal'
     payload = read_capture_bytes(Path(actual['path']))
     state = run / 'replay' / 'actual.brch'
     state.write_bytes(payload)
     identity = {'mutation': 1, 'path': str(state), 'sha256': hashlib.sha256(payload).hexdigest(),
                 'descriptor': actual['descriptor'], 'patch_id': 0,
-                'reuse': 'exact-descriptor', 'observation': binding}
+                'reuse': 'exact-descriptor', 'observation': binding, 'finding_stopped': False}
     row = {'mutation': 1, 'patch': 1, 'source': 'cache', 'outcome': 'normal',
            'reason': None, 'capture': identity}
     with replay_dataset.validation() as validated:

@@ -1086,12 +1086,17 @@ def test_complete_replay_capture_is_available_to_standard_state_reader(
 
 
 @pytest.mark.parametrize("patch_format", ["ERM generic", "ERM CWE-805"])
-def test_vector_reuse_keeps_neutral_descriptor_and_original_selector(tmp_path, run_dir, patch_format):
+@pytest.mark.parametrize('reuse', ['full-vector-equivalent', 'exact-descriptor'])
+def test_vector_reuse_keeps_neutral_descriptor_and_original_selector(tmp_path, run_dir, patch_format, reuse):
     dataset = make_dataset(tmp_path / "states", count=3, patch_format=patch_format, binradar_run=run_dir)
     candidate = parse_candidate(patch_format,
         "s->rax >= i->begin && s->rax < i->end" if patch_format == "ERM CWE-805" else "rax > 0")
     row = capture_row(dataset, run_dir, branches=(0, 0), selector=0,
-                      descriptor="p0", reuse="full-vector-equivalent")
+                      descriptor="p0", reuse=reuse)
+    different = parse_candidate(patch_format,
+        "s->rbx >= i->begin && s->rbx < i->end" if patch_format == "ERM CWE-805" else "rax < 0")
+    with pytest.raises(replay.ReplayError, match='vector-mismatch'):
+        replay._case_result(dataset, row, different)
     result = replay._case_result(dataset, row, candidate)
     assert result["capture"]["descriptor"] == "p0"
     assert result["capture"]["patch_id"] == 0

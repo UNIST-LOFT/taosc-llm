@@ -139,12 +139,17 @@ class Backend:
         """
         previous = self._restoring
         self._restoring = self.baseline_ref is not None
-        if self._restoring and self._operation_dataset is None:
+        # Start a fresh, read-only inventory for this restoration only. Each
+        # operation still authenticates its journal payloads and vectors.
+        isolated = self._restoring and not previous and self._operation_dataset is None
+        if isolated:
             self._session.close()
         try:
             yield
         finally:
             self._restoring = previous
+            if isolated:
+                self._session.close()
 
     def check_operation(self):
         """Bound admitted work without rejecting the final allowed evaluation."""
@@ -175,9 +180,8 @@ class Backend:
         if self._operation_dataset is not None:
             yield self._operation_dataset
             return
-        scope = (self.dataset.validation(check=self.check_operation) if self._restoring
-                 else self._session.validation(self.dataset, check=self.check_operation))
-        with scope as dataset:
+        with self._session.validation(self.dataset, check=self.check_operation,
+                                      read_only=self._restoring) as dataset:
             self._operation_dataset = dataset
             try:
                 yield dataset
@@ -292,13 +296,13 @@ class Backend:
                 if capture and capture.get("complete") is True:
                     states = evaluation._validated_snapshots(dataset, capture, metadata)
                     actual, representative = capture["branches"], capture["descriptor"]
-                    if evaluation._vector(representative, states, dataset=dataset) != actual:
+                    if evaluation._borrow_vector(representative, states, dataset) != actual:
                         raise ValueError("journal representative evaluator mismatch")
                     if ((record.get("status") != "unavailable" or record.get("branches") is not None)
                             and record.get("branches") != actual):
                         raise ValueError("journal observed vector mismatch")
                     if (record.get("status") != "unavailable" and record["descriptor"] != representative
-                            and evaluation._vector(record["descriptor"], states, dataset=dataset) != actual):
+                            and evaluation._borrow_vector(record["descriptor"], states, dataset) != actual):
                         raise ValueError("journal candidate vector mismatch")
                     # A complete candidate capture wins even when it has zero hits.
                     if selected is None:
@@ -307,12 +311,12 @@ class Backend:
                 if reference and reference.get("complete") is True:
                     states = evaluation._validated_snapshots(dataset, reference, metadata)
                     actual, representative = reference["branches"], reference["descriptor"]
-                    if evaluation._vector(representative, states, dataset=dataset) != actual:
+                    if evaluation._borrow_vector(representative, states, dataset) != actual:
                         raise ValueError("journal offline representative evaluator mismatch")
                     if record["descriptor"] == representative:
                         predicted, divergence = actual, None
                     else:
-                        predicted = evaluation._vector(record["descriptor"], states, dataset=dataset)
+                        predicted = evaluation._borrow_vector(record["descriptor"], states, dataset)
                         divergence = evaluation._first_divergence(predicted, actual)
                     if (record.get("offline_branches") != predicted
                             or record.get("first_divergence") != divergence):

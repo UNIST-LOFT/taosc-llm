@@ -1911,11 +1911,17 @@ def test_nonrevision_evaluations_do_not_grow_referenced_checkpoint_work(
             return open_file(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, 'open', counted_open)
+        import weakref
         references = []
         for index in range(evaluations):
-            references.append(engine._run(((f"rax == {100 + index}",),)).reference)
+            evaluated = engine._run(((f"rax == {100 + index}",),))
+            references.append(evaluated.reference)
+            score = weakref.ref(evaluated.score)
+            del evaluated
             reads.clear()
             engine._save()
+            if index:  # Only the first equal-quality result owns the archive.
+                assert score() is None
             # Nonselected evaluations must not enter the dependency closure;
             # the writer-owned baseline and archive need no further traversal.
             checkpoint = journal.events[-1]["data"]["state"]

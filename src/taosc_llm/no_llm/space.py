@@ -451,6 +451,7 @@ class Space:
         cases = sorted(updated.keys() | self._crashes | self._normals)
         case_bits = {}
         nonempty_cases = 0
+        signature_ready = bool(flattened)
         state_cases = [0] * len(flattened)
         trace_masks = {}
         for ordinal, case in enumerate(cases):
@@ -464,6 +465,8 @@ class Space:
                 key = id(trace)
                 mask = trace_masks[key][1] if key in trace_masks else 0
                 trace_masks[key] = trace, mask | bit
+            elif case in self._crashes or case in self._normals:
+                signature_ready = False
         for trace, mask in trace_masks.values():
             for turn, position in enumerate(trace):
                 if self._check is not None and turn % 256 == 0:
@@ -530,6 +533,7 @@ class Space:
         self._snapshots = updated
         self._indices = indices
         self._union_indices = unions
+        self._signature_ready = signature_ready
         self._union_members = union_members
         self._positions = distinct
         self._case_bits = case_bits
@@ -839,7 +843,7 @@ class Space:
         Not a complete execution vector or an authorization for outcome reuse.
         Callers must independently gate incomplete/unknown execution evidence.
         """
-        if not self._flat or any(not self._union_indices.get(case) for case in self._crashes | self._normals):
+        if not self._signature_ready:
             return None
         prediction = self._prediction(clauses)
         if prediction is not None:

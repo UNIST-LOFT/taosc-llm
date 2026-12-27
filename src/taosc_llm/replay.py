@@ -344,7 +344,7 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
     """Authenticate the native-owned representative, not the caller's selector."""
     from binradar.binradar_capture import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes
     from binradar.binradar_taosc_predicates import parse_cached_snapshots
-    from .evaluation import _capture_metadata, _memo, _validated_snapshots, _vector
+    from .evaluation import _borrow_vector, _capture_metadata, _memo, _validated_snapshots
 
     identity = row.get("capture")
     if row["outcome"] in ("unavailable", "ignored"):
@@ -429,8 +429,11 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
                                **({"process_outcome": "unknown"} if identity["finding_stopped"] else {})},
                    "same_crash": row["outcome"] == "target-crash"}
         snapshots = _validated_snapshots(dataset, capture, metadata)
-        if _vector(descriptor, snapshots, dataset=dataset) != branches or \
-                _vector(candidate.descriptor, snapshots, dataset=dataset) != branches:
+        # An exact lookup can point to an earlier full-vector representative.
+        # Only equal descriptors imply the same prediction on this trace.
+        if (_borrow_vector(descriptor, snapshots, dataset) != branches
+                or (candidate.descriptor != descriptor
+                    and _borrow_vector(candidate.descriptor, snapshots, dataset) != branches)):
             raise ValueError("replay-capture-vector-mismatch")
         return capture
     except (OSError, ValueError, KeyError, RuntimeError) as exc:

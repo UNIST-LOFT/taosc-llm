@@ -394,9 +394,10 @@ def test_closed_session_restores_evidence_after_finalization_exceeds_search_time
                 resumed.load_snapshots(reference)
         cancelled.clear()
         path = Path(preserved["cases"][0]["capture"]["path"])
-        path.chmod(0o600)
-        path.write_bytes(b"corrupt")
         with resumed.restoration():
+            assert resumed.load_snapshots(reference)["function:2"][0].branch == 0
+            path.chmod(0o600)
+            path.write_bytes(b"corrupt")
             with pytest.raises(ValueError):
                 resumed.load(reference)
         assert len([event for event in journal.events if event["kind"] == "baseline"]) == 1
