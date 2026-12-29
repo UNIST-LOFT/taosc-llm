@@ -636,9 +636,11 @@ guix shell -f utils/taosc-llm/guix.scm -- \
   taosc-llm-fixture --directory /tmp/taosc-llm-guix-example
 ```
 
-The local BinRadar recipe selects the three native sources from
-`resources/patches/` and installs them under `$out/share/binradar/`, independently
-of benchmark data. It does not change the Loftix channel's pinned BinRadar package.
+The local BinRadar recipe uses the checkout's Python package, including its
+model-address helper, and installs the three native sources from
+`resources/patches/` under `$out/share/binradar/`. No sibling utility checkout
+is needed for that source input. The recipe uses Loftix's native packages
+without changing the channel's pinned BinRadar package.
 
 Installed console scripts in `taosc-llm` **0.3.3** (7 total):
 `taosc-llm-run`, `taosc-llm-no-llm`, `taosc-llm`, `taosc-llm-setup`,

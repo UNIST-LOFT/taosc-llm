@@ -131,25 +131,41 @@ This package supplies SDK imports, not npm CLI executable shims.")
                                             "resources/patches"
                                             "resources/patches/brpatch.c"
                                             "resources/patches/brpatch-cached.c"
-                                            "resources/patches/br-observation.h"
-                                            "utils" "utils/coverage_tracer.py"))
+                                            "resources/patches/br-observation.h"))
                                   (string-prefix? "binradar/" relative))))))))
     (arguments
      (substitute-keyword-arguments (package-arguments binradar)
        ((#:phases phases)
         #~(modify-phases #$phases
-            (add-after 'patch-paths 'patch-current-resource-paths
-              (lambda _
+            ;; Older channels patch files outside this checkout's package.
+            ;; Use the installed Python helper and preserve tool overrides.
+            (replace 'patch-paths
+              (lambda* (#:key inputs #:allow-other-keys)
+                (define (program name)
+                  (search-input-file inputs (string-append "bin/" name)))
                 (substitute* "binradar/paths.py"
-                  ;; Inherited gexps retain the parent's this-package-input.
-                  ;; Bind the sibling-library dependency explicitly in the local phase.
-                  (("^QASAN_QEMU_BIN = .*\n")
-                   (string-append "QASAN_QEMU_BIN = \"" #$local-stacktrace
-                                  "/bin/afl-qemu-trace\"\n"))
-                  ;; The upstream phase inlines e9tool()/e9compile() returns.
-                  ;; Retain current Python's explicit executable overrides.
-                  (("return \"[^\"]+/bin/(e9tool|e9compile)\"" _ name)
-                   (string-append "return _e9_executable(\"" name "\")"))
+                  (("^(TRACER_BIN|SOLVER_SMT_BIN|SOLVER_FUZZY_BIN|OBJDUMP_BIN|NM_BIN|LDD_BIN) = .*" _ key)
+                   (simple-format #f "~a = ~s\n" key
+                     (program (assoc-ref '(("TRACER_BIN" . "qemu-x86_64")
+                                           ("SOLVER_SMT_BIN" . "solver-smt")
+                                           ("SOLVER_FUZZY_BIN" . "solver-fuzzy")
+                                           ("OBJDUMP_BIN" . "objdump")
+                                           ("NM_BIN" . "nm")
+                                           ("LDD_BIN" . "ldd")) key))))
+                  (("^AFL_FUZZ_BIN = .*")
+                   (simple-format #f "AFL_FUZZ_BIN = ~s\n"
+                     (string-append #$aflplusplus-for-binradar "/bin/afl-fuzz")))
+                  (("^AFL_SUPPORT_DIR = .*")
+                   (simple-format #f "AFL_SUPPORT_DIR = ~s\n"
+                     (string-append #$aflplusplus-for-binradar "/bin")))
+                  (("^QASAN_QEMU_BIN = .*")
+                   (string-append "QASAN_QEMU_BIN = os.environ.get(\"BINRADAR_QASAN_QEMU\") or \""
+                                  #$local-stacktrace "/bin/afl-qemu-trace\"\n"))
+                  (("^LOFTIX_DIR = .*")
+                   "LOFTIX_DIR = os.environ.get('BINRADAR_LOG_DIR', '.')\n")
+                  (("^BENCHMARK_SCRIPTS = .*")
+                   (simple-format #f "BENCHMARK_SCRIPTS = Path(~s)\n"
+                     (search-input-directory inputs "share/binradar/benchmarks/scripts")))
                   (("^BRPATCH_SOURCE = .*\n")
                    (string-append "BRPATCH_SOURCE = Path(\"" #$output
                                   "/share/binradar/brpatch.c\")\n"))
@@ -160,7 +176,12 @@ This package supplies SDK imports, not npm CLI executable shims.")
                    (string-append "BR_OBSERVATION_SOURCE = Path(\"" #$output
                                   "/share/binradar/br-observation.h\")\n"))
                   (("_guix_e9_bin_dir\\(\\) / name")
-                   (string-append "Path(\"" #$e9patch "/bin\") / name")))))
+                   (string-append "Path(\"" #$e9patch "/bin\") / name")))
+                (substitute* "binradar/binradar_setup.py"
+                  (("^( *) shutil.copy\\(.*, (.*)\\)" cp indent dest)
+                   (simple-format #f "~a\n~a os.chmod(~a, 0o644)" cp indent dest))
+                  (("\"just\"") (simple-format #f "~s" (program "just")))
+                  (("\"objdump\"") (simple-format #f "~s" (program "objdump"))))))
             (add-after 'install 'install-runtime-resources
               (lambda _
                 (for-each
@@ -187,6 +208,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
     (inputs
      (modify-inputs (package-inputs binradar)
        (prepend taosc gcc-toolchain coreutils grep sed bash-minimal)
+       (delete "binradar-utils")
        (replace "aflplusplus-for-binradar-stacktrace" local-stacktrace)))
     (propagated-inputs
      (append (package-propagated-inputs binradar)
