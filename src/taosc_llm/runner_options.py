@@ -76,8 +76,9 @@ def parse_args(argv=None) -> argparse.Namespace:
         prog="taosc-llm-run", allow_abbrev=False,
         description="Run generation, dataset preparation and bounded synthesis in a private run directory.",
     )
-    parser.add_argument("--mode", choices=("no-llm", "manual", "llm", "paired"), default="no-llm",
-                        help="paired: run no-llm then llm on one live selected-ERM producer; "
+    parser.add_argument("--mode", choices=("no-llm", "manual", "llm", "paired", "single"), default="no-llm",
+                        help="single: check a selected fixed patch with PROBE + BINRADAR only (not FINAL); "
+                             "paired: run no-llm then llm on one live selected-ERM producer; "
                              "requires --observation-plan or --prepared-run, and --provider-env")
     parser.add_argument("--subject", type=Path)
     parser.add_argument("--workdir", type=Path)
@@ -109,11 +110,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--stop-after", choices=("observations", "preparation", "generation", "dataset", "warm", "synthesis"),
                         default="synthesis", help="observations: plan only; preparation: plan and freeze the neutral build")
     parser.add_argument("--run-prefix", type=_prefix,
-                        help="default taosc-llm-no-llm-out (no-llm), taosc-llm-paired (paired), otherwise taosc-llm-out")
+                        help="default taosc-llm-no-llm-out (no-llm), taosc-llm-paired (paired), "
+                             "post-patch-single (single), otherwise taosc-llm-out")
     parser.add_argument("--run-id", type=_run_id,
                         help="n=new (default), decimal=exact numbered run, l=latest with --resume")
     parser.add_argument("--resume", action="store_true",
-                        help="resume an initialized no-llm search, never regenerate evidence or snapshots")
+                        help="resume an initialized no-llm search or start a fresh verification attempt for a selected Single")
     parser.add_argument("--predicate")
     parser.add_argument("--provider-env", type=Path)
     parser.add_argument("--pi-sdk-root", type=Path)
@@ -162,6 +164,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     search_names += ("search_policy", "partial_stall_evaluations", "objective_stall_evaluations")
     args = parser.parse_args(argv)
 
+    if args.mode == "single" and (args.stop_after != "synthesis" or args.dataset is not None
+            or args.concrete_only or args.binradar_run is not None or args.replay_socket is not None
+            or args.mount_namespace or args.plan_observations or args.observation_plan is not None
+            or args.prepared_run is not None):
+        parser.error("--mode single requires a selected workdir without ERM stages, replay or --concrete-only")
     if args.llm_slot_dir is not None and args.llm_slots is None:
         parser.error("--llm-slot-dir requires --llm-slots")
     if args.llm_slots is not None:
@@ -262,7 +269,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     if args.max_rounds is None and args.mode in ("llm", "paired"):
         args.max_rounds = 4
     if args.run_prefix is None:
-        args.run_prefix = {"no-llm": "taosc-llm-no-llm-out", "paired": "taosc-llm-paired"}.get(args.mode, "taosc-llm-out")
+        args.run_prefix = {"no-llm": "taosc-llm-no-llm-out", "paired": "taosc-llm-paired",
+                           "single": "post-patch-single"}.get(args.mode, "taosc-llm-out")
     if args.run_id is None:
         args.run_id = "n"
     args.cwd = Path(os.getcwd())

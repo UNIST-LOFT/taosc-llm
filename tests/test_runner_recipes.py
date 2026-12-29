@@ -399,6 +399,29 @@ def test_invalid_namespace_setting_never_launches_a_producer(recipe_environment,
     assert not capture.exists()
 
 
+def test_batch_single_only_dispatches_fixed_artifacts(tmp_path, recipe_environment, monkeypatch, benchmark):
+    if shutil.which("parallel") is None:
+        pytest.skip("GNU Parallel is not installed")
+    subject, capture = recipe_environment
+    _copy_batch_justfile(benchmark, tmp_path / "Justfile")
+    fixed = tmp_path / "fixed"
+    (fixed / "selected work").mkdir(parents=True)
+    shutil.copyfile(subject / "Justfile", fixed / "Justfile")
+    (fixed / "selected work/patch-selection.json").write_text('{"status":"selected","selection":"single"}')
+    (tmp_path / "subjects.list").write_text(f"{subject.name}\nfixed\nmissing\nfixed\n")
+    monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "1")
+    monkeypatch.setenv("BINRADAR_EXPERIMENT_PROGRESS", str(tmp_path / "single.json"))
+    result = subprocess.run(["just", "post-patch", "single", "selected work", "subjects.list"],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    args = json.loads(capture.read_text())
+    assert args[args.index("--mode") + 1] == "single"
+    assert args[args.index("--progress-file") + 1] == str(tmp_path / "single.json")
+    assert not {"--provider-env", "--prepared-run", "--mount-namespace", "--llm-slots", "--rea"}.intersection(args)
+    rows = (tmp_path / "logs/post-patch-single/latest.tsv").read_text().splitlines()
+    assert len(rows) == 2 and "fixed/Justfile" in rows[1]
+
+
 def test_batch_paired_dispatches_one_job_per_selected_erm(tmp_path, recipe_environment, monkeypatch, benchmark):
     monkeypatch.setenv("TAOSC_LLM_MOUNT_NAMESPACE", "1")
     if shutil.which("parallel") is None:
@@ -536,7 +559,8 @@ def paired(plan):
         stage = pair_stage
 
 event("start")
-print(f"fixture stdout {subject} {stage}", flush=True)
+if stage != "post-patch-single":
+    print(f"fixture stdout {subject} {stage}", flush=True)
 print(f"fixture stderr {subject} {stage}", file=sys.stderr, flush=True)
 try:
     wait_gate(stage)
@@ -560,7 +584,18 @@ try:
                 "status": "selected", "selection": config.get("family", "erm")})))
     else:
         patch, plan = map(Path, args)
-        if stage == "post-patch-plan":
+        if stage == "post-patch-single":
+            assert json.loads((patch / 'patch-selection.json').read_text())['selection'] == 'single'
+            assert 'BINRADAR_EXPERIMENT_LLM_SLOTS' not in os.environ
+            progress('single:single-mutation')
+            verdict = config.get('mutation', 'not_rejected')
+            if verdict == 'failed':
+                sys.exit(1)
+            print(json.dumps(dict(mode='single', status='finished', exit_code=0,
+                verified=False, binradar_verification=verdict,
+                verification=dict(kind='mutation', final_observed=False, status=verdict))))
+            progress('finished', 'finished')
+        elif stage == "post-patch-plan":
             plan.parent.mkdir(parents=True, exist_ok=True)
             plan.mkdir()
         elif stage == "post-patch-paired":
@@ -752,6 +787,37 @@ def test_experiment_restarts_selected_subjects_without_rewriting_upstream(
     status = experiment.command('status', str(campaign))
     assert status.returncode == 0 and 'completed 2/2' in status.stdout
     assert 'SKIPPED' in status.stdout
+
+
+@pytest.mark.parametrize('paired', [False, True])
+def test_single_only_rerun_preserves_upstream_and_rejects_invalid_results(tmp_path, experiment, paired):
+    outcomes = {'fixed': 'not_rejected', 'counterexample': 'rejected', 'gap': 'unavailable',
+                'broken': 'failed', 'invalid': 'verified'}
+    subjects = [*outcomes, 'erm']
+    experiment.prepare(*subjects, settings={name: {'family': 'single', 'mutation': outcome}
+                                           for name, outcome in outcomes.items()})
+    for subject in subjects:
+        patch = tmp_path / subject / 'patch'
+        patch.mkdir()
+        (patch / 'patch-selection.json').write_text(json.dumps({
+            'status': 'selected', 'selection': 'erm' if subject == 'erm' else 'single'}))
+    result = experiment.command('run', 'work', 'patch', '--from-stage', 'post-patch-single',
+                                *(['--paired'] if paired else []))
+    assert result.returncode == 1, result.stderr
+    campaign = _campaign(tmp_path)
+    state = json.loads((campaign / 'state.json').read_text())['subjects']
+    assert all(cell['status'] == 'skipped' for cell in state['erm'].values())
+    assert {(e['subject'], e['stage']) for e in _fixture_events(tmp_path)} == {
+        (subject, 'post-patch-single') for subject in outcomes}
+    for name, outcome in outcomes.items():
+        assert state[name]['binradar-select-patch']['status'] == 'skipped'
+        assert state[name]['binradar-select-patch']['selection'] == 'single'
+        cell = state[name]['post-patch-single']
+        if name in ('broken', 'invalid'):
+            assert cell['status'] == 'failed' and 'verification' not in cell
+        else:
+            assert cell['status'] == 'ok' and cell['verification'] == outcome
+            assert outcome.upper() in result.stdout
 
 
 def test_experiment_reentry_isolates_bad_selections_and_missing_preparation(tmp_path, experiment):
@@ -1134,6 +1200,8 @@ def test_experiment_selection_failures_logs_and_monitoring(tmp_path, experiment)
                        for event in _fixture_events(tmp_path))
     assert all(state["subjects"]["fixed"][stage]["status"] == "skipped"
                for stage in _CAMPAIGN_STAGES[3:])
+    assert state["subjects"]["fixed"]["post-patch-single"]["verification"] == "not_rejected"
+    assert state["subjects"][ready]["post-patch-single"]["status"] == "skipped"
     assert not (tmp_path / "fixed" / paths[2]).exists()
     assert state["subjects"][failed]["post-patch-no-llm"]["status"] == "failed"
     assert state["subjects"][failed]["post-patch-llm"]["status"] == "ok"
@@ -1335,7 +1403,7 @@ def test_paired_experiment_only_limits_llm_synthesis_and_reports_waiters(tmp_pat
     campaign = _campaign(tmp_path)
     manifest = json.loads((campaign / "manifest.json").read_text())
     assert manifest["mode"] == "paired"
-    assert manifest["stages"] == [*_CAMPAIGN_STAGES[:4], "post-patch-paired"]
+    assert manifest["stages"] == [*_CAMPAIGN_STAGES[:3], "post-patch-single", "post-patch-plan", "post-patch-paired"]
     assert manifest["llm_slot_dir"] == str(tmp_path / "llm slots")
     assert (manifest["llm_jobs"], manifest["llm_slots"]) == (1, 3)
     state = json.loads((campaign / "state.json").read_text())
@@ -1385,6 +1453,7 @@ def test_paired_experiment_keeps_completed_arm_and_stops_failed_pair(tmp_path, e
     assert state["subjects"]["failed"]["post-patch-paired"]["status"] == "failed"
     assert state["subjects"]["ready"]["post-patch-paired"]["status"] == "ok"
     assert state["subjects"]["fixed"]["post-patch-paired"]["status"] == "skipped"
+    assert state["subjects"]["fixed"]["post-patch-single"]["verification"] == "not_rejected"
     if failure == "no-llm":
         assert not any(row["subject"] == "failed" and row["stage"] == "post-patch-llm"
                        for row in _fixture_events(tmp_path))

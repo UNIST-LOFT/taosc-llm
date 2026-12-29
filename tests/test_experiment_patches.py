@@ -117,6 +117,28 @@ def test_single_selection_checks_saved_trials_and_keeps_native_outcomes_separate
     assert 'no longer matches' in reader(*key)[0]['error']
 
 
+def test_single_mutation_uses_pinned_attempt_and_keeps_native_cases(tmp_path, reader):
+    view = importlib.import_module('experiment_patch_view')
+    patch = tmp_path / 'patch'
+    marker = selected_single(patch, observations=[{'id': 1, 'scope': 'target', 'status': 'repaired',
+                              'original': {'outcome': 'crash'}, 'candidate': {'outcome': 'normal'}}])
+    root = patch / 'out/post-patch-single-00000'
+    record = runner(root, mode='single', selection_workdir=str(patch), patch_selection=marker,
+                    status='finished', exit_code=0, verified=False, binradar_verification='rejected',
+                    verification=dict(kind='mutation', status='rejected', final_observed=False, reason='same-crash',
+                                      iteration=2, coverage={'binradar-coverage': 'partial', 'observed': 1}))
+    campaign = tmp_path / 'campaign'
+    save(campaign / 'post-patch-single/a', record)
+    key = (campaign, 'a', 'post-patch-single', 'single')
+    arm = reader(*key)[0]['arms']['single']
+    assert arm['native_counts']['target_normal'] == 1 and arm['case_rows'][0]['activation'] == 'repaired'
+    assert arm['verified'] is False and arm['mutation_iteration'] == 2
+    card = view._card('single', dict(arm, stage='ok'), {})
+    assert 'Mutation: rejected' in card and 'same-crash' in card and 'partial' in card
+    runner(root, status='running')
+    assert 'changed since this campaign' in reader(*key)[0]['error']
+
+
 def test_single_concrete_rates_distinguish_nonactivation_from_vector_equality(tmp_path, reader):
     view = importlib.import_module('experiment_patch_view')
     def normal(i, before, after):

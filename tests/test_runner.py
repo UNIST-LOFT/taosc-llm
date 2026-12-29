@@ -593,15 +593,23 @@ def selected_contract(tmp_path, monkeypatch):
             coverage = "partial" if contract["outcome"] == "partial" else "complete"
             final = (f"[final] [verifier] [patch 1] [res {verdict}]\n"
                      f"[final] [binradar] [patch 1] [res {verdict}] [reason none] [iter -1]\n"
-                     f"[final] [coverage] [binradar-coverage {coverage}] [collection-complete true]\n"
+                     f"[final] [coverage] [binradar-coverage {coverage}] [collection-complete true] "
+                     f"[fault-reference-valid {'false' if contract['outcome'] == 'no-reference' else 'true'}]\n"
                      "[final] [done] [prefix run] [id 0] [remaining_patches [1]] "
-                     "[binradar_remaining_patches [1]]\n")
+                     "[binradar_remaining_patches [1]] [issues false] [failed-phases none] "
+                     f"[wall-time-reached {'true' if contract['outcome'] == 'cutoff' else 'false'}]\n")
             if contract.get("incomplete_final") or contract["outcome"] == "incomplete-final":
                 final = final.split("[final] [done]", 1)[0]
             text = (f"from pathlib import Path; assert Path.cwd()==Path({str(private)!r}); "
                     f"p=Path({str(output)!r}); p.mkdir(); ")
             if contract["outcome"] != "missing-final":
                 text += f"(p/'final.sbsv').write_text({final!r}); "
+                if contract["outcome"] in ("verified", "no-concrete"):
+                    from binradar import binradar_evidence as evidence
+                    count = int(contract["outcome"] == "verified")
+                    path = private / "verifier.br"
+                    evidence.write_verifier(path, [evidence.VerifierPatchResult(1, True, count, count, {})])
+                    text += f"Path({str(path)!r}).rename(p/'verifier.br'); "
             if contract.get("hold_stage") != module:
                 text += f"raise SystemExit({1 if contract['outcome'] == 'failed' else 0})"
         if contract.get("hold_stage") == module:
@@ -638,7 +646,8 @@ def test_selected_single_all_modes_verify_without_model_or_erm_requirements(
 
 @pytest.mark.parametrize("outcome,code,status,final", [
     ("rejected", 0, "rejected", True), ("setup-rejected", 0, "rejected", False),
-    ("partial", 0, "unavailable", True),
+    ("partial", 0, "unavailable", True), ("no-reference", 0, "unavailable", True),
+    ("cutoff", 0, "unavailable", True), ("no-concrete", 0, "unavailable", True),
     ("failed", 1, "failed", True), ("missing-final", 1, "failed", False),
     ("incomplete-final", 1, "failed", True), ("changed-artifact", 1, "failed", False),
 ])
@@ -695,6 +704,120 @@ def test_selected_single_supervisory_stops_finish_verification_and_keep_actual_f
     else:
         assert "final_result" not in verification and "verifier" not in verification
     assert json.loads((output / "run.json").read_text()) == result
+
+
+@pytest.fixture
+def mutation_selection(selected_contract, monkeypatch):
+    """Admit through the real lightweight loader; only the native child is substituted."""
+    import hashlib
+    from binradar.patch_selection import load_patch_selection
+    from taosc_llm import runner
+
+    contract = selected_contract
+    work, marker = contract['workdir'], contract['selection']
+    env = (work / 'config.env').read_text() + 'PATCH_LOC=0x401000\n'
+    files = {'fixture.brpatched.json': '{}', 'fixture.brpatched.e9map.json': 'map',
+             'fixture.brpatched.brobs.json': 'binding', 'original-evidence.json': '{}',
+             'generate-concrete.env': env, 'binradar.env': env + 'BINRADAR_PATCH_KIND=taosc-specialized\n'
+             'TOTAL_PATCHES=1\nFILTER_TOTAL_PATCHES=1\n'}
+    for name, text in files.items():
+        (work / name).write_text(text)
+        marker['artifacts'][name] = {'path': name, 'sha256': hashlib.sha256(text.encode()).hexdigest()}
+    concrete = {'path': str(work / 'out/br-gen-con'), 'original_sha256': marker['artifacts']['fixture.orig']['sha256']}
+    marker.update(concrete=concrete, concrete_run=concrete['path'], source_concrete=concrete,
+                  target={'poc': marker['artifacts']['poc/input']}, trials=[])
+    (work / 'patch-selection.json').write_text(json.dumps(marker))
+    monkeypatch.setattr(runner, 'load_patch_selection', load_patch_selection)
+    return contract
+
+
+@pytest.mark.parametrize('outcome', ['not_rejected', 'rejected', 'unavailable', 'missing', 'failed'])
+def test_single_mutation_runs_selected_candidate_without_setup_or_final(
+        tmp_path, capsys, monkeypatch, mutation_selection, outcome):
+    from io import BytesIO
+    from binradar import binradar_evidence as evidence
+    from taosc_llm import runner
+
+    work = mutation_selection['workdir']
+    source = (work / 'patch-selection.json').read_bytes()
+    stream = BytesIO()
+    evidence._write_header(stream, evidence.EvidenceKind.BINRADAR)
+
+    def group(patch, crash):
+        return (evidence.BINRADAR_GROUP_STRUCT.pack(patch, 2 if crash else 1, 0, int(crash),
+                                                  0x401000 if crash else 0, 1, 1) + bytes([patch, patch]))
+
+    for attempt, groups in [(1, [group(0, True)]), (2, [group(0, True), group(1, outcome == 'rejected')])]:
+        evidence._write_frame(stream, evidence.RecordType.BINRADAR_ITERATION,
+                              evidence.BINRADAR_ITERATION_STRUCT.pack(attempt, len(groups)) + b''.join(groups), flags=1)
+    reason = 'wall-time-reached' if outcome == 'unavailable' else 'exhausted'
+    progress = (f'[binradar] [stop] [prefix run] [id 0] [reason {reason}] [collection-complete true] '
+                '[attempt 2] [remaining 0] [committed 2] [discarded 0] [representative-runs 3] '
+                '[representative-runs-partial false] [planned 1] [attempted 2] [mutation-attempted 1] '
+                '[mutation-discarded 0] [mutation-committed 1] [mutation-pending 0] [queued 0]\\n')
+
+    def command(module, *values):
+        assert module == 'binradar.cli'
+        return [sys.executable, '-c', f'''
+from pathlib import Path
+import sys
+args = sys.argv[1:]
+assert args[args.index('--run-single-phase') + 1] == 'binradar'
+assert '--generate-binradar' not in args and '--replay-server' not in args
+assert args[args.index('--timeout') + 1] == '12'
+assert args[args.index('--forkserver-child-timeout') + 1] == '3'
+assert args[args.index('--binradar-representative-budget') + 1] == '20'
+assert Path('fixture.brpatched').read_bytes() == b'selected fixed fixture'
+assert Path('fixture.brpatched.e9map.json').read_text() == 'map'
+assert Path('fixture.brpatched.brobs.json').read_text() == 'binding'
+assert Path('poc/input').read_bytes() == b'fixture'
+assert not Path('fixture.brcached').exists() and not Path('out').exists()
+output = Path(args[args.index('--output') + 1])
+output.mkdir()
+(output / 'progress.sbsv').write_text({progress!r})
+if {outcome != 'missing'}:
+    (output / 'binradar.br').write_bytes({stream.getvalue()!r})
+raise SystemExit({int(outcome == 'failed')})
+''', *map(str, values)]
+
+    monkeypatch.setattr(runner, '_python', command)
+    code = main(['--mode', 'single', '--workdir', str(work), '--generation-timeout', '12',
+                 '--forkserver-child-timeout', '3', '--binradar-representative-budget', '20'])
+    record = json.loads(capsys.readouterr().out)
+    failed = outcome in ('missing', 'failed')
+    assert code == int(failed), record.get('error')
+    assert record['binradar_verification'] == ('failed' if failed else outcome)
+    verification = record['verification']
+    assert verification['status'] == record['binradar_verification'] and verification['kind'] == 'mutation'
+    assert record['verified'] is verification['final_observed'] is False
+    assert record['sources']['owns_binradar'] and not record['sources']['owns_concrete']
+    assert record['publication'] == mutation_selection['selection']['publication']
+    assert not (Path(verification['run_directory']) / 'final.sbsv').exists()
+    assert (work / 'patch-selection.json').read_bytes() == source
+    if not failed:
+        assert verification['coverage']['observed'] == 1
+        assert verification['iteration'] == (2 if outcome == 'rejected' else None)
+
+
+@pytest.mark.parametrize('name', ['fixture.brpatched', 'fixture.orig', 'poc/input', 'binradar.env',
+                                  'fixture.brpatched.e9map.json', 'fixture.brpatched.brobs.json'])
+def test_single_mutation_refuses_drift_before_execution(mutation_selection, capsys, name):
+    work = mutation_selection['workdir']
+    (work / name).write_bytes(b'changed')
+    assert main(['--workdir', str(work), '--mode', 'single']) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert 'checksum mismatch' in result['error'] and name in result['error']
+    assert result['verified'] is False and not mutation_selection['calls']
+
+
+def test_single_mutation_rejects_erm_instead_of_entering_synthesis(selected_contract, tmp_path, capsys):
+    work = selected_contract['workdir']
+    marker = selected_contract['selection']
+    marker.update(selection='erm', patch_format='ERM generic')
+    (work / 'patch-selection.json').write_text(json.dumps(marker))
+    output = tmp_path / 'output'
+    assert main(['--mode', 'single', '--workdir', str(work), '--output', str(output)]) == 1
+    assert 'requires a selected Single' in capsys.readouterr().err and not output.exists()
 
 
 def test_selected_single_resume_reauthenticates_and_uses_fresh_scratch(

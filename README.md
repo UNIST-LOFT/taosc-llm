@@ -10,7 +10,7 @@ same cached runtime (BRCH v4 writes; v3 and v4 reads):
 
 > **Boundaries:**
 > - Single-first patch selection belongs to BinRadar (`binradar-select-patch`); `taosc-llm` consumes its authenticated `patch-selection.json` and has no legacy `taosc-llm-patch` shim.
-> - ERM synthesis evaluation is rejection-only (`verified=false`), not proof of repair or BinRadar `FINAL`. (For an authenticated **Single** selection, `taosc-llm-run` bypasses synthesis and runs ordinary BinRadar setup/FINAL.)
+> - ERM synthesis and Single mutation checks are rejection-only (`verified=false`), not proof of repair or BinRadar `FINAL`. Ordinary Single setup/FINAL remains a separate runner path.
 > - Native execution runs under the caller's container permissions and limits—not a security sandbox.
 
 Mutation imports support current `coverage-v8` compact v5 / feedback v4 captures
@@ -96,7 +96,8 @@ Add `--rea /path/to/rea` to include static analysis, or `--provider-env /abs/pro
 `taosc-llm-run` (`python -m taosc_llm.runner`) is the main entry point for running
 end-to-end synthesis experiments. Supported modes are `--mode no-llm` (default),
 `--mode llm`, and `--mode manual`. For a matched comparison on one live producer,
-`--mode paired` runs the no-LLM and LLM modes in order.
+`--mode paired` runs the no-LLM and LLM modes in order. `--mode single` is a
+verification-only mode for a fixed Single, not another synthesis engine.
 
 ### Single-first selector
 
@@ -111,7 +112,8 @@ guix shell taosc -- \
 ```
 
 When `taosc-llm-run` is pointed at `X-patch`:
-- **Selected Single**: skips dataset/cache/synthesis and runs ordinary BinRadar setup + `FINAL` verification in fresh attempt-local scratch. Only a completed `FINAL` with full concrete and mutation verdicts sets `verified=true`.
+- **Selected Single, mutation only**: `taosc-llm-run --mode single --workdir X-patch` runs `PROBE` then `--run-single-phase binradar` in fresh scratch. It checks the selected `.brpatched` (patch 0 vs candidate 1), not a rebuilt patch or a neutral ERM cache. It does not rerun concrete generation, call a provider, or write `FINAL`. Use matching BinRadar and runner checkouts.
+- **Selected Single, ordinary verification**: without `--mode single`, the default runner skips synthesis and runs ordinary BinRadar setup + `FINAL` in fresh scratch. Only a completed, uncut `FINAL` with actual concrete evidence, a valid mutation reference, both verdicts verified and complete mutation coverage can set `verified=true`.
 - **Selected ERM**: automatically reuses the authenticated concrete corpus from `patch-selection.json` without mutating `X-patch`, and proceeds to observation import/planning, caching, and predicate synthesis.
 
 Normal controls must remain normal without any fired repair branch, including
@@ -121,6 +123,21 @@ Schema-4/v1 **ERM** directories remain usable after full source/corpus/artifact
 and original/trial evidence authentication, without rewriting saved metadata.
 Schema-4 Singles require fresh selection into a new output. The read-only
 collector also reports schemas 2/3 without conferring execution admission.
+
+Mutation-only attempts write `X-patch/out/post-patch-single-NNNNN/run.json`.
+`verification.run_directory` points to the attempt's `progress.sbsv` and
+`binradar.br`. `verification.status` and `binradar_verification` report:
+
+- `rejected`: a committed same-target or introduced-target crash; `reason` and `iteration` identify the first witness, even if the run later reaches its budget.
+- `not_rejected`: a valid artifact baseline and a complete nonempty mutation sweep with comparable outcomes. Normal branch differences are counted separately, not proof that normal behavior was preserved.
+- `unavailable`: no usable baseline, no candidate observations, incomplete coverage or unclassified outcomes. `coverage` records the stop reason and observed/committed counts.
+
+These completed outcomes exit 0. Operational errors exit nonzero and never
+promote a partial attempt. `--generation-timeout` must be positive; use
+`--forkserver-child-timeout` and `--binradar-representative-budget` to bound a
+fresh run. `--mode single --resume --output RUN` starts a fresh attempt for the
+same selection, not a continuation of an earlier queue. Neither the selection
+nor its `verified=false` publication is rewritten.
 
 ### Extended observations after selection
 
@@ -215,6 +232,8 @@ fresh pair. `--dataset`, `--binradar-run`, `--replay-socket`, `--concrete-only`,
 From a subject directory (`benchmarks/loftix/<project>/<cve>`):
 ```sh
 w=workdir-0.3.0-alpha.1-init-patch
+just post-patch single "$w"      # selected Single only; no provider or plan
+# For a selected ERM instead:
 just post-patch plan "$w"        # plan and freeze setup; use a fresh run directory
 just post-patch no-llm "$w"
 just post-patch llm "$w"
@@ -228,8 +247,11 @@ from `benchmarks/` to interleave both cohorts under one shared job budget.
 In that mode, prefix subjects in `--exp-list` with `loftix/` or `arvo/`.
 Defaults: `workdir`,
 `WORKDIR-patch`, `PATCHDIR/out/observations`, relative to each subject. This
-streams each subject through init, concrete generation, selection and ERM
-preparation without waiting for slower subjects. Preparation releases independent
+streams each subject through init, concrete generation and selection without
+waiting for slower subjects. Singles run `post-patch-single` (MUT) once under
+`--jobs`, including in paired campaigns. `--from-stage post-patch-single` checks
+only retained Singles without provider calls; planning and synthesis restarts
+skip them. ERM preparation releases independent
 `no-llm` and `llm` jobs. The campaign defaults to `--jobs 50` ordinary jobs,
 `--llm-jobs 10` independent LLM runners, and `--llm-slots 3` simultaneous LLM
 syntheses. Explicit flags override `BINRADAR_EXPERIMENT_JOBS`,
@@ -295,6 +317,9 @@ For existing selections, use the separate batch stages instead. Skip `plan`
 when reusing a completed preparation. From `benchmarks/loftix/` across `exp.list`:
 ```sh
 w=workdir-0.3.0-alpha.1-init-patch
+just post-patch-list "$w" exp.list single
+just post-patch single "$w" exp.list 4
+# For ERMs instead:
 just post-patch-list "$w" exp.list
 TAOSC_LLM_OBSERVATION_TIMEOUT=1800 just post-patch plan "$w" exp.list 4
 just post-patch no-llm "$w" exp.list 4
@@ -341,9 +366,9 @@ uv run --project utils/taosc-llm taosc-llm-run \
 
 | Option | Default / Behavior |
 |---|---|
-| `--mode` | `no-llm` (default), `llm`, `manual`, or `paired` (selected ERM comparison). |
+| `--mode` | `no-llm` (default), `llm`, `manual`, `paired` (selected ERM comparison), or `single` (fixed-artifact mutation only). |
 | `--subject` / `--workdir` | `--subject` defaults to cwd; `--workdir` defaults to `workdir-0.1.24` relative to subject. |
-| `--output` / `--run-prefix` | Without `--output`, allocates `<workdir>/out/<prefix>-00000` (`taosc-llm-no-llm-out` for `no-llm`, `taosc-llm-paired` for `paired`, `taosc-llm-out` otherwise). |
+| `--output` / `--run-prefix` | Without `--output`, allocates `<workdir>/out/<prefix>-00000` (`taosc-llm-no-llm-out` for `no-llm`, `taosc-llm-paired` for `paired`, `post-patch-single` for `single`, `taosc-llm-out` otherwise). |
 | `--stop-after` | `observations` (analysis only), `preparation` (analysis + neutral build), `generation`, `dataset`, `warm`, or `synthesis` (default). |
 | `--prepared-run DIR` | Reuse a completed preparation; no new E9 build. Independent runs own separate resident producers and outputs. |
 | `--mount-namespace` | Off by default. Give the owned mutation producer a private Linux user/mount namespace and stable `/mnt` workdir; see below. |
@@ -570,6 +595,10 @@ before a provider failure or cancellation.
 Example:
 
 ```sh
+# Single mutation results; bare selections without an attempt remain not_run
+uv run --project utils/taosc-llm taosc-llm-collect-results \
+  --exp benchmarks/loftix/exp.list --workdir workdir-patch --mode single --format tsv --output -
+
 # Collect post-patch no-LLM cohort results to TSV
 uv run --project utils/taosc-llm taosc-llm-collect-results \
   --exp benchmarks/loftix/exp.list \
@@ -590,7 +619,7 @@ uv run --project utils/taosc-llm taosc-llm-collect-results \
 ```
 
 - For `just post-patch paired`, use `--run-prefix post-patch-paired-no-llm --mode no-llm` and `--run-prefix post-patch-paired-llm --mode llm`. Match the same pair, not unrelated latest successes.
-- `--mode` accepts `all`, `no-llm`, `llm`, `manual`, or `single` (reports selected Single workdirs and their verification runners separately from ERM synthesis).
+- `--mode` accepts `all`, `no-llm`, `llm`, `manual`, or `single`. Single discovery defaults to prefix `post-patch-single`; pass the original `--run-prefix` to report other verification runners. Full output separates `verification_kind`, `mutation_coverage`, `mutation_reason`, `mutation_iteration`, committed/observed counts and normal branch differences from selector observations and `final_observed`. Compact output includes the BinRadar verdict, mutation coverage and reason.
 - `--runs latest` (default) picks the highest numeric run (including failed runs); `--runs all` emits every run. Use `-n` to omit the subject column for side-by-side spreadsheet diffs.
 - Compact output includes `observation_fallback`, the original `observation_analysis_status`, and literal `target_status`. `target_absent` means only that no target crash was observed in the known candidate outcomes: it is neither a repair/success verdict nor a failure because other crashes remain. Lifecycle, publication, unknown outcomes, other crashes and recorded verification remain separate fields in full output.
 - Full log/JSON/CSV/TSV output also includes `observation_slots`, `observation_plan_source`, `observation_plan_reason`, `binradar_skipped_reason`, `checkpoint_predicate`, and `checkpoint_status`, copied from saved runner/synthesis metadata only. `checkpoint_predicate`/`checkpoint_status` surface an unpublished best evaluated checkpoint (for example after a first-round budget or provider failure) without promoting it into `predicate`, `publication_status`, or `final_admission`. `observation_fallback=true` records `observation_plan.k0_fallback=true` or the historical skip reason `observation-k0-fallback`; ordinary `no_additional_separating_slot` K=0 plans are not fallback. Explicit false or an ordinary admitted analysis status yields false; missing legacy evidence stays null (blank in CSV/TSV), not false. A selected Single's `not_applicable` / `selected-single` metadata is separate from fallback and does not invent observed target metrics.

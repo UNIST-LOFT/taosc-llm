@@ -1002,6 +1002,34 @@ def test_single_runner_cli_filters_actual_artifact_not_requested_synthesis_mode(
     assert (root / "run.json").read_bytes() == before
 
 
+def test_single_mode_finds_mutation_attempt_without_promoting_it_to_final(tmp_path):
+    selected = tmp_path / 'fixture/patch'
+    marker = selected_single(selected)
+    root = selected / 'out/post-patch-single-00001'
+    run = {'engine': 'taosc-llm-run', 'mode': 'single', 'status': 'finished', 'exit_code': 0,
+           'patch_selection': marker, 'selection_workdir': str(selected), 'verified': False,
+           'binradar_verification': 'rejected',
+           'verification': {'kind': 'mutation', 'status': 'rejected', 'final_observed': False,
+                            'reason': 'same-crash', 'iteration': 3,
+                            'coverage': {'binradar-coverage': 'partial', 'stop-reason': 'wall-time-reached',
+                                         'observed': 2, 'mutation-committed': 2}}}
+    save(root / 'run.json', run)
+    exp = tmp_path / 'exp.list'
+    exp.write_text('fixture\nother\n')
+    save(tmp_path / 'other/patch/patch-selection.json', {'status': 'selected', 'selection': 'erm'})
+    output = tmp_path / 'result.json'
+    assert main(['--exp', str(exp), '--workdir', 'patch', '--mode', 'single', '--format', 'json',
+                 '--output', str(output)]) == 0
+    row, = json.loads(output.read_text())['rows']
+    assert row['binradar_verification'] == 'rejected' and row['verified'] is row['final_observed'] is False
+    assert (row['mutation_reason'], row['mutation_iteration']) == ('same-crash', 3)
+    assert (row['mutation_coverage'], row['mutation_observed']) == ('partial', 2)
+    assert row['target_status'] == 'not_observed'
+    save(root / 'run.json', dict(run, verified=True))
+    invalid = collect(root)
+    assert invalid['collection_error'] and invalid['verified'] is None
+
+
 def test_selected_single_without_runner_is_not_an_unsupported_or_verified_run(tmp_path):
     subject_root = tmp_path / "subject"
     workdir = subject_root / "workdir-patch"

@@ -168,6 +168,8 @@ def _subject_preflight(args, patch_format, subject: Path) -> None:
 
 def _bind_selection(args, expected=None) -> dict:
     selection = load_patch_selection(args.workdir)
+    if args.mode == "single" and selection["selection"] != "single":
+        raise SelectionError("--mode single requires a selected Single artifact")
     if expected is not None and selection != expected:
         raise SelectionError("selected patch identity changed since the recorded run")
     concrete = args.workdir / selection["concrete_run"]
@@ -176,6 +178,57 @@ def _bind_selection(args, expected=None) -> dict:
     args.concrete_run = concrete
     args._patch_selection = selection
     return selection
+
+
+def _stage_single_mutation(source: Path, private: Path, selection: dict) -> None:
+    """Use the selected executable, not another setup build or ERM cache."""
+    from contextlib import redirect_stdout
+    from binradar import binradar_setup, binradar_utils, observation_plan
+    from binradar.binradar_taosc_predicates import PATCH_FORMAT_TO_FAMILY
+    from .preparation import _copy
+
+    artifacts = selection["artifacts"]
+    binary = selection["binary"]
+    patched, original = binary + ".brpatched", binary + ".orig"
+    private.mkdir(mode=0o700)
+
+    def copy(name):
+        ref = artifacts.get(name)
+        if not isinstance(ref, dict) or _copy(source / name, private, name) != ref:
+            raise SelectionError(f"selected artifact checksum mismatch: {name}")
+
+    copy("binradar.env")
+    env = binradar_setup.load_env(private / "binradar.env")
+    family = PATCH_FORMAT_TO_FAMILY[selection["patch_format"]]
+    if (env.get("BINARY") != binary or env.get("PATCH_LOC") != selection["patch_location"]
+            or env.get("BINRADAR_PATCH_KIND") != family.value
+            or env.get("TOTAL_PATCHES") != "1" or env.get("FILTER_TOTAL_PATCHES") != "1"):
+        raise SelectionError("selected environment does not select exactly Single candidate 1")
+    poc = str(Path(env.get("POC_INPUT", "")))
+    target = selection.get("target")
+    if (not isinstance(target, dict) or Path(poc).is_absolute() or ".." in Path(poc).parts
+            or not isinstance(target.get("poc"), dict) or artifacts.get(poc) != target["poc"]
+            or artifacts[original].get("sha256") != selection["concrete"].get("original_sha256")):
+        raise SelectionError("selected Single original or PoC identity mismatch")
+    for name in (poc, original, patched):
+        copy(name)
+    sidecars = (patched + ".e9map.json", patched + ".brobs.json")
+    if any(name in artifacts for name in sidecars):
+        for name in sidecars:
+            copy(name)
+        return
+
+    # Earlier schema-5 selections retained the E9 input JSON but not the two
+    # derived runtime sidecars. Recreate only those in the private workdir.
+    copy(patched + ".json")
+    with redirect_stdout(sys.stderr):
+        metadata = binradar_setup.extract_e9_runtime_metadata(
+            private / patched, private / (patched + ".json"), private / original,
+            int(selection["patch_location"], 16), require_qemu_compatible=True)
+    if binradar_utils.get_e9_metadata(env, "brpatched") != (
+            metadata.exclude_ranges_str(), metadata.relocated_calls_str()):
+        raise SelectionError("selected Single E9 metadata disagrees with binradar.env")
+    observation_plan.publish_artifact_observations(private / patched, private / original)
 
 
 def _selected_observation_plan(path: Path, selection: dict) -> dict:
@@ -205,7 +258,7 @@ def _preflight(args) -> None:
     """Validate before reserving output or touching caller-owned producer data."""
     if args.resume:
         return None
-    if args.dataset is None and os.path.lexists(args.workdir / "patch-selection.json"):
+    if args.mode == "single" or (args.dataset is None and os.path.lexists(args.workdir / "patch-selection.json")):
         selection = _bind_selection(args)
         if selection["selection"] == "single":
             if args.mount_namespace:
@@ -914,25 +967,30 @@ class Experiment:
         self.record["binradar_verification"] = "running"
         self.persist()
         try:
-            self._copy_selection(selection, "verification-workdir")
-            self.stage("prepare-single-verification", _python(
-                "binradar.binradar_setup", "setup", "-c", private, "-w", private),
-                cwd=private, structured=False)
-            artifact = selection["publication"]["artifact"]
-            if sha256(private / artifact["path"]) != artifact["sha256"]:
-                raise StageFailure("ordinary setup changed the selected Single artifact; "
-                                   "its earlier observations do not authenticate the rebuilt binary")
-            environment = load_env(private / "binradar.env")
-            filter_result = private / "filter.sbsv"
-            verification["setup_filter"] = {"path": str(filter_result), "sha256": sha256(filter_result)}
-            if environment.get("TOTAL_PATCHES") == "0":
-                # Actual setup rejection is an outcome, not an invented FINAL.
-                verification.update(status="rejected_setup", final_observed=False)
-                self.record["binradar_verification"] = "rejected"
-                self.persist()
-                return 0
-            if environment.get("TOTAL_PATCHES") != "1":
-                raise StageFailure("ordinary Single setup did not produce exactly candidate 1")
+            if args.mode == "single":
+                verification["kind"] = "mutation"
+                _stage_single_mutation(args.workdir, private, selection)
+                self.record["sources"].update(binradar_run=str(output), owns_binradar=True)
+            else:
+                self._copy_selection(selection, "verification-workdir")
+                self.stage("prepare-single-verification", _python(
+                    "binradar.binradar_setup", "setup", "-c", private, "-w", private),
+                    cwd=private, structured=False)
+                artifact = selection["publication"]["artifact"]
+                if sha256(private / artifact["path"]) != artifact["sha256"]:
+                    raise StageFailure("ordinary setup changed the selected Single artifact; "
+                                       "its earlier observations do not authenticate the rebuilt binary")
+                environment = load_env(private / "binradar.env")
+                filter_result = private / "filter.sbsv"
+                verification["setup_filter"] = {"path": str(filter_result), "sha256": sha256(filter_result)}
+                if environment.get("TOTAL_PATCHES") == "0":
+                    # Actual setup rejection is an outcome, not an invented FINAL.
+                    verification.update(status="rejected_setup", final_observed=False)
+                    self.record["binradar_verification"] = "rejected"
+                    self.persist()
+                    return 0
+                if environment.get("TOTAL_PATCHES") != "1":
+                    raise StageFailure("ordinary Single setup did not produce exactly candidate 1")
             verification["status"] = "running"
             self.persist()
             command = _python("binradar.cli", "-w", private, "--output", output,
@@ -941,6 +999,15 @@ class Experiment:
                 command.extend(("--forkserver-child-timeout", str(args.forkserver_child_timeout)))
             if args.binradar_representative_budget is not None:
                 command.extend(("--binradar-representative-budget", str(args.binradar_representative_budget)))
+            if args.mode == "single":
+                from binradar.binradar_results import single_mutation_result
+
+                command.extend(("--run-single-phase", "binradar"))
+                self.stage("single-mutation", command, cwd=private, structured=False)
+                verification.update(single_mutation_result(str(output)))
+                self.record["binradar_verification"] = verification["status"]
+                self.persist()
+                return 0
             self.stage("single-verification", command, cwd=private, structured=False)
             done = self._observe_single_final()
             if not verification["final_observed"]:
@@ -957,9 +1024,19 @@ class Experiment:
             if "rejected" in (concrete_verdict, mutation_verdict):
                 status = "rejected"
             elif (concrete_verdict == mutation_verdict == "verified"
+                  and done.get("issues") == "false" and done.get("failed-phases") == "none"
+                  and done.get("wall-time-reached") == "false"
                   and coverage.get("binradar-coverage") == "complete"
-                  and coverage.get("collection-complete") == "true"):
-                status = "verified"
+                  and coverage.get("collection-complete") == "true"
+                  and coverage.get("fault-reference-valid") == "true"):
+                from binradar.binradar_evidence import read_verifier
+
+                concrete = read_verifier(output / "verifier.br")
+                if (set(concrete.patches) != {1} or not concrete.patches[1].verified
+                        or concrete.patches[1].security_rejected):
+                    raise StageFailure("Single FINAL disagrees with verifier.br")
+                status = ("verified" if not concrete.stop_reason and concrete.patches[1].total_evidences
+                          else "unavailable")
             else:
                 status = "unavailable"
             verification["status"] = status
@@ -1108,9 +1185,10 @@ def _execute(args, root, record, *, held_fds=()) -> int:
         with ExitStack() as lifetime:
             selection = getattr(args, "_patch_selection", None)
             if (args.dataset is None and not args.resume) or selection is not None:
-                # Selected ERM readers build or restore only into private workdirs.
+                # Selected ERM and mutation-only Single readers copy into private workdirs.
                 # Keep writers excluded through cleanup, including guardian-owned children.
-                shared = selection is not None and selection["selection"] == "erm"
+                shared = selection is not None and (
+                    selection["selection"] == "erm" or args.mode == "single")
                 descriptor = lifetime.enter_context(_directory_lock(args.workdir, nofollow=False, shared=shared))
                 held_fds = (*held_fds, descriptor)
                 if selection is not None:
@@ -1173,7 +1251,7 @@ def _execute(args, root, record, *, held_fds=()) -> int:
             pending._end_attempt('skipped', code, 'pair stopped before synthesis')
     if experiment is not None:
         verification = record.get("verification")
-        if isinstance(verification, dict) and verification.get("status") == "failed":
+        if args.mode != "single" and isinstance(verification, dict) and verification.get("status") == "failed":
             # Observe only after owned children have stopped, including graceful
             # shutdown output. Their partial FINAL never establishes success.
             try:

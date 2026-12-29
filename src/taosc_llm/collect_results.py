@@ -32,6 +32,8 @@ ROW_FIELDS = (
     "termination", "legacy_quality", "publication_status", "final_admission", "verified",
     "binradar_verification", "selection", "patch_format", "patch_location", "patch_destination",
     "artifact_kind", "artifact_path", "artifact_sha256", "verification_status", "final_observed",
+    "verification_kind", "mutation_coverage", "mutation_stop_reason", "mutation_reason",
+    "mutation_iteration", "mutation_committed", "mutation_observed", "mutation_normal_branch_differences",
     "evaluation_source", "collection_status", "collection_error",
     "warm_timed_out", "warm_unstarted_cases", "synthesis_scope_id",
     "synthesis_total_cases", "synthesis_selected_cases", "warm_excluded_normal",
@@ -39,7 +41,8 @@ ROW_FIELDS = (
 )
 COLUMNS = ROW_FIELDS + METRIC_FIELDS
 _COMPACT_COLUMNS = (
-    "subject", "mode", "observation_fallback", "observation_analysis_status",
+    "subject", "mode", "binradar_verification", "mutation_coverage", "mutation_reason",
+    "observation_fallback", "observation_analysis_status",
     "predicate", "final_admission", "target_status", "candidate_known", "candidate_normal",
     "system_candidate_target_crashes", "function_candidate_target_crashes",
     "branch_comparable", "branch_regressions", "synthesis_total_cases", "synthesis_selected_cases",
@@ -100,7 +103,8 @@ def load_experiment_list(exp_file: str | Path) -> tuple[Path, list[Path], list[s
 
 
 def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
-                  run_prefix: str = "taosc-llm-out", runs: str = "all") -> list[RunSpec]:
+                  run_prefix: str = "taosc-llm-out", runs: str = "all",
+                  single_only: bool = False) -> list[RunSpec]:
     """Discover exact prefix-numeric directories, sorting numerically then by name."""
     _, subjects, labels = load_experiment_list(exp_file)
     pattern = re.compile(re.escape(run_prefix) + r"-([0-9]+)")
@@ -132,8 +136,11 @@ def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
                 candidates = candidates[-1:]
             if not candidates:
                 selection_path = directory / "patch-selection.json"
-                if selection_path.is_file() and _read_json(selection_path).get("selection") == "single":
+                selected = _read_json(selection_path) if selection_path.is_file() else {}
+                if selected.get("selection") == "single":
                     found.append(RunSpec(label, directory))
+                elif single_only and selected.get("status") == "selected" and selected.get("selection") == "erm":
+                    continue
                 else:
                     found.append(RunSpec(label, output, "missing_runs",
                                          f"no {run_prefix}-NUMERIC run directories: {output}"))
@@ -468,6 +475,17 @@ def _collect_single(row: dict, record: dict, workdir: Path,
         raise ValueError("saved verification must be an object")
     row.update(verification_status=verification.get("status", "not_run"),
                final_observed=verification.get("final_observed", False))
+    if verification.get("kind") == "mutation":
+        if (record.get("verified") is not False or row["final_observed"] is not False
+                or "verified" in (row["verification_status"], row["binradar_verification"])):
+            row.update(verified=None, binradar_verification=None, verification_status=None, final_observed=None)
+            raise ValueError("mutation alone cannot establish Single FINAL verification")
+        coverage = verification.get("coverage", {})
+        row.update(verification_kind="mutation", mutation_coverage=coverage.get("binradar-coverage"),
+                   mutation_stop_reason=coverage.get("stop-reason"), mutation_reason=verification.get("reason"),
+                   mutation_iteration=verification.get("iteration"), mutation_committed=coverage.get("mutation-committed"),
+                   mutation_observed=coverage.get("observed"),
+                   mutation_normal_branch_differences=coverage.get("normal-branch-differences"))
     # This is a fixed artifact, not a cached predicate with invented captures.
     row.update(collect_metrics(None, candidate_present=True))
     _selected_reference(workdir, artifact, dependencies)
@@ -667,7 +685,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exp", default="exp.list", help="experiment list; paths are relative to this file")
     parser.add_argument("--workdir", default="workdir")
-    parser.add_argument("--run-prefix", default="taosc-llm-out")
+    parser.add_argument("--run-prefix", help="default post-patch-single for --mode single, taosc-llm-out otherwise")
     parser.add_argument("--runs", choices=("all", "latest"), default="latest",
                         help="latest means highest numeric run, including failed runs")
     parser.add_argument("--mode", choices=("all", *_MODES), default="all")
@@ -684,6 +702,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.jobs < 0:
         parser.error("--jobs must be nonnegative")
+    if args.run_prefix is None:
+        args.run_prefix = "post-patch-single" if args.mode == "single" else "taosc-llm-out"
     if not args.run_prefix or "/" in args.run_prefix:
         parser.error("--run-prefix must be a nonempty directory-name prefix")
     try:
@@ -698,7 +718,7 @@ def main(argv: list[str] | None = None) -> int:
                 specs.append(RunSpec(str(path), path))
         else:
             specs = discover_runs(args.exp, workdir=args.workdir,
-                                  run_prefix=args.run_prefix, runs=args.runs)
+                                  run_prefix=args.run_prefix, runs=args.runs, single_only=args.mode == "single")
         rows = collect_all(specs, args.jobs)
         if args.mode != "all":
             # Unknown/missing evidence must not disappear under a mode filter.

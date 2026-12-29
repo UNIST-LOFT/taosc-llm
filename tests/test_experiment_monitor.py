@@ -542,6 +542,22 @@ def test_patch_filter_recognizes_explicit_downstream_single_skip_only(tmp_path, 
     assert 'SINGLE (skipped)' in get('/dashboard')[1]
 
 
+def test_single_mutation_verdict_is_not_the_job_exit(tmp_path, dashboard):
+    stages = (*INDEPENDENT[:3], 'post-patch-single', *INDEPENDENT[3:])
+    root, manifest, state = make_campaign(tmp_path, stages=stages, subjects=('fixed',))
+    cells = state['subjects']['fixed']
+    cells['binradar-select-patch'] = dict(status='skipped', selection='single')
+    cells['post-patch-single'] = dict(status='ok', verification='rejected')
+    for stage in INDEPENDENT[3:]:
+        cells[stage] = dict(status='skipped')
+    save(root / 'state.json', state)
+    frame = monitor._snapshot(root, manifest, state, stages, {})
+    assert frame.completed == 1 and frame.failed == 0
+    assert 'REJECTED' in monitor._text(frame)
+    page = dashboard(root)('/dashboard')[1]
+    assert 'SINGLE (skipped)' in page and 'REJECTED' in page
+
+
 def test_web_combined_selection_stays_pinned_and_escapes_log_content(tmp_path, dashboard):
     subject = 'loftix/a & <b>'
     root, manifest, state = make_campaign(tmp_path, subjects=('arvo/same', subject))
