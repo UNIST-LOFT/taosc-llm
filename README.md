@@ -129,8 +129,23 @@ Mutation-only attempts write `X-patch/out/post-patch-single-NNNNN/run.json`.
 `binradar.br`. `verification.status` and `binradar_verification` report:
 
 - `rejected`: a committed same-target or introduced-target crash; `reason` and `iteration` identify the first witness, even if the run later reaches its budget.
-- `not_rejected`: a valid artifact baseline and a complete nonempty mutation sweep with comparable outcomes. Normal branch differences are counted separately, not proof that normal behavior was preserved.
-- `unavailable`: no usable baseline, no candidate observations, incomplete coverage or unclassified outcomes. `coverage` records the stop reason and observed/committed counts.
+- `not_rejected`: no counterexample in the usable comparisons, including a partial sweep stopped by the BinRadar generation deadline, representative-run budget or child `failure-limit`. Normal branch differences are counted separately, not proof that normal behavior was preserved.
+- `unavailable`: no usable baseline, no usable candidate observations, missing acknowledged evidence, or an unsupported stop reason.
+
+At `wall-time-reached`, `representative-budget-reached` or `failure-limit`, only
+acknowledged attempts count, with at least one comparable mutation and matching
+committed counts required for `not_rejected`. An interrupted baseline or mutation
+attempt does not count. A `br=null` observation excludes only that pair, not the
+remaining comparisons. Gaps and failed attempts retain `binradar-coverage=partial`,
+the stop reason and observed/committed counts. `patch0-no-observation`,
+`candidate-no-observation` (when patch 0 is usable), and `mutation-discarded`
+report what was excluded; none is counted as passing evidence. An exhausted
+queue after a symbolic query/expression capacity cutoff likewise preserves its
+observed verdict with partial coverage.
+The runner's own `--stage-timeout` is a separate operational stop, not a completed
+mutation check. Ordinary Single FINAL verification retains its complete-evidence
+requirements: producer search budget exhaustion alone is not a verification
+cutoff, while MINIMIZER/VERIFIER/BINRADAR deadlines remain disqualifying.
 
 These completed outcomes exit 0. Operational errors exit nonzero and never
 promote a partial attempt. `--generation-timeout` must be positive; use
@@ -290,8 +305,11 @@ any failure makes the overall exit nonzero. It does not run `paired` or FINAL. R
   Independent arms are shown without deltas. Paired deltas require finished,
   matching evidence and eligible candidates; displayed denominators can differ.
   Single filtering recognizes explicit downstream skips. A **Prior SELECT** label
-  identifies the unique matching earlier run when SELECT was skipped. Native
-  concrete transitions are not ERM scores. **Branch 0 only** counts normal →
+  identifies the unique matching earlier run when SELECT was skipped. The
+  **post-patch-single** line shows the mutation verdict, coverage, counts and
+  reasons separately from SELECT, including in **Copy TSV**. A scheduler-only
+  verdict is labeled **Campaign status only**. Native concrete transitions are
+  not ERM scores. **Branch 0 only** counts normal →
   normal cases with no firing on a complete nonempty candidate trace. **All 0 +
   same hits** also requires equal site visit counts. **Branch match** is N/A
   without both vectors; native originals usually record hits only.

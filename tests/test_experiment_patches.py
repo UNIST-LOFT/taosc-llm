@@ -126,15 +126,24 @@ def test_single_mutation_uses_pinned_attempt_and_keeps_native_cases(tmp_path, re
     record = runner(root, mode='single', selection_workdir=str(patch), patch_selection=marker,
                     status='finished', exit_code=0, verified=False, binradar_verification='rejected',
                     verification=dict(kind='mutation', status='rejected', final_observed=False, reason='same-crash',
-                                      iteration=2, coverage={'binradar-coverage': 'partial', 'observed': 1}))
+                                      iteration=2, coverage={'binradar-coverage': 'partial', 'observed': 1,
+                                                             'mutation-committed': 3, 'stop-reason': 'wall-time-reached',
+                                                             'normal-branch-differences': 0}))
     campaign = tmp_path / 'campaign'
     save(campaign / 'post-patch-single/a', record)
     key = (campaign, 'a', 'post-patch-single', 'single')
     arm = reader(*key)[0]['arms']['single']
     assert arm['native_counts']['target_normal'] == 1 and arm['case_rows'][0]['activation'] == 'repaired'
     assert arm['verified'] is False and arm['mutation_iteration'] == 2
-    card = view._card('single', dict(arm, stage='ok'), {})
-    assert 'Mutation: rejected' in card and 'same-crash' in card and 'partial' in card
+    result = view._Result('a', {'single': dict(arm, stage='ok')}, False, False)
+    for html in (view._overview([result], {'selection': 'single'}, ''),
+                 view._overview([result], {'selection': 'all'}, ''),
+                 view._card('single', result.arms['single'], {})):
+        assert 'post-patch-single' in html and 'data-field="Mutation result">rejected<' in html
+        assert 'same-crash' in html and 'partial' in html and 'wall-time-reached' in html
+        assert 'data-field="Observed mutations">1<' in html and 'data-field="Committed mutations">3<' in html
+        assert 'data-field="Normal branch differences">0<' in html and 'data-field="Iteration">2<' in html
+        assert 'Target → normal' in html and '1/1' in html
     runner(root, status='running')
     assert 'changed since this campaign' in reader(*key)[0]['error']
 

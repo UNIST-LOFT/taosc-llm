@@ -731,9 +731,17 @@ def mutation_selection(selected_contract, monkeypatch):
     return contract
 
 
-@pytest.mark.parametrize('outcome', ['not_rejected', 'rejected', 'unavailable', 'missing', 'failed'])
+@pytest.mark.parametrize('missing_side', ['none', 'original', 'candidate'])
+@pytest.mark.parametrize('collection_complete', ['true', 'false'])
+@pytest.mark.parametrize('outcome,reason', [
+    ('not_rejected', 'exhausted'), ('not_rejected', 'wall-time-reached'),
+    ('not_rejected', 'representative-budget-reached'), ('not_rejected', 'failure-limit'),
+    ('rejected', 'exhausted'), ('rejected', 'wall-time-reached'),
+    ('rejected', 'representative-budget-reached'), ('rejected', 'failure-limit'),
+    ('missing', 'exhausted'), ('failed', 'exhausted'),
+])
 def test_single_mutation_runs_selected_candidate_without_setup_or_final(
-        tmp_path, capsys, monkeypatch, mutation_selection, outcome):
+        tmp_path, capsys, monkeypatch, mutation_selection, outcome, reason, collection_complete, missing_side):
     from io import BytesIO
     from binradar import binradar_evidence as evidence
     from taosc_llm import runner
@@ -743,18 +751,26 @@ def test_single_mutation_runs_selected_candidate_without_setup_or_final(
     stream = BytesIO()
     evidence._write_header(stream, evidence.EvidenceKind.BINRADAR)
 
-    def group(patch, crash):
-        return (evidence.BINRADAR_GROUP_STRUCT.pack(patch, 2 if crash else 1, 0, int(crash),
-                                                  0x401000 if crash else 0, 1, 1) + bytes([patch, patch]))
+    def group(patch, crash, missing=False):
+        return (evidence.BINRADAR_GROUP_STRUCT.pack(
+            patch, 2 if crash else 1, int(missing), int(crash),
+            0x401000 if crash else 0, int(not missing), 1)
+            + (b'' if missing else bytes([patch])) + bytes([patch]))
 
-    for attempt, groups in [(1, [group(0, True)]), (2, [group(0, True), group(1, outcome == 'rejected')])]:
+    frames = [(1, [group(0, True)]), (2, [group(0, True), group(1, outcome == 'rejected')])]
+    if missing_side != 'none':
+        frames.append((3, [group(0, False, missing_side == 'original'),
+                           group(1, False, missing_side == 'candidate')]))
+    for attempt, groups in frames:
         evidence._write_frame(stream, evidence.RecordType.BINRADAR_ITERATION,
                               evidence.BINRADAR_ITERATION_STRUCT.pack(attempt, len(groups)) + b''.join(groups), flags=1)
-    reason = 'wall-time-reached' if outcome == 'unavailable' else 'exhausted'
-    progress = (f'[binradar] [stop] [prefix run] [id 0] [reason {reason}] [collection-complete true] '
-                '[attempt 2] [remaining 0] [committed 2] [discarded 0] [representative-runs 3] '
-                '[representative-runs-partial false] [planned 1] [attempted 2] [mutation-attempted 1] '
-                '[mutation-discarded 0] [mutation-committed 1] [mutation-pending 0] [queued 0]\\n')
+    mutations = len(frames) - 1
+    remaining = int(reason != 'exhausted')
+    progress = (f'[binradar] [stop] [prefix run] [id 0] [reason {reason}] [collection-complete {collection_complete}] '
+                f'[attempt {len(frames)}] [remaining {remaining}] [committed {len(frames)}] [discarded 0] '
+                f'[representative-runs {1 + 2 * mutations}] [representative-runs-partial false] '
+                f'[planned {mutations + remaining}] [attempted {len(frames)}] [mutation-attempted {mutations}] '
+                f'[mutation-discarded 0] [mutation-committed {mutations}] [mutation-pending 0] [queued {remaining}]\\n')
 
     def command(module, *values):
         assert module == 'binradar.cli'
@@ -796,6 +812,13 @@ raise SystemExit({int(outcome == 'failed')})
     assert (work / 'patch-selection.json').read_bytes() == source
     if not failed:
         assert verification['coverage']['observed'] == 1
+        assert verification['coverage']['stop-reason'] == reason
+        assert verification['coverage']['collection-complete'] == collection_complete
+        assert verification['coverage']['binradar-coverage'] == (
+            'partial' if remaining or collection_complete == 'false' or missing_side != 'none' else 'complete')
+        assert verification['coverage']['mutation-committed'] == mutations
+        assert verification['coverage']['patch0-no-observation'] == int(missing_side == 'original')
+        assert verification['coverage']['candidate-no-observation'] == int(missing_side == 'candidate')
         assert verification['iteration'] == (2 if outcome == 'rejected' else None)
 
 

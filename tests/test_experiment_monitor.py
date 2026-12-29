@@ -554,8 +554,12 @@ def test_single_mutation_verdict_is_not_the_job_exit(tmp_path, dashboard):
     frame = monitor._snapshot(root, manifest, state, stages, {})
     assert frame.completed == 1 and frame.failed == 0
     assert 'REJECTED' in monitor._text(frame)
-    page = dashboard(root)('/dashboard')[1]
+    get = dashboard(root)
+    page = get('/dashboard')[1]
     assert 'SINGLE (skipped)' in page and 'REJECTED' in page
+    patches = get('/patches', run=root.name, selection='single')[1]
+    assert 'post-patch-single' in patches and 'data-field="Mutation result">rejected<' in patches
+    assert 'Campaign status only' in patches and 'Observed mutations' not in patches
 
 
 def test_web_combined_selection_stays_pinned_and_escapes_log_content(tmp_path, dashboard):
