@@ -91,6 +91,32 @@ def bind_population(dataset, population: dict, warm_input_sha256: str) -> dict:
     return {**population, 'function_cases': functions}
 
 
+def bind_epoch(pool, epoch_id: str, *, expected_scope: str | None = None) -> WarmScope:
+    """Bind a GPE consumer to a sealed epoch, never the growing pool inventory.
+
+    This is a separate contract from bind_population's strict legacy dataset
+    equality. Existing handles may require their exact prior scope digest.
+    """
+    epoch = pool.epoch(epoch_id)
+    if expected_scope is not None and epoch.scope_digest != expected_scope:
+        raise ValueError('epoch scope differs from the pinned consumer handle')
+    exclusions = epoch.exclusions
+    excluded = frozenset(item['case_id'] for item in exclusions)
+    system_excluded = sum(item['domain'] == 'SYSTEM' for item in exclusions)
+    function_excluded = sum(item['domain'] == 'FUNCTION' for item in exclusions)
+    system, functions = len(epoch.system_ids), len(epoch.function_ids)
+    return WarmScope(excluded, epoch.poc_case_id, {
+        'scope_id': epoch.scope_digest, 'epoch_id': epoch.epoch_id,
+        'generation_id': epoch.generation_id, 'reason': 'incremental-epoch',
+        'total_cases': system + functions + len(excluded),
+        'selected_cases': system + functions, 'function_cases': functions,
+        'system_total': system + system_excluded, 'system_selected': system,
+        'function_total': functions + function_excluded,
+        'excluded_cases': len(excluded),
+        'excluded_by_state': dict(Counter(item['state'] for item in exclusions)),
+    })
+
+
 def select_population(population: dict) -> dict:
     """Keep all function rows and the original PoC even after a cutoff."""
     return {**population, 'system_ids': [key for key in population['system_ids'] if key not in population['excluded']],

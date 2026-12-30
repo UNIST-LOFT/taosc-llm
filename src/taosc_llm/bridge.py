@@ -135,7 +135,8 @@ def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *,
 
 async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                       command: list[str], run_id: str, journal: Path, *,
-                      on_complete: Callable[[dict], Awaitable[FinalReview | None]] | None = None) -> dict:
+                      on_complete: Callable[[dict], Awaitable[FinalReview | None]] | None = None,
+                      gpe_prompt: str | None = None) -> dict:
     """Own one SDK worker through synthesis and optional final-outcome review.
 
     on_complete receives the settled synthesis terminal while the original session
@@ -367,8 +368,10 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 "provider": provider.public_dict(), "context_id": context.context_id,
                 "synthesis_remaining_ms": remaining_ms,
                 "system_prompt": context.system_prompt(),
-                "user_prompt": _synthesis_prompt(context, provider, synthesis_remaining_ms=remaining_ms,
-                                                 session_feedback=on_complete is not None),
+                "user_prompt": (gpe_prompt if gpe_prompt is not None else
+                                _synthesis_prompt(context, provider, synthesis_remaining_ms=remaining_ms,
+                                                  session_feedback=on_complete is not None)),
+                **({"operation": "gpe/1"} if gpe_prompt is not None else {}),
                 **({"session_feedback": True} if on_complete is not None else {}),
                 "tools": context.tool_definitions(), "private_dir": private,
                 "session_path": str(journal.with_suffix(".pi.jsonl").absolute()),

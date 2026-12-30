@@ -9,6 +9,8 @@ import { inspect } from 'node:util';
 const VERSION = 1;
 const MAX_FRAME = 4 * 1024 * 1024;
 const TOOL_NAMES = ['get_patch_context', 'get_function_analysis', 'list_cases', 'get_case', 'evaluate_predicate', 'test_candidate', 'get_candidate_result'];
+const GPE_TOOL_NAMES = ['get_gpe_context', 'list_gpe_cases', 'get_gpe_case', 'evaluate_gpe', 'get_gpe_result'];
+const operationTools = frame => frame.operation === 'gpe/1' ? GPE_TOOL_NAMES : TOOL_NAMES;
 const PROVIDER_ID = 'taosc-ollama-cloud';
 const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const nativeFetch = globalThis.fetch.bind(globalThis);
@@ -304,8 +306,9 @@ function openRouterRouting({ base_url, openrouter_provider: slug, openrouter_qua
 
 function validateStart(frame) {
   const required = ['protocol_version', 'run_id', 'request_id', 'type', 'provider', 'synthesis_remaining_ms', 'system_prompt', 'user_prompt', 'context_id', 'tools', 'private_dir', 'session_path', 'error_dir'];
-  exactKeys(frame, [...required, 'session_feedback'], required);
-  insist(frame.session_feedback === undefined || frame.session_feedback === true);
+  exactKeys(frame, [...required, 'session_feedback', 'operation'], required);
+  insist(frame.operation === undefined || frame.operation === 'gpe/1');
+  insist(frame.session_feedback === undefined || (frame.session_feedback === true && frame.operation === undefined));
   insist(frame.protocol_version === VERSION && frame.type === 'start_turn' && [frame.run_id, frame.request_id, frame.context_id].every(text));
   for (const path of [frame.session_path, frame.error_dir]) {
     insist(text(path) && isAbsolute(path) && !path.includes('\0'));
@@ -329,8 +332,9 @@ function validateStart(frame) {
     'configuration_error');
   insist(positive(p.timeout_seconds) && p.timeout_seconds * 1000 <= 2147483647, 'configuration_error');
   insist(positive(frame.synthesis_remaining_ms) && frame.synthesis_remaining_ms <= 2147483647, 'configuration_error');
-  insist(Array.isArray(frame.tools) && frame.tools.length === TOOL_NAMES.length, 'invalid_tool_schema');
-  insist(new Set(frame.tools.map(t => t.name)).size === TOOL_NAMES.length && frame.tools.every(t => TOOL_NAMES.includes(t.name)), 'invalid_tool_schema');
+  const names = operationTools(frame);
+  insist(Array.isArray(frame.tools) && frame.tools.length === names.length, 'invalid_tool_schema');
+  insist(new Set(frame.tools.map(t => t.name)).size === names.length && frame.tools.every(t => names.includes(t.name)), 'invalid_tool_schema');
   for (const tool of frame.tools) {
     exactKeys(tool, ['name', 'description', 'parameters']);
     insist(text(tool.description), 'invalid_tool_schema');
@@ -529,7 +533,9 @@ function toolBudget() {
       modelTurns >= Math.ceil(p.max_turns * 0.8) ||
       remainingMs <= start.synthesis_remaining_ms * 0.2 || remainingMs < lastHostEvalMs)) {
     budgetNudged = true;
-    budget.nudge = 'At least 80% of a tool, model-turn or synthesis budget is used, or remaining synthesis time is shorter than the previous test_candidate duration. Stop broad exploration; use the best tested candidate and finish within the remaining budget. If none is suitable, abstain. Do not invent a tested result or final proposal.';
+    budget.nudge = start.operation === 'gpe/1'
+      ? 'At least 80% of a tool, model-turn or synthesis budget is used. Finish with a statement checked by evaluate_gpe in this context, citing its result, or abstain. Offline predictions are not executed repairs.'
+      : 'At least 80% of a tool, model-turn or synthesis budget is used, or remaining synthesis time is shorter than the previous test_candidate duration. Stop broad exploration; use the best tested candidate and finish within the remaining budget. If none is suitable, abstain. Do not invent a tested result or final proposal.';
   }
   return budget;
 }
@@ -762,7 +768,7 @@ async function run(frame, options, keyPromise) {
     const sessionManager = sdk.SessionManager.inMemory(frame.private_dir);
     const result = await sdk.createAgentSession({
       cwd: frame.private_dir, agentDir: frame.private_dir, modelRuntime: runtime, model, thinkingLevel,
-      scopedModels: [{ model, thinkingLevel }], noTools: 'builtin', tools: TOOL_NAMES,
+      scopedModels: [{ model, thinkingLevel }], noTools: 'builtin', tools: operationTools(frame),
       customTools: frame.tools.map(toolBridge), resourceLoader: emptyLoader(sdk),
       sessionManager,
       settingsManager: sdk.SettingsManager.inMemory({ cacheWarming: 'off', compaction, retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } }),
@@ -771,7 +777,8 @@ async function run(frame, options, keyPromise) {
     nativeSession = new NativeSessionWriter(sessionManager);
     nativeSession.open(frame.session_path);
     const active = session.getActiveToolNames();
-    insist(active.length === TOOL_NAMES.length && TOOL_NAMES.every(name => active.includes(name)), 'tool_isolation_error');
+    const names = operationTools(frame);
+    insist(active.length === names.length && names.every(name => active.includes(name)), 'tool_isolation_error');
     unsubscribe = session.subscribe(event => {
       if (event.type === 'tool_execution_start') chargeToolCall();
       if (event.type === 'tool_execution_end' && !reviewPhase) addToolBudget(event.result);

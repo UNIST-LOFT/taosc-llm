@@ -26,6 +26,16 @@ captures and mismatched stop flags are unavailable.
 
 ---
 
+## Incremental GPE evidence (opt-in)
+
+A matching development checkout also provides `python -m taosc_llm.incremental`
+for committed-case warming, retained FUNCTION import, immutable epoch sealing
+and delta evaluation. See [the evidence-pool guide](../../docs/incremental-evidence.md)
+for commands, ownership and native-oracle limits. `synthesize` and `select` add
+[fixed-first GPE search](../../docs/gpe-synthesis.md) and exact selector publication
+on these epochs. This does not change the ordinary schema-3 runner, synthesis
+grammar or publication path, and is not a package/channel release claim.
+
 ## Setup
 
 ### 1. Python environment

@@ -1,0 +1,617 @@
+"""Opt-in committed evidence warming; no producer or mutation scheduler ownership."""
+from __future__ import annotations
+
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
+from dataclasses import asdict
+from itertools import islice
+import json
+import math
+from pathlib import Path
+import sqlite3
+import threading
+import time
+
+import sbsv
+
+from binradar import binradar_baseline as baseline
+from binradar import binradar_evidence as evidence
+from binradar import binradar_feedback as feedback
+from binradar import binradar_verifier as verifier
+from binradar import concrete_stream as concrete
+from binradar.binradar_capture import decompress_capture_bytes, read_compressed_capture
+from binradar.gpe_evaluation import (
+    BranchLog, Case, Evaluator, NEUTRAL, Oracle, Outcome, Selection, _identity,
+)
+from binradar.gpe_generation import _run_binding
+from binradar.gpe_replay import GPEReplayClient
+
+from .store import EvidencePool
+
+
+def _version(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def _outcome(outcome: Outcome | None) -> dict | None:
+    return asdict(outcome) if outcome is not None else None
+
+
+def _operational_error(error: BaseException) -> bool:
+    """Do not mistake wrapped I/O, SQLite or metadata reads for producer drift."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, (OSError, sqlite3.Error, json.JSONDecodeError)):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+class WarmRunner:
+    """Consume one producer delta and maintain at most ``workers`` owned futures.
+
+    Only the calling thread touches the pool. Each execution thread owns its C
+    evaluator and its caches. Interrupted work is recovered explicitly through
+    EvidencePool.resume_pending(), never by silently retrying completed gaps.
+    """
+
+    def __init__(self, pool: EvidencePool, concrete_run: Path, *, workers=4,
+                 timeout=60, memory_mb=6144, oracle=Oracle(), priority_ids=(), deadline=None):
+        if deadline is not None and not math.isfinite(deadline):
+            raise ValueError('warm admission deadline must be finite')
+        self.deadline = deadline
+        if type(workers) is not int or workers <= 0:
+            raise ValueError('workers must be a positive integer')
+        Evaluator._limits(timeout, memory_mb)
+        if oracle.kind not in ('normal', 'signal'):
+            raise ValueError('SYSTEM warming requires an explicit native oracle')
+        pool.assert_valid()
+        self.pool = pool
+        self.concrete_run = Path(concrete_run).resolve(strict=True)
+        self.workers, self.timeout, self.memory_mb = workers, timeout, memory_mb
+        self.oracle, self.priority_ids = oracle, tuple(priority_ids)
+        self._local = threading.local()
+        self._futures = {}
+        self._closed = False
+        self._executor = None
+        self._reader = None
+        self._counts = dict(pool._connection.execute(
+            "SELECT state,COUNT(*) FROM cases WHERE domain='SYSTEM' GROUP BY state"))
+        self._legacy = False
+        self._representative_id = pool.metadata('concrete_representative_id')
+        saved_run = pool.metadata('concrete_run')
+        if saved_run is not None and saved_run != str(self.concrete_run):
+            raise ValueError('pool belongs to another concrete source path')
+        try:
+            self._restore_reader()
+        except concrete.ConcreteError as exc:
+            if not _operational_error(exc):
+                pool.invalidate(str(exc))
+            raise
+        self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='gpe-warm')
+
+    def _restore_reader(self):
+        # Ordinary startup needs counts only. Historical original rows are read
+        # solely to restore an admitted streaming cursor (also after a failed write).
+        self._legacy = False
+        reader = concrete.ConcreteReader(self.concrete_run)
+        boundary = self.pool.metadata('concrete_boundary')
+        if boundary is not None:
+            self._legacy = boundary.get('kind') == 'completed-source'
+            if self._legacy:
+                self._check_legacy()
+            else:
+                rows = [json.loads(row[0])['producer_row'] for row in self.pool._connection.execute(
+                    "SELECT original_json FROM cases WHERE domain='SYSTEM' ORDER BY position,case_id")]
+                reader = concrete.ConcreteReader.from_snapshot(self.concrete_run, {
+                    'schema_version': 1, 'identity': self.pool.metadata('concrete_identity'),
+                    'boundary': boundary, 'rows': rows,
+                })
+        self._reader = reader
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _check_source(self, source: dict) -> None:
+        if source != self.pool.generation.manifest['run']:
+            error = (concrete.ConcreteError if self.pool.metadata('concrete_boundary') is not None
+                     else ValueError)
+            raise error('concrete source/run differs from execution generation')
+
+    def _check_legacy(self):
+        if _version(self.concrete_run / 'minimizer.sbsv') != self.pool.metadata('concrete_legacy_version'):
+            raise concrete.ConcreteError('completed concrete manifest changed after admission')
+        source, _ = _run_binding(self.concrete_run)
+        self._check_source(source)
+
+    def _require_open(self):
+        if self._closed:
+            raise ValueError('warm runner is closed')
+        self.pool.assert_valid()
+
+    def ingest(self) -> list[str]:
+        """Admit only published rows, atomically with their small cursor metadata."""
+        self._require_open()
+        try:
+            if self._reader is None:
+                self._restore_reader()
+            if self._legacy:
+                # Completed legacy runs are immutable and admitted once. The
+                # lightweight generation binding checks identity, not corpus bytes.
+                self._check_legacy()
+                return []
+            rows = self._reader.poll()
+            identity, boundary = self._reader.identity, self._reader.boundary
+            if boundary is None:
+                # A legacy run has no watermark. Probe only its bounded terminal
+                # trailer until strict completed admission is actually possible.
+                manifest = self.concrete_run / 'minimizer.sbsv'
+                if not manifest.is_file():
+                    return []
+                with manifest.open('rb') as stream:
+                    stream.seek(max(0, manifest.stat().st_size - 4096))
+                    tail = stream.read().splitlines(keepends=True)
+                if not tail or concrete._TERMINAL.fullmatch(tail[-1].decode('utf-8')) is None:
+                    return []
+                source, boundary = _run_binding(self.concrete_run)
+                self._check_source(source)
+                identity = source['identity']
+                rows, reason = concrete.completed_rows(
+                    self.concrete_run, int(identity['patch_location'], 16), check_inputs=True)
+                boundary = {**boundary, 'terminal_reason': reason}
+                self._legacy = True
+            else:
+                self._check_source({'run_id': boundary['run_id'], 'identity': identity,
+                                    'execution': boundary.get('execution')})
+            if boundary == self.pool.metadata('concrete_boundary'):
+                return []
+            target = self.pool.metadata('concrete_target_fault')
+            representative_id = self._representative_id
+            # Legacy IDs need not be contiguous or representative-first. Find
+            # the immutable target before classifying the same admitted batch.
+            for row in rows:
+                if row['sha256'] == identity['poc']['sha256']:
+                    fault = verifier.concrete_fault_addr_from_row(row['original'])
+                    if not fault or target is not None and target != fault:
+                        raise concrete.ConcreteError('representative lacks a consistent concrete target')
+                    target, representative_id = fault, f"system:{row['id']}"
+            if rows and target is None:
+                raise concrete.ConcreteError('committed source lacks its representative target')
+            entries = []
+            for row in rows:
+                fault = verifier.concrete_fault_addr_from_row(row['original'])
+                classification = ('normal' if row['original']['exit'] == 'ok' else
+                                  'target_crash' if fault == target else 'other_crash')
+                producer_row = {**row, 'path': row['path'].name,
+                                'input_version': _version(row['path'])}
+                case = self.pool.evaluator.system_case(
+                    row['path'], oracle=self.oracle, timeout=self.timeout, memory_mb=self.memory_mb,
+                    admitted_sha256=row['sha256'])
+                entries.append({'case_id': f"system:{row['id']}", 'case': case,
+                                'original': {'producer_row': producer_row,
+                                             'classification': classification, 'fault': fault,
+                                             'oracle': row['original']['concrete-oracle']},
+                                'order': row['id'],
+                                'representative': row['sha256'] == identity['poc']['sha256']})
+            inserted = self.pool.admit_cases(entries, metadata={
+                'concrete_identity': identity, 'concrete_boundary': boundary,
+                'concrete_run': str(self.concrete_run), 'concrete_target_fault': target,
+                'concrete_representative_id': representative_id,
+                'concrete_legacy_version': _version(self.concrete_run / 'minimizer.sbsv')
+                if self._legacy else None,
+            })
+            self._representative_id = representative_id
+            self._counts['pending'] = self._counts.get('pending', 0) + len(inserted)
+            return inserted
+        except BaseException as exc:
+            # poll() and its admission parser may already have advanced. Rebuild
+            # from the durable cursor on retry, including poisoned reader errors.
+            self._reader = None
+            self._legacy = False
+            if isinstance(exc, concrete.ConcreteError) and not _operational_error(exc):
+                self.pool.invalidate(str(exc))
+            raise
+
+    def _execute(self, entry):
+        classification = entry.original['classification']
+        if classification == 'other_crash':
+            return 'unavailable', 'original-other-crash', {
+                'alignment': 'diagnostic-only', 'outcome': None,
+                'reason': 'original-other-crash', 'verified': False,
+            }, None
+        engine = getattr(self._local, 'evaluator', None)
+        if engine is None:
+            engine = self._local.evaluator = Evaluator(self.pool.generation, cache_bytes=0)
+        actual = Selection(NEUTRAL, id=0)
+        result = engine.evaluate(entry.case, actual)
+        record = result.recording
+        log = record.branch_log if record is not None else None
+        observed = record.outcome if record is not None else result.outcome
+        neutral = {'alignment': 'normal' if classification == 'normal' else 'crash-outcome-only',
+                   'cross_engine_fault_identity': 'not-established',
+                   'outcome': _outcome(observed), 'oracle': asdict(entry.case.oracle),
+                   'capture_available': record is not None and record.capture is not None,
+                   'branches_complete': log is not None and log.complete,
+                   'branch_count': len(log.branches) if log is not None else None,
+                   'completed': record is not None and record.completed,
+                   'observed_trap': log is not None and 2 in log.branches,
+                   'reason': result.reason, 'verified': False}
+        reason = result.reason
+        state = 'unavailable'
+        if record is not None:
+            if (record.completed and observed is not None and record.gap is None
+                    and result.verdict in ('pass', 'fail')):
+                expected = 'normal' if classification == 'normal' else 'signal'
+                if observed.kind != expected:
+                    reason = 'neutral-outcome-category-drift'
+                elif log is not None and not log.branches:
+                    reason = 'neutral-site-miss'
+                else:
+                    state, reason = 'usable', None
+            else:
+                reason = record.gap or reason or 'incomplete-neutral-evidence'
+                if (record.capture is not None and record.capture
+                        and (not log or not log.complete or 'incomplete' in reason
+                             or 'truncat' in reason)):
+                    state = 'truncated'
+        neutral['reason'] = reason
+        return state, reason, neutral, result
+
+    def _collect(self):
+        for future, entry in tuple(self._futures.items()):
+            if not future.done():
+                continue
+            try:
+                state, reason, neutral, result = future.result()
+            except Exception as exc:
+                state, reason, neutral, result = (
+                    'unavailable', f'warm-exception:{type(exc).__name__}: {exc}', None, None)
+            if reason == 'artifact-changed-after-admission':
+                self.pool.invalidate(reason)
+                raise ValueError(reason)
+            self.pool._finish(entry.case_id, state=state, reason=reason, neutral=neutral,
+                              recording=result.recording if result else None, evaluated=result)
+            self._counts['started'] -= 1
+            self._counts[state] = self._counts.get(state, 0) + 1
+            del self._futures[future]
+
+    def _expired(self):
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def _cutoff(self, unsubmitted=()):
+        if self._counts.get('pending'):
+            count = self.pool.cutoff_pending(unsubmitted=unsubmitted)
+            self._counts['pending'] -= count
+            self._counts['unstarted-at-cutoff'] = self._counts.get('unstarted-at-cutoff', 0) + count
+
+    def _submit(self, entries):
+        for index, entry in enumerate(entries):
+            if self._expired():
+                self._cutoff(entries[index:])
+                return
+            self._futures[self._executor.submit(self._execute, entry)] = entry
+            self._counts['pending'] -= 1
+            self._counts['started'] = self._counts.get('started', 0) + 1
+
+    def _fill(self):
+        if self._expired():
+            self._cutoff()
+            return
+        slots = self.workers - len(self._futures)
+        if not slots or not self._counts.get('pending'):
+            return
+        if self._representative_id is not None:
+            _, state = self.pool._case_status(self._representative_id)
+            if state == 'started':
+                return
+            if state == 'pending':
+                entries = self.pool.claim_pending(1, priority_ids=(self._representative_id,))
+                self._submit(entries)
+                return
+        self._submit(self.pool.claim_pending(slots, priority_ids=self.priority_ids))
+
+    def pump(self) -> dict:
+        self._require_open()
+        self._collect()
+        self.ingest()
+        self._fill()
+        return self.summary()
+
+    def drain(self, *, cutoff=False, follow=False) -> dict:
+        """Drain one prefix, or poll for more independently of worker completions."""
+        self._require_open()
+        self._collect()
+        self.ingest()
+        follow = follow and not (self._legacy or self._reader.closed)
+        next_poll = time.monotonic() + 0.25
+        while True:
+            if cutoff or self._expired():
+                self._cutoff()
+                cutoff = True
+                follow = False
+            else:
+                self._fill()
+            if not self._futures and not follow:
+                break
+            wake = next_poll if follow else None
+            if not cutoff and self.deadline is not None:
+                wake = min(wake, self.deadline) if wake is not None else self.deadline
+            delay = None if wake is None else max(0, wake - time.monotonic())
+            if self._futures:
+                wait(tuple(self._futures), timeout=delay, return_when=FIRST_COMPLETED)
+                self._collect()
+            else:
+                time.sleep(delay)
+            if follow and (self._expired() or time.monotonic() >= next_poll):
+                self.ingest()
+                follow = not (self._legacy or self._reader.closed)
+                next_poll = time.monotonic() + 0.25
+        return self.summary()
+
+    def summary(self) -> dict:
+        counts = {state: count for state, count in self._counts.items() if count}
+        boundary = self.pool.metadata('concrete_boundary')
+        return {'states': counts, 'admitted': sum(counts.values()),
+                'completed': sum(counts.get(state, 0) for state in
+                                 ('usable', 'truncated', 'unavailable')),
+                'in_flight': len(self._futures), 'workers': self.workers,
+                'cursor': boundary,
+                'collection_closed': boundary is not None and boundary.get('terminal_reason') is not None,
+                'closure_reason': boundary.get('terminal_reason') if boundary else None,
+                'verified': False}
+
+    def close(self):
+        if self._closed:
+            return
+        try:
+            # Close owns submitted work, not future producer arrivals/backlog.
+            while self._futures:
+                wait(tuple(self._futures), return_when=FIRST_COMPLETED)
+                self._collect()
+        finally:
+            self._executor.shutdown(wait=True)
+            self._closed = True
+
+
+def _function_pair(pool, case, frame, group, reference, baseline_group, parser, directory):
+    """Join the actual GPE pair to one committed neutral representative."""
+    stem = f'iteration-{frame.iteration:08d}-patch-00000000'
+    sidecar = directory / (stem + '.sbsv')
+    peers = [directory / (stem + suffix) for suffix in ('.brgc', '.brgc.zlib')
+             if (directory / (stem + suffix)).is_file()]
+    if not sidecar.is_file():
+        raise ValueError('missing-function-sidecar')
+    if len(peers) != 1:
+        raise ValueError('missing-or-ambiguous-function-capture')
+    capture_path = peers[0]
+    with sidecar.open('rb') as stream:
+        raw = stream.readline()
+        if not raw.endswith(b'\n'):
+            raise ValueError('incomplete-function-sidecar')
+        text = raw.decode('utf-8')
+        row = parser.parse_line_detached(text)
+        if row is None or row.get_name() != 'binradar-feedback':
+            raise ValueError('incomplete-function-sidecar')
+        header = dict(row.data)
+        observed, poc = feedback._validate_feedback_identity(text)
+        if (header['version'] != 5 or header['iteration'] != frame.iteration
+                or header['patch'] != 0 or header['snapshot-file'] != capture_path.name):
+            raise ValueError('function-sidecar-selector-mismatch')
+        if poc is None or poc.exact_fault_key != reference.exact_fault_key:
+            raise ValueError('function-sidecar-reference-mismatch')
+        committed = verifier.TracerFaultReference(
+            group.fault_addr, group.source, group.image_id, group.image_offset,
+            group.fault_signal, group.callee_image_id, group.callee_image_offset
+        ) if group.outcome == 'crash' and group.source is not None else None
+        if (header['outcome'] != group.outcome
+                or observed != committed
+                or header['finding-stopped'] != group.finding_stopped
+                or header['poc-finding-stopped'] != baseline_group.finding_stopped
+                or header['result'] != ('benign' if group.outcome == 'normal' else
+                                       'malicious' if header['same-fault'] else 'ignored')):
+            raise ValueError('function-sidecar-committed-outcome-mismatch')
+        writes = 0
+        for index, raw in enumerate(stream):
+            text = raw.decode('utf-8')
+            write = parser.parse_line_detached(text)
+            if (not raw.endswith(b'\n') or write is None or write.get_name() != 'binradar-mutation'
+                    or write['index'] != index or write['size'] <= 0
+                    or write['kind'] not in ('bytes', 'pointer-null', 'pointer-oob', 'pointer-fresh')):
+                raise ValueError('incomplete-function-mutation-writes')
+            value = write['value']
+            if (write['kind'] == 'pointer-fresh' and value != 'dynamic'
+                    or write['kind'] != 'pointer-fresh'
+                    and (len(value) != 2 * write['size']
+                         or any(char not in '0123456789abcdef' for char in value))):
+                raise ValueError('invalid-function-mutation-write')
+            writes += 1
+        if writes != header['mutation-writes']:
+            raise ValueError('incomplete-function-mutation-writes')
+    branches = (() if header['branches'] == 'none' else
+                tuple(int(value) for value in header['branches'].split(',')))
+    if (group.branches is None or tuple(group.branches) != branches
+            or header['snapshot-count'] != len(branches)):
+        raise ValueError('function-independent-vector-mismatch')
+    compressed_capture = (read_compressed_capture(capture_path)
+                          if capture_path.name.endswith('.zlib') else None)
+    raw = (decompress_capture_bytes(compressed_capture) if compressed_capture is not None
+           else capture_path.read_bytes())
+    if not branches:
+        raise ValueError('function-capture-selector-vector-mismatch')
+    # compare() checks this committed selector against every BRGC hit, the
+    # independent vector and the reproduced neutral descriptor in one decode.
+    actual = Selection(NEUTRAL, id=0, iteration=frame.iteration)
+    if group.outcome == 'normal':
+        outcome = Outcome('resident-normal')
+    elif committed is not None:
+        outcome = Outcome('resident-target-crash' if committed.same_fault(reference)
+                          else 'resident-other-crash')
+    else:
+        raise ValueError('function-missing-typed-outcome')
+    recording = pool.evaluator.recording(case, actual, capture=raw,
+        branch_log=BranchLog(actual, branches, True, not branches), completed=True, outcome=outcome)
+    result = pool.evaluator.compare(case, actual, recording)
+    if result.verdict not in ('pass', 'fail'):
+        if result.reason == 'incomplete-capture':
+            raise ValueError('truncated-function-capture')
+        raise ValueError(result.reason or 'invalid-function-recording')
+    return result, header, compressed_capture
+
+
+def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, timeout=120) -> dict:
+    """Import retained FUNCTION obligations in bounded, atomic case batches."""
+    pool.assert_valid()
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError('function import requires a finite positive timeout')
+    timeout = float(timeout)
+    resident_run, endpoint = Path(resident_run).resolve(strict=True), Path(endpoint).resolve(strict=True)
+    run = json.loads((resident_run / 'gpe-run.json').read_text())
+    client = GPEReplayClient(endpoint, pool.generation, timeout=timeout)
+    status = client.status()
+    inventory = client.inventory()
+    if (run.get('schema_version') != 1
+            or any(run.get(key) != value for key, value in {
+                'generation_id': pool.generation_id, 'resident_id': inventory.resident_id,
+                'execution_sha256': inventory.execution_sha256,
+                'model_sha256': status.get('model_sha256'),
+            }.items()) or not isinstance(run.get('model_sha256'), str)
+            or not run['model_sha256']):
+        raise ValueError('FUNCTION run/model/resident/execution identity mismatch')
+    path = resident_run / 'binradar.br'
+    imported, gaps = [], []
+    summary = {'imported': imported, 'gaps': gaps, 'resident_id': inventory.resident_id,
+               'retained': len(inventory.retained), 'discarded_unretained': 0, 'verified': False}
+    # FINISH freezes this inventory. Only a completed join can issue a receipt;
+    # an interrupted import resumes by indexed case ID, never a pool-wide scan.
+    receipt_key = 'function_import:' + inventory.resident_id
+    receipt = {'schema_version': 1, 'execution': inventory.execution_sha256,
+               'model': run['model_sha256'], 'retained': _identity(inventory.mutation_ids),
+               'timeout': timeout, 'endpoint': str(endpoint), 'path': str(path),
+               'version': _version(path)}
+    saved = pool.metadata(receipt_key)
+    if (saved is not None and all(saved.get(key) == value for key, value in receipt.items())
+            and type(saved.get('discarded_unretained')) is int):
+        summary['discarded_unretained'] = saved['discarded_unretained']
+        return summary
+    if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != evidence.BINRADAR_VERSION:
+        raise ValueError('FUNCTION import requires typed current committed evidence')
+    frames = evidence.read_binradar(path)
+    processed = set()
+    parser = sbsv.parser(ignore_unknown=False)
+    parser.add_schema(feedback.FEEDBACK_SCHEMAS[5])
+    parser.add_schema(feedback._MUTATION_SCHEMA)
+    with closing(frames):
+        attempt1 = next(frames, None)
+        reference = baseline.reference_from_baseline(attempt1) if attempt1 is not None else None
+        if reference is None or not attempt1.timeout_excluded:
+            raise ValueError('FUNCTION import requires a typed attempt-1 native fault oracle')
+        original_reference = asdict(reference)
+
+        def admit(mutation_id, frame=None):
+            case_id = f'function:{inventory.resident_id}:{mutation_id}'
+            processed.add(mutation_id)
+            oracle = Oracle('resident-normal', None)
+            binding = [pool.context, 'FUNCTION', inventory.resident_id,
+                       inventory.execution_sha256, mutation_id, oracle.identity]
+            identity = _identity([*binding, timeout])
+            previous = pool._case_status(case_id)
+            if previous is not None:
+                saved_id, state = previous
+                if saved_id != identity:
+                    # Preserve integer-valued limits admitted before normalization.
+                    saved_case = pool.case(case_id).case
+                    if (saved_case.timeout != timeout
+                            or saved_id != _identity([*binding, saved_case.timeout])):
+                        raise ValueError('FUNCTION case resident/execution/oracle identity changed')
+                if state not in ('pending', 'started'):
+                    return None
+                if state == 'pending':
+                    pool.begin(case_id)
+                return case_id, pool.case(case_id).case
+            case = Case(pool.context, identity, 'FUNCTION', oracle, timeout, 6144, endpoint=endpoint,
+                        resident_id=inventory.resident_id, execution_sha256=inventory.execution_sha256,
+                        mutation_id=mutation_id)
+            original = {'reference': original_reference, 'resident_run': str(resident_run),
+                        'resident_id': inventory.resident_id,
+                        'execution_sha256': inventory.execution_sha256,
+                        'model_sha256': run['model_sha256'],
+                        'attempt': mutation_id, 'committed': frame is not None,
+                        'neutral_groups': [asdict(group) for group in frame.groups] if frame else None}
+            pool.admit_cases([{'case_id': case_id, 'case': case, 'original': original,
+                              'order': mutation_id, 'representative': False}])
+            pool.begin(case_id)
+            return case_id, case
+
+        def retained_frames():
+            for frame in frames:
+                if frame.iteration not in inventory.retained:
+                    summary['discarded_unretained'] += 1
+                    continue
+                yield frame
+
+        retained = retained_frames()
+        while batch := tuple(islice(retained, 128)):
+            with pool._transaction():
+                for frame in batch:
+                    admitted = admit(frame.iteration, frame)
+                    if admitted is None:
+                        continue
+                    case_id, case = admitted
+                    neutral = {'alignment': 'resident-reference', 'reference': original_reference,
+                               'outcome': None, 'verified': False}
+                    result, compressed_capture = None, None
+                    try:
+                        if not frame.timeout_excluded:
+                            raise ValueError('function-incomplete-timeout-commit')
+                        if frame.external_unsupported:
+                            raise ValueError('function-unsupported-external-state')
+                        groups = [group for group in frame.groups if 0 in group.members]
+                        if (len(groups) != 1 or len(frame.groups) != 1
+                                or groups[0].representative != 0 or groups[0].members != [0]):
+                            raise ValueError('function-missing-neutral-commit')
+                        group = groups[0]
+                        neutral.update(committed_outcome=group.outcome,
+                                       branch_count=len(group.branches) if group.branches is not None else None,
+                                       observed_trap=group.branches is not None and 2 in group.branches)
+                        result, header, compressed_capture = _function_pair(
+                            pool, case, frame, group, reference, attempt1.groups[0], parser,
+                            resident_run / 'binradar-feedback')
+                        record = result.recording
+                        neutral.update(outcome=_outcome(record.outcome), sidecar=header,
+                                       selection={'id': 0, 'iteration': record.actual.iteration,
+                                                  'descriptor': record.actual.descriptor.hex()},
+                                       branch_count=len(record.branch_log.branches), completed=True)
+                        state, reason = 'usable', None
+                        imported.append(case_id)
+                    except (ValueError, UnicodeError, KeyError) as exc:
+                        if _operational_error(exc):
+                            raise
+                        reason = str(exc)
+                        state = ('truncated' if any(word in reason for word in ('truncat', 'incomplete'))
+                                 else 'unavailable')
+                        gaps.append({'case_id': case_id, 'reason': reason})
+                    neutral['reason'] = reason
+                    pool._finish(case_id, state=state, reason=reason, neutral=neutral,
+                                 recording=result.recording if result else None, evaluated=result,
+                                 compressed_capture=compressed_capture)
+        # Retained IDs without committed frames are still obligations, not
+        # authorization to admit orphan captures. Batch these gaps as well.
+        missing = (mutation_id for mutation_id in inventory.mutation_ids if mutation_id not in processed)
+        while batch := tuple(islice(missing, 128)):
+            with pool._transaction():
+                for mutation_id in batch:
+                    admitted = admit(mutation_id)
+                    if admitted is None:
+                        continue
+                    case_id, _ = admitted
+                    reason = 'function-missing-committed-frame'
+                    pool.finish(case_id, state='unavailable', reason=reason,
+                                neutral={'reason': reason, 'outcome': None, 'verified': False}, recording=None)
+                    gaps.append({'case_id': case_id, 'reason': reason})
+    pool.set_metadata(receipt_key, {**receipt, 'discarded_unretained': summary['discarded_unretained']})
+    return summary
