@@ -115,7 +115,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 (define local-binradar
   (package
     (inherit binradar)
-    (version "0.5.3")
+    (version "0.5.4")
     (source
      (local-file checkout-directory "binradar-local-source"
        #:recursive? #t
@@ -219,7 +219,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
 
 (package
   (name "taosc-llm")
-  (version "0.3.3")
+  (version "0.3.4")
   (source (local-file package-directory "taosc-llm-source"
             #:recursive? #t #:select? taosc-source-file?))
   (build-system pyproject-build-system)
