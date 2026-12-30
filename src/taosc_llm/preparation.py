@@ -135,10 +135,9 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
         raise ValueError("mutation evidence lacks a committed baseline")
     reference = binradar_baseline.reference_from_baseline(frames[0])
     version = binradar_evidence.evidence_version(evidence, binradar_evidence.EvidenceKind.BINRADAR)
-    # Archives without this field predate finding stops. Never grant v8 live
-    # semantics to them, or to compact v5 without an explicit producer policy.
+    # Archives without a policy predate finding stops and exact fault keys.
     policy = context.get("memcheck_policy", "coverage-v7")
-    if (policy == "coverage-v8") != (version == 5):
+    if binradar_evidence.MUTATION_VERSIONS.get(policy, (None, None))[0] != version:
         raise ValueError("mutation capture policy/evidence version mismatch")
     request = binradar_feedback.FeedbackExportRequest(str(workdir), str(run), binary, "", "", 0,
               lambda _: None, (), poc_memcheck_policy=policy)
@@ -176,7 +175,10 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
                    "complete": True, "descriptor": "p0",
                    "observation": observation,
                    "sidecar": metadata, "oracle": "selected-artifact-attempt1", "patch_id": 0}
-        if version == 5:
+        if version == 6:
+            outcome.update(fault_signal=group.fault_signal, fault_callee_image=data["fault-callee-image"],
+                           fault_callee_offset=data["fault-callee-offset"])
+        if version >= 5:
             capture.update(finding_stopped=group.finding_stopped,
                            poc_finding_stopped=data["poc-finding-stopped"],
                            memcheck_policy=policy, evidence_version=version)
@@ -191,6 +193,9 @@ def _mutation_cases(root: Path, workdir: Path, run: Path, binary: str, artifacts
                       "observation": outcome, "capture": capture})
     oracle = ({"address": reference.address, "source": reference.source,
                "image": reference.image_id, "offset": reference.image_offset} if reference is not None else None)
+    if version == 6 and reference is not None:
+        oracle.update(fault_signal=reference.signal, fault_callee_image=reference.callee_image_id,
+                      fault_callee_offset=reference.callee_image_offset)
     excluded = (sum(frame.external_unsupported for frame in frames)
                 if os.environ.get("BINRADAR_REPLAY_STRICT_AUDIT") == "1" else 0)
     return cases, oracle, excluded

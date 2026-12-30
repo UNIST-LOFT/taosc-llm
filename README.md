@@ -13,8 +13,8 @@ same cached runtime (BRCH v4 writes; v3 and v4 reads):
 > - ERM synthesis and Single mutation checks are rejection-only (`verified=false`), not proof of repair or BinRadar `FINAL`. Ordinary Single setup/FINAL remains a separate runner path.
 > - Native execution runs under the caller's container permissions and limits—not a security sandbox.
 
-Mutation imports support current `coverage-v8` compact v5 / feedback v4 captures
-and historical v7 / v4 / v3 archives without relabelling them. Current resident
+Mutation imports support current `coverage-v9` compact v6 / feedback v5 captures
+and historical v8 / v5 / v4 and v7 / v4 / v3 archives without relabelling them. Current resident
 replay captures require explicit `finding_stopped` booleans; deploy compatible
 BinRadar/tracer peers together. A finding stop is an authenticated oracle
 rejection with `process_outcome=unknown`, not a guest signal or normal exit.

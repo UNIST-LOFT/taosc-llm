@@ -7,7 +7,7 @@ import re
 
 import sbsv
 
-from binradar import binradar_feedback
+from binradar import binradar_evidence, binradar_feedback
 from binradar.binradar_verifier import CONCRETE_ORACLE
 
 from .collection_metrics import normal_branch_comparison
@@ -266,8 +266,7 @@ def _mutation_provenance(dataset, case):
 
 def _mutation_parser(version):
     parser = sbsv.parser()
-    parser.add_schema(binradar_feedback._FEEDBACK_SCHEMA_V4 if version == 4
-                      else binradar_feedback._FEEDBACK_SCHEMA)
+    parser.add_schema(binradar_feedback.FEEDBACK_SCHEMAS[version])
     parser.add_schema(binradar_feedback._MUTATION_SCHEMA)
     return parser
 
@@ -287,7 +286,7 @@ def _read_mutation_provenance(dataset, case):
                 else dataset._verify(sidecar).read_text())
         # Detached parsing retains schemas, never rows. The enclosing provenance
         # memo serializes access; the parser expires with the validation scope.
-        version = 4 if capture.get('evidence_version') == 5 else 3
+        version = {5: 4, 6: 5}.get(capture.get('evidence_version'), 3)
         parser = _memo(dataset, 'mutation-parser', version, lambda: _mutation_parser(version))
         with StringIO(text) as stream:
             header = parser.parse_line_detached(stream.readline())
@@ -299,11 +298,11 @@ def _read_mutation_provenance(dataset, case):
             from .dataset import _finding_stopped
             stopped = _finding_stopped(capture)
             if ((header['version'] == 3 and stopped)
-                    or (header['version'] == 4 and
+                    or (header['version'] >= 4 and
                         (header['finding-stopped'] != stopped
                          or header['poc-finding-stopped'] != capture.get('poc_finding_stopped')
-                         or capture.get('evidence_version') != 5
-                         or capture.get('memcheck_policy') != 'coverage-v8'))):
+                         or binradar_evidence.MUTATION_VERSIONS.get(capture.get('memcheck_policy'))
+                         != (capture.get('evidence_version'), version)))):
                 raise ValueError('mutation-finding-stop-mismatch')
             writes = []
             for line in stream:

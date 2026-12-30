@@ -755,6 +755,7 @@ def test_single_mutation_runs_selected_candidate_without_setup_or_final(
         return (evidence.BINRADAR_GROUP_STRUCT.pack(
             patch, 2 if crash else 1, int(missing), int(crash),
             0x401000 if crash else 0, int(not missing), 1)
+            + (bytes([11, 0]) if crash else bytes())
             + (b'' if missing else bytes([patch])) + bytes([patch]))
 
     frames = [(1, [group(0, True)]), (2, [group(0, True), group(1, outcome == 'rejected')])]

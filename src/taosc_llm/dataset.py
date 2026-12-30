@@ -97,13 +97,16 @@ def _finding_stopped(capture: dict, *, outcome=None) -> bool:
         if key in outcome and (type(outcome[key]) is not bool or outcome[key] != stopped):
             raise ValueError("capture-finding-stop-mismatch")
     policy, version = capture.get("memcheck_policy"), capture.get("evidence_version")
-    if ((policy == "coverage-v8" or version == 5) and "finding_stopped" not in capture):
+    if (version is not None and (version in (5, 6) or policy in ("coverage-v8", "coverage-v9"))
+            and (policy, version) not in (("coverage-v8", 5), ("coverage-v9", 6))):
+        raise ValueError("capture-finding-stop-policy-mismatch")
+    if policy in ("coverage-v8", "coverage-v9") and "finding_stopped" not in capture:
         raise ValueError("capture-finding-stop-unavailable")
     if stopped and (capture.get("finding_stopped") is not True
             or capture.get("complete") is not True
             or outcome.get("outcome") not in ("crash", "target-crash", "other-crash")
             or outcome.get("process_outcome") != "unknown"
-            or policy not in (None, "coverage-v8") or version not in (None, 5)
+            or policy not in (None, "coverage-v8", "coverage-v9") or version not in (None, 5, 6)
             or outcome.get("fault_source", "provenance-access") not in
             ("provenance-access", "syscall-request")):
         raise ValueError("capture-finding-stop-outcome-mismatch")

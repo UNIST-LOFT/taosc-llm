@@ -343,6 +343,7 @@ def _validate_done(value: dict) -> dict:
 def _capture(dataset, row: dict, candidate) -> dict | None:
     """Authenticate the native-owned representative, not the caller's selector."""
     from binradar.binradar_capture import MAX_COMPRESSED_CAPTURE_BYTES, decompress_capture_bytes
+    from binradar.binradar_verifier import MEMCHECK_POLICY
     from binradar.binradar_taosc_predicates import parse_cached_snapshots
     from .evaluation import _borrow_vector, _capture_metadata, _memo, _validated_snapshots
 
@@ -423,7 +424,7 @@ def _capture(dataset, row: dict, candidate) -> dict | None:
                    "observation": identity["observation"],
                    "complete": True, "patch_id": identity["patch_id"],
                    "finding_stopped": identity["finding_stopped"],
-                   "memcheck_policy": "coverage-v8",
+                   "memcheck_policy": MEMCHECK_POLICY,
                    "outcome": {"outcome": row["outcome"],
                                "finding_stopped": identity["finding_stopped"],
                                **({"process_outcome": "unknown"} if identity["finding_stopped"] else {})},

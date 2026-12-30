@@ -244,13 +244,17 @@ def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
     if evidence_version == 4:
         context.pop("memcheck_policy", None)  # An unchanged historical context.
     else:
-        context["memcheck_policy"] = "coverage-v8"
+        context["memcheck_policy"] = "coverage-v8" if evidence_version == 5 else "coverage-v9"
     context_path.write_text(json.dumps(context))
     def group(crash, missing=False):
         flags = int(missing) | (binradar_evidence.BINRADAR_GROUP_FINDING_STOP if finding_stopped and crash else 0)
         source = (2 if finding_stopped else 1) if crash else 0
+        extra = b""
+        if evidence_version == 6 and crash:
+            flags |= 8
+            extra = struct.pack("<H32sQ", 0 if finding_stopped else 11, b"a" * 32, 0x123)
         return struct.pack("<IBBHQII", 0, 2 if crash else 1, flags, source,
-                           0x1234 if crash else 0, 0 if missing else 1, 1) + (b"\0" if missing else b"\0\0")
+                           0x1234 if crash else 0, 0 if missing else 1, 1) + extra + (b"\0" if missing else b"\0\0")
     evidence = struct.pack("<8sHHI", b"BRDATAB1", evidence_version, 3, 0)
     evidence += _frame(struct.pack("<II", 1, 1) + group(oracle),
                        timeout_excluded=timeout_excluded)
@@ -271,9 +275,15 @@ def mutation_inputs(tmp_path, work, *, torn=False, oracle=True, unknown=False,
     fault = "1234" if oracle else "0"
     outcome = "crash" if oracle else "normal"
     result = "malicious" if oracle else "benign"
-    sidecar_version = 4 if evidence_version == 5 else 3
+    sidecar_version = evidence_version - 1
     stop = str(finding_stopped and oracle).lower()
-    stop_fields = f" [finding-stopped {stop}] [poc-finding-stopped {stop}]" if sidecar_version == 4 else ""
+    stop_fields = f" [finding-stopped {stop}] [poc-finding-stopped {stop}]" if sidecar_version >= 4 else ""
+    if sidecar_version == 5:
+        signal = 11 if source == "guest-signal" else 0
+        image, offset = ("61" * 32, "123") if oracle else ("none", "0")
+        stop_fields += (f" [fault-signal {signal}] [poc-fault-signal {signal}]"
+                        f" [fault-callee-image {image}] [fault-callee-offset {offset}]"
+                        f" [poc-fault-callee-image {image}] [poc-fault-callee-offset {offset}]")
     (directory / f"{stem}.sbsv").write_text(
         f"[binradar-feedback] [version {sidecar_version}] [iteration 2] [patch 0] [snapshot-file {stem}.brch] "
         f"[snapshot-count 1] [branches 0] [outcome {outcome}] [fault-addr {fault}] "
@@ -350,6 +360,21 @@ def test_warm_cache_survives_mutation_import_but_not_execution_drift(tmp_path, m
         warm.bind_population(changed, population, report['warm_input_sha256'])
     cold = evaluation.evaluate_dataset(changed, 'rax == 42', cache_dir=cache, execute=False)
     assert all(row['status'] == 'unavailable' for row in cold['cases'] if row['domain'] == 'system')
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_exact_mutation_oracle_preserves_signal_and_callee(tmp_path, stopped):
+    from taosc_llm.evidence import mutation_provenance
+    config, work, concrete = preparation_inputs(tmp_path)
+    mutation = mutation_inputs(tmp_path, work, evidence_version=6, finding_stopped=stopped)
+    dataset = prepare_dataset(config, work, concrete, mutation, output=tmp_path / "dataset")
+    case = dataset.case("function:2")
+    assert case["capture"]["same_crash"] is True
+    for ref in (case["observation"], dataset.manifest["oracles"]["mutation_reference"]):
+        assert ref["fault_signal"] == (0 if stopped else 11)
+        assert ref["fault_callee_image"] == "61" * 32
+        assert ref["fault_callee_offset"] == 0x123
+    assert mutation_provenance(dataset, case)["status"] == "available"
 
 
 def test_finding_stop_import_supplies_only_authenticated_oracle_rejection(tmp_path):
