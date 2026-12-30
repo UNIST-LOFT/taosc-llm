@@ -647,6 +647,7 @@ def test_evaluation_budget_is_cumulative_across_reopen(worlds):
 
     assert blocked['reason'] == 'cumulative evaluation limit reached'
     assert blocked['evaluations'] == 1 and world.executions == attempts
+    assert resumed.archive.state('pending') is None
     assert resumed.archive.state('spent_seconds') >= first['spent_seconds']
     allowed = resumed.search(mode='manual', statement=statement('rax == 2'),
                              max_evaluations=2, timeout=30, publish_result=False)
@@ -654,16 +655,77 @@ def test_evaluation_budget_is_cumulative_across_reopen(worlds):
     assert resumed.archive.state('pending') is None
 
 
-def test_model_deadline_stop_publishes_known_incumbent(worlds, monkeypatch):
+def test_model_abstention_publishes_known_incumbent(worlds, monkeypatch):
     world = worlds()
     world.admit(1, target=True)
     session = world.session()
     known = session.evaluate(statement('false'))
     monkeypatch.setattr('taosc_llm.gpe_model.propose', lambda *args, **kwargs: None)
     result = session.search(mode='llm', provider_env=world.root / 'unused.env', timeout=5)
-    assert result['reason'] == 'abstained-or-deadline'
+    assert result['reason'] == 'abstained'
     assert result['candidate']['evaluation_id'] == known.evaluation_id
     validate_publication(session, result['candidate'])
+
+
+@pytest.mark.parametrize('expired', [False, True])
+def test_model_abstention_and_operation_deadline_without_host_report(worlds, monkeypatch, expired):
+    from taosc_llm.gpe_model import ModelOperationDeadline
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+
+    def proposal(*args, **kwargs):
+        if expired:
+            raise ModelOperationDeadline('model-operation-deadline')
+        return None
+
+    monkeypatch.setattr('taosc_llm.gpe_model.propose', proposal)
+    result = session.search(mode='llm', provider_env=world.root / 'unused.env',
+                            fixed_first=False, publish_result=False)
+    assert result['status'] == ('partial' if expired else 'no_candidate')
+    assert result['reason'] == ('model-operation-deadline' if expired else 'abstained')
+    assert result['evaluations'] == 0 and result['candidate'] is None
+    assert world.executions == []
+
+
+@pytest.mark.parametrize('timeout,operation_timeout,expected', [(100, 10, 110), (3, 10, 103)])
+def test_model_window_is_configured_but_total_search_deadline_wins(
+        worlds, monkeypatch, timeout, operation_timeout, expected):
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+    monkeypatch.setattr('taosc_llm.incremental.session.time', SimpleNamespace(monotonic=lambda: 100.0))
+    deadlines = []
+
+    def proposal(*args, **kwargs):
+        deadlines.append(kwargs['deadline'])
+        return None
+
+    monkeypatch.setattr('taosc_llm.gpe_model.propose', proposal)
+    session.search(mode='llm', provider_env=world.root / 'unused.env', fixed_first=False,
+                   publish_result=False, timeout=timeout, operation_timeout=operation_timeout)
+    assert deadlines == [expected] and world.executions == []
+
+
+@pytest.mark.parametrize('operation_timeout', [0, -1, 3601, float('inf'), float('nan'), True])
+def test_model_window_rejects_invalid_configured_duration(worlds, operation_timeout):
+    world = worlds()
+    world.admit(1, target=True)
+    with pytest.raises(ValueError, match='invalid search'):
+        world.session().search(mode='llm', operation_timeout=operation_timeout)
+    assert world.executions == []
+
+
+@pytest.mark.parametrize('mode', ['manual', 'no-llm', 'llm'])
+def test_zero_evaluation_allowance_is_partial_not_a_completed_search(worlds, mode):
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+    result = session.search(mode=mode, statement=statement('true'), max_evaluations=0,
+                            fixed_first=False, publish_result=False)
+    assert result['status'] == 'partial' and result['reason'] == 'cumulative evaluation limit reached'
+    assert result['evaluations'] == 0 and result['candidate'] is None
+    assert world.executions == []
 
 
 def test_time_budget_is_cumulative_not_reset_on_reopen(worlds, monkeypatch):

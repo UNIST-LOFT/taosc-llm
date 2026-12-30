@@ -33,8 +33,11 @@ for committed-case warming, retained FUNCTION import, immutable epoch sealing
 and delta evaluation. See [the evidence-pool guide](../../docs/incremental-evidence.md)
 for commands, ownership and native-oracle limits. `synthesize` and `select` add
 [fixed-first GPE search](../../docs/gpe-synthesis.md) and exact selector publication
-on these epochs. This does not change the ordinary schema-3 runner, synthesis
-grammar or publication path, and is not a package/channel release claim.
+on these epochs. `coordinate` adds the [concurrent subject workflow](../../docs/coordinator.md):
+private producers, concrete-first epochs, cumulative resume budgets and final-pool
+reconciliation, always `verified=false`. This does not change the ordinary
+schema-3 runner, synthesis grammar or publication path, and is not a
+package/channel release claim.
 
 ## Setup
 

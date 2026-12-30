@@ -11,7 +11,7 @@ from binradar.general_patch import Operand, Plan, compile_patch
 from binradar.gpe_capture import Frame, decode_program, evaluate_program
 from binradar.gpe_generation import Generation
 from taosc_llm import bridge, gpe_model
-from taosc_llm.gpe_model import ToolSession, propose
+from taosc_llm.gpe_model import ModelOperationCancelled, ModelOperationDeadline, ToolSession, propose
 
 
 class Session:
@@ -479,17 +479,19 @@ def test_expired_proposal_does_not_load_credentials_or_start_pi(tmp_path, monkey
 
     monkeypatch.setattr(gpe_model, 'load_provider', forbidden)
     monkeypatch.setattr(bridge, 'adapter_command', forbidden)
-    assert propose(Session(), tmp_path / 'absent.env', tmp_path, deadline=time.monotonic() - 1) is None
+    with pytest.raises(ModelOperationDeadline):
+        propose(Session(), tmp_path / 'absent.env', tmp_path, deadline=time.monotonic() - 1)
 
 
 @pytest.mark.parametrize('outcome,finished,error', [
-    ('timeout', 110.0, None), ('timeout', 109.0, bridge.AdapterError),
-    ('host_evaluation_timeout', 110.0, None), ('host_evaluation_timeout', 109.0, None),
-    ('transport_timeout', 110.0, None), ('transport_timeout', 109.0, TimeoutError),
+    ('timeout', 110.0, ModelOperationDeadline), ('timeout', 109.0, bridge.AdapterError),
+    ('host_evaluation_timeout', 110.0, ModelOperationDeadline),
+    ('host_evaluation_timeout', 109.0, ModelOperationDeadline),
+    ('transport_timeout', 110.0, ModelOperationDeadline), ('transport_timeout', 109.0, TimeoutError),
     ('provider_error', 110.0, bridge.AdapterError), ('provider_error', 109.0, bridge.AdapterError),
     ('adapter_exception', 110.0, bridge.AdapterError),
-    ('complete', 110.0, None), ('complete', 109.0, None),
-    ('validation_expired', 109.0, None),
+    ('complete', 110.0, ModelOperationDeadline), ('complete', 109.0, None),
+    ('validation_expired', 109.0, ModelOperationDeadline), ('abstain', 109.0, None),
 ])
 def test_proposal_deadline_does_not_hide_unrelated_adapter_errors(tmp_path, monkeypatch, outcome, finished, error):
     clock = [100.0]
@@ -509,6 +511,8 @@ def test_proposal_deadline_does_not_hide_unrelated_adapter_errors(tmp_path, monk
             raise TimeoutError('transport timed out')
         if outcome == 'adapter_exception':
             raise bridge.AdapterError('invalid adapter envelope')
+        if outcome == 'abstain':
+            return {'type': 'turn_complete', 'final_text': final(tools, None)}
         if outcome in ('complete', 'validation_expired'):
             if finished >= 110.0:
                 return {'type': 'turn_complete', 'final_text': 'late malformed response'}
@@ -549,7 +553,31 @@ def test_provider_setup_cannot_start_pi_after_absolute_deadline(tmp_path, monkey
 
     monkeypatch.setattr(gpe_model, 'load_provider', load)
     monkeypatch.setattr(bridge, 'adapter_command', forbidden)
-    assert propose(Session(), tmp_path / 'provider.env', tmp_path, deadline=110.0) is None
+    with pytest.raises(ModelOperationDeadline):
+        propose(Session(), tmp_path / 'provider.env', tmp_path, deadline=110.0)
+
+
+def test_host_cancellation_drains_model_before_returning(tmp_path, monkeypatch):
+    import asyncio
+    provider = SimpleNamespace(max_tool_calls=8, max_turns=4, context_window=4096, max_tokens=256)
+    monkeypatch.setattr(gpe_model, 'load_provider', lambda path: provider)
+    monkeypatch.setattr(bridge, 'adapter_command', lambda: ['offline'])
+    state = {'cancel': False, 'drained': False}
+    contexts = []
+
+    async def adapter(tools, *args, **kwargs):
+        contexts.append(tools)
+        state['cancel'] = True
+        try:
+            await asyncio.Event().wait()
+        finally:
+            state['drained'] = True
+
+    monkeypatch.setattr(bridge, 'run_adapter', adapter)
+    with pytest.raises(ModelOperationCancelled):
+        propose(Session(), tmp_path / 'provider.env', tmp_path,
+                deadline=time.monotonic() + 3600, cancelled=lambda: state['cancel'])
+    assert state['drained'] and contexts[0]._closed
 
 
 _PRELOAD = r'''

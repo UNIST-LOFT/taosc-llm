@@ -358,7 +358,7 @@ def test_cli_llm_proposal_is_offline_until_the_host_evaluates_it(
     provider.write_text('OPENAI_API_KEY=unused-offline-fixture\n')
     contexts = []
 
-    def proposal(session, provider_env, directory, *, deadline):
+    def proposal(session, provider_env, directory, *, deadline, cancelled=None):
         # Substitute only the provider boundary, never the pool or evaluator.
         assert provider_env == provider and directory.is_dir() and deadline > time.monotonic()
         tools = ToolSession(session)
@@ -431,7 +431,7 @@ def test_overwrite_keeps_old_model_operation_and_uses_fresh_directory(native_wor
     args = [*_search_args(common, epoch, output, tmp_path / 'llm-cache', 'llm'),
             '--provider-env', str(tmp_path / 'provider.env')]
     directories = []
-    def abstain(session, provider_env, directory, *, deadline):
+    def abstain(session, provider_env, directory, *, deadline, cancelled=None):
         directories.append(directory)
         assert not list(directory.iterdir())
         (directory / 'operation.jsonl').write_text(str(len(directories)))

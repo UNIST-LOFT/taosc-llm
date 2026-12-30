@@ -4,7 +4,7 @@ from __future__ import annotations
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import asdict
-from itertools import islice
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -58,10 +58,14 @@ class WarmRunner:
     """
 
     def __init__(self, pool: EvidencePool, concrete_run: Path, *, workers=4,
-                 timeout=60, memory_mb=6144, oracle=Oracle(), priority_ids=(), deadline=None):
+                 timeout=60, memory_mb=6144, oracle=Oracle(), priority_ids=(), deadline=None,
+                 execution_deadline=None):
         if deadline is not None and not math.isfinite(deadline):
             raise ValueError('warm admission deadline must be finite')
+        if execution_deadline is not None and not math.isfinite(execution_deadline):
+            raise ValueError('warm execution deadline must be finite')
         self.deadline = deadline
+        self.execution_deadline = execution_deadline
         if type(workers) is not int or workers <= 0:
             raise ValueError('workers must be a positive integer')
         Evaluator._limits(timeout, memory_mb)
@@ -79,6 +83,8 @@ class WarmRunner:
         self._reader = None
         self._counts = dict(pool._connection.execute(
             "SELECT state,COUNT(*) FROM cases WHERE domain='SYSTEM' GROUP BY state"))
+        counts = pool.counts()
+        self.targets, self.normals = counts['targets'], counts['normals']
         self._legacy = False
         self._representative_id = pool.metadata('concrete_representative_id')
         saved_run = pool.metadata('concrete_run')
@@ -226,7 +232,8 @@ class WarmRunner:
             }, None
         engine = getattr(self._local, 'evaluator', None)
         if engine is None:
-            engine = self._local.evaluator = Evaluator(self.pool.generation, cache_bytes=0)
+            engine = self._local.evaluator = Evaluator(self.pool.generation, cache_bytes=0,
+                                                        execution_deadline=lambda: self.execution_deadline)
         actual = Selection(NEUTRAL, id=0)
         result = engine.evaluate(entry.case, actual)
         record = result.recording
@@ -266,6 +273,16 @@ class WarmRunner:
         for future, entry in tuple(self._futures.items()):
             if not future.done():
                 continue
+            if future.cancelled():
+                # shutdown(cancel_futures=True) cancelled a queue admission,
+                # not a native execution. Return its claim through pool cutoff
+                # accounting rather than manufacture a failed observation.
+                count = self.pool.cutoff_pending(unsubmitted=(entry,))
+                self._counts['started'] -= 1
+                self._counts['pending'] = self._counts.get('pending', 0) - (count - 1)
+                self._counts['unstarted-at-cutoff'] = self._counts.get('unstarted-at-cutoff', 0) + count
+                del self._futures[future]
+                continue
             try:
                 state, reason, neutral, result = future.result()
             except Exception as exc:
@@ -276,12 +293,17 @@ class WarmRunner:
                 raise ValueError(reason)
             self.pool._finish(entry.case_id, state=state, reason=reason, neutral=neutral,
                               recording=result.recording if result else None, evaluated=result)
+            if state == 'usable':
+                self.targets += entry.original['classification'] == 'target_crash'
+                self.normals += entry.original['classification'] == 'normal'
             self._counts['started'] -= 1
             self._counts[state] = self._counts.get(state, 0) + 1
             del self._futures[future]
 
     def _expired(self):
-        return self.deadline is not None and time.monotonic() >= self.deadline
+        now = time.monotonic()
+        return (self.deadline is not None and now >= self.deadline
+                or self.execution_deadline is not None and now >= self.execution_deadline)
 
     def _cutoff(self, unsubmitted=()):
         if self._counts.get('pending'):
@@ -315,10 +337,11 @@ class WarmRunner:
                 return
         self._submit(self.pool.claim_pending(slots, priority_ids=self.priority_ids))
 
-    def pump(self) -> dict:
+    def pump(self, *, ingest=True) -> dict:
         self._require_open()
         self._collect()
-        self.ingest()
+        if ingest:
+            self.ingest()
         self._fill()
         return self.summary()
 
@@ -362,6 +385,8 @@ class WarmRunner:
                 'in_flight': len(self._futures), 'workers': self.workers,
                 'cursor': boundary,
                 'collection_closed': boundary is not None and boundary.get('terminal_reason') is not None,
+                'collection_successful': boundary is not None and boundary.get('terminal_reason')
+                                        in ('done', 'wall-time-reached'),
                 'closure_reason': boundary.get('terminal_reason') if boundary else None,
                 'verified': False}
 
@@ -369,12 +394,12 @@ class WarmRunner:
         if self._closed:
             return
         try:
-            # Close owns submitted work, not future producer arrivals/backlog.
-            while self._futures:
-                wait(tuple(self._futures), return_when=FIRST_COMPLETED)
-                self._collect()
+            # Native waits enforce the absolute execution deadline and reap their
+            # process groups before returning. Never detach workers at that same
+            # instant: they still own native cleanup and recording construction.
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._collect()
         finally:
-            self._executor.shutdown(wait=True)
             self._closed = True
 
 
@@ -463,17 +488,52 @@ def _function_pair(pool, case, frame, group, reference, baseline_group, parser, 
     return result, header, compressed_capture
 
 
-def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, timeout=120) -> dict:
-    """Import retained FUNCTION obligations in bounded, atomic case batches."""
+def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, timeout=120,
+                     deadline=None) -> dict:
+    """Import retained FUNCTION obligations in bounded, atomic case batches.
+
+    An optional monotonic admission deadline preserves completed batches without
+    issuing a completed-import receipt. Unconsumed inventory stays an obligation
+    of the caller's closing scope, not an implicitly successful empty import.
+    """
+    batches = _function_batches(pool, resident_run, endpoint, timeout=timeout, deadline=deadline)
+    while True:
+        try:
+            next(batches)
+        except StopIteration as done:
+            return done.value
+
+
+def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=None,
+                      batch_seconds=None):
+    """Yield bounded committed deltas; close to suspend without an import receipt.
+
+    A supplied READY snapshot is authoritative. The optional tick budget is
+    checked between frame/case work; standalone imports retain 128-work batches.
+    """
     pool.assert_valid()
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError('function import requires a finite positive timeout')
+    if deadline is not None and not math.isfinite(deadline):
+        raise ValueError('function import deadline must be finite')
+    if batch_seconds is not None and (not math.isfinite(batch_seconds) or batch_seconds <= 0):
+        raise ValueError('function batch duration must be finite and positive')
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ValueError('function-import-admission-deadline')
+
+    check_deadline()
     timeout = float(timeout)
     resident_run, endpoint = Path(resident_run).resolve(strict=True), Path(endpoint).resolve(strict=True)
     run = json.loads((resident_run / 'gpe-run.json').read_text())
-    client = GPEReplayClient(endpoint, pool.generation, timeout=timeout)
-    status = client.status()
-    inventory = client.inventory()
+    if ready is None:
+        transport_timeout = timeout if deadline is None else min(timeout, max(.001, deadline - time.monotonic()))
+        client = GPEReplayClient(endpoint, pool.generation, timeout=transport_timeout)
+        status = client.status()
+        inventory = client.inventory()
+    else:
+        status, inventory = ready
     if (run.get('schema_version') != 1
             or any(run.get(key) != value for key, value in {
                 'generation_id': pool.generation_id, 'resident_id': inventory.resident_id,
@@ -489,8 +549,25 @@ def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, 
     # FINISH freezes this inventory. Only a completed join can issue a receipt;
     # an interrupted import resumes by indexed case ID, never a pool-wide scan.
     receipt_key = 'function_import:' + inventory.resident_id
+    if batch_seconds is None:
+        retained_identity = _identity(inventory.mutation_ids)
+    else:
+        # Match canonical JSON identity without allocating/encoding the entire
+        # retained inventory in one coordinator tick, even on receipt lookup.
+        digest = hashlib.sha256(b'[')
+        tick_started = time.monotonic()
+        for index, mutation_id in enumerate(inventory.mutation_ids):
+            check_deadline()
+            if index:
+                digest.update(b',')
+            digest.update(str(mutation_id).encode('ascii'))
+            if time.monotonic() - tick_started >= batch_seconds:
+                yield 0, 0
+                tick_started = time.monotonic()
+        digest.update(b']')
+        retained_identity = digest.hexdigest()
     receipt = {'schema_version': 1, 'execution': inventory.execution_sha256,
-               'model': run['model_sha256'], 'retained': _identity(inventory.mutation_ids),
+               'model': run['model_sha256'], 'retained': retained_identity,
                'timeout': timeout, 'endpoint': str(endpoint), 'path': str(path),
                'version': _version(path)}
     saved = pool.metadata(receipt_key)
@@ -513,6 +590,7 @@ def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, 
         original_reference = asdict(reference)
 
         def admit(mutation_id, frame=None):
+            check_deadline()
             case_id = f'function:{inventory.resident_id}:{mutation_id}'
             processed.add(mutation_id)
             oracle = Oracle('resident-normal', None)
@@ -547,71 +625,103 @@ def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, 
             pool.begin(case_id)
             return case_id, case
 
-        def retained_frames():
-            for frame in frames:
-                if frame.iteration not in inventory.retained:
-                    summary['discarded_unretained'] += 1
-                    continue
-                yield frame
+        def import_frame(frame):
+            if frame.iteration not in inventory.retained:
+                summary['discarded_unretained'] += 1
+                return
+            admitted = admit(frame.iteration, frame)
+            if admitted is None:
+                return
+            case_id, case = admitted
+            neutral = {'alignment': 'resident-reference', 'reference': original_reference,
+                       'outcome': None, 'verified': False}
+            result, compressed_capture = None, None
+            try:
+                if not frame.timeout_excluded:
+                    raise ValueError('function-incomplete-timeout-commit')
+                if frame.external_unsupported:
+                    raise ValueError('function-unsupported-external-state')
+                groups = [group for group in frame.groups if 0 in group.members]
+                if (len(groups) != 1 or len(frame.groups) != 1
+                        or groups[0].representative != 0 or groups[0].members != [0]):
+                    raise ValueError('function-missing-neutral-commit')
+                group = groups[0]
+                neutral.update(committed_outcome=group.outcome,
+                               branch_count=len(group.branches) if group.branches is not None else None,
+                               observed_trap=group.branches is not None and 2 in group.branches)
+                result, header, compressed_capture = _function_pair(
+                    pool, case, frame, group, reference, attempt1.groups[0], parser,
+                    resident_run / 'binradar-feedback')
+                record = result.recording
+                neutral.update(outcome=_outcome(record.outcome), sidecar=header,
+                               selection={'id': 0, 'iteration': record.actual.iteration,
+                                          'descriptor': record.actual.descriptor.hex()},
+                               branch_count=len(record.branch_log.branches), completed=True)
+                state, reason = 'usable', None
+                imported.append(case_id)
+            except (ValueError, UnicodeError, KeyError) as exc:
+                if _operational_error(exc):
+                    raise
+                reason = str(exc)
+                state = ('truncated' if any(word in reason for word in ('truncat', 'incomplete'))
+                         else 'unavailable')
+                gaps.append({'case_id': case_id, 'reason': reason})
+            neutral['reason'] = reason
+            pool._finish(case_id, state=state, reason=reason, neutral=neutral,
+                         recording=result.recording if result else None, evaluated=result,
+                         compressed_capture=compressed_capture)
 
-        retained = retained_frames()
-        while batch := tuple(islice(retained, 128)):
+        def work_items():
+            for frame in frames:
+                yield frame, None
+            # Even already processed IDs count against the tick budget: finding
+            # a missing frame must not scan a large retained inventory in one tick.
+            if len(processed) != len(inventory.retained):
+                yield None, None  # Commit the final frame batch before missing IDs.
+                for mutation_id in inventory.mutation_ids:
+                    yield None, mutation_id
+
+        work = work_items()
+        # The baseline frame is also frame work in the first cooperative tick.
+        initial_work = 1 if batch_seconds is not None else 0
+        while True:
+            check_deadline()
+            tick_started = time.monotonic()
+            item = next(work, None)
+            if item == (None, None):
+                item = next(work, None)
+            if item is None:
+                break
+            before, skipped = len(imported), len(gaps)
             with pool._transaction():
-                for frame in batch:
-                    admitted = admit(frame.iteration, frame)
-                    if admitted is None:
-                        continue
-                    case_id, case = admitted
-                    neutral = {'alignment': 'resident-reference', 'reference': original_reference,
-                               'outcome': None, 'verified': False}
-                    result, compressed_capture = None, None
-                    try:
-                        if not frame.timeout_excluded:
-                            raise ValueError('function-incomplete-timeout-commit')
-                        if frame.external_unsupported:
-                            raise ValueError('function-unsupported-external-state')
-                        groups = [group for group in frame.groups if 0 in group.members]
-                        if (len(groups) != 1 or len(frame.groups) != 1
-                                or groups[0].representative != 0 or groups[0].members != [0]):
-                            raise ValueError('function-missing-neutral-commit')
-                        group = groups[0]
-                        neutral.update(committed_outcome=group.outcome,
-                                       branch_count=len(group.branches) if group.branches is not None else None,
-                                       observed_trap=group.branches is not None and 2 in group.branches)
-                        result, header, compressed_capture = _function_pair(
-                            pool, case, frame, group, reference, attempt1.groups[0], parser,
-                            resident_run / 'binradar-feedback')
-                        record = result.recording
-                        neutral.update(outcome=_outcome(record.outcome), sidecar=header,
-                                       selection={'id': 0, 'iteration': record.actual.iteration,
-                                                  'descriptor': record.actual.descriptor.hex()},
-                                       branch_count=len(record.branch_log.branches), completed=True)
-                        state, reason = 'usable', None
-                        imported.append(case_id)
-                    except (ValueError, UnicodeError, KeyError) as exc:
-                        if _operational_error(exc):
-                            raise
-                        reason = str(exc)
-                        state = ('truncated' if any(word in reason for word in ('truncat', 'incomplete'))
-                                 else 'unavailable')
-                        gaps.append({'case_id': case_id, 'reason': reason})
-                    neutral['reason'] = reason
-                    pool._finish(case_id, state=state, reason=reason, neutral=neutral,
-                                 recording=result.recording if result else None, evaluated=result,
-                                 compressed_capture=compressed_capture)
-        # Retained IDs without committed frames are still obligations, not
-        # authorization to admit orphan captures. Batch these gaps as well.
-        missing = (mutation_id for mutation_id in inventory.mutation_ids if mutation_id not in processed)
-        while batch := tuple(islice(missing, 128)):
-            with pool._transaction():
-                for mutation_id in batch:
-                    admitted = admit(mutation_id)
-                    if admitted is None:
-                        continue
-                    case_id, _ = admitted
-                    reason = 'function-missing-committed-frame'
-                    pool.finish(case_id, state='unavailable', reason=reason,
-                                neutral={'reason': reason, 'outcome': None, 'verified': False}, recording=None)
-                    gaps.append({'case_id': case_id, 'reason': reason})
+                for index in range(initial_work, 128):
+                    check_deadline()
+                    frame, mutation_id = item
+                    if frame is None and mutation_id is None:
+                        break
+                    if frame is not None:
+                        import_frame(frame)
+                    elif mutation_id not in processed:
+                        admitted = admit(mutation_id)
+                        if admitted is not None:
+                            case_id, _ = admitted
+                            reason = 'function-missing-committed-frame'
+                            pool.finish(case_id, state='unavailable', reason=reason,
+                                        neutral={'reason': reason, 'outcome': None, 'verified': False},
+                                        recording=None)
+                            gaps.append({'case_id': case_id, 'reason': reason})
+                    if (index == 127 or batch_seconds is not None
+                            and time.monotonic() - tick_started >= batch_seconds):
+                        break
+                    check_deadline()
+                    item = next(work, None)
+                    if item is None:
+                        break
+            initial_work = 0
+            added = len(imported) - before
+            yield added, added + len(gaps) - skipped
+            if item is None:
+                break
+    check_deadline()
     pool.set_metadata(receipt_key, {**receipt, 'discarded_unretained': summary['discarded_unretained']})
     return summary

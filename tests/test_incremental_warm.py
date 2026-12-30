@@ -328,6 +328,99 @@ def test_cutoff_drains_started_only_and_explicit_resume_recovers_backlog(world):
     assert [index for index, _, _ in world.control.calls].count(0) == 1
 
 
+def test_close_joins_workers_before_committing_observation(world, monkeypatch):
+    from taosc_llm.incremental import warm
+
+    world.commit(0)
+    clock = SimpleNamespace(now=1.)
+    monkeypatch.setattr(warm, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    runner = world.runner(execution_deadline=2.)
+    runner.pump()
+    world.control.entered(0)
+    frozen = world.pool.case('system:0').case
+    clock.now = 2.
+    closing = threading.Event()
+    shutdown = runner._executor.shutdown
+
+    def owned_shutdown(**kwargs):
+        closing.set()
+        return shutdown(**kwargs)
+
+    monkeypatch.setattr(runner._executor, 'shutdown', owned_shutdown)
+
+    def release_during_close():
+        assert closing.wait(5)
+        world.control.allow(0)
+
+    release = threading.Thread(target=release_during_close)
+    release.start()
+    try:
+        runner.close()
+    finally:
+        world.control.allow_all()
+        release.join(timeout=5)
+    assert not release.is_alive()
+    assert all(not thread.is_alive() for thread in runner._executor._threads)
+    assert runner._futures == {}
+    entry = world.pool.case('system:0')
+    assert entry.state == 'usable' and entry.reason is None
+    assert entry.case == frozen and frozen.timeout == 60
+    assert world.pool.counts() == dict(system=1, function=0, targets=1, normals=0,
+                                      representative_target=1, obligations=1, completed=1)
+
+
+def test_close_records_cancelled_queue_admission_as_unstarted(world, monkeypatch):
+    from concurrent.futures import Future
+
+    for index in range(3):
+        world.commit(index)
+    runner = world.runner(workers=2)
+    world.control.allow(0)
+    runner.pump()
+    _settled(runner, 0)
+    runner._collect()
+    queued = []
+
+    def enqueue(*args):
+        future = Future()
+        queued.append(future)
+        return future
+
+    monkeypatch.setattr(runner._executor, 'submit', enqueue)
+    runner.pump()
+    assert len(queued) == 2
+    for future in queued:
+        assert future.cancel()
+    runner.close()
+    assert runner.summary()['states'] == {'usable': 1, 'unstarted-at-cutoff': 2}
+    assert runner.summary()['completed'] == 1
+    assert runner.summary()['in_flight'] == 0
+    for index in (1, 2):
+        entry = world.pool.case(f'system:{index}')
+        assert entry.state == entry.reason == 'unstarted-at-cutoff'
+        assert entry.evidence_id is None and not entry.neutral
+    assert world.pool.counts()['completed'] == 3
+    assert [index for index, _, _ in world.control.calls] == [0]
+    assert world.pool.resume_pending() == 2
+    assert world.pool.counts()['completed'] == 1
+
+
+def test_many_warm_completions_update_counts_without_aggregate_scans(world):
+    for index in range(12):
+        world.commit(index, normal=index > 0)
+    runner = world.runner(workers=3)
+    world.control.allow_all()
+    statements = []
+    world.pool._connection.set_trace_callback(statements.append)
+    try:
+        runner.drain()
+        assert world.pool.counts() == dict(system=12, function=0, targets=1, normals=11,
+                                          representative_target=1, obligations=12, completed=12)
+    finally:
+        world.pool._connection.set_trace_callback(None)
+    assert not any('GROUP BY' in sql.upper() or 'json_extract' in sql.lower() for sql in statements)
+
+
 @pytest.mark.parametrize('during', ['ingest', 'claim_pending'])
 def test_deadline_during_admission_never_submits_new_work(world, monkeypatch, during):
     from taosc_llm.incremental import warm
@@ -832,6 +925,125 @@ def test_unretained_attempts_are_counted_without_case_or_epoch_bloat(world, resi
     assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 2
 
 
+def test_function_ticks_bound_unretained_frames_and_preserve_ready_snapshot(world, resident, monkeypatch):
+    from taosc_llm.incremental.warm import _function_batches
+
+    resident.state['ids'] = (1000,)
+    _commits(resident.root / 'binradar.br', tuple(range(2, 302)))
+    inventory = ResidentInventory('parent-a', 'b' * 64, (1000,), frozenset((1000,)))
+    read = wire.read_binradar
+    seen = []
+
+    def tracked(path):
+        for frame in read(path):
+            seen.append(frame.iteration)
+            yield frame
+
+    monkeypatch.setattr(wire, 'read_binradar', tracked)
+    batches = _function_batches(world.pool, resident.root, resident.endpoint,
+        timeout=120, deadline=None, ready=(resident.metadata, inventory), batch_seconds=10)
+    try:
+        assert next(batches) == (0, 0)
+        assert len(seen) == 128  # Includes attempt-1 baseline admission.
+        assert not world.pool._connection.in_transaction
+        previous = len(seen)
+        assert next(batches) == (0, 0)
+        assert len(seen) - previous == 128
+        assert resident.state['status_calls'] == 0
+        assert world.pool.counts()['obligations'] == 0
+    finally:
+        batches.close()
+    assert not world.pool._connection.in_transaction
+    assert world.pool.metadata('function_import:parent-a') is None
+    report = import_functions(world.pool, resident.root, resident.endpoint)
+    assert report['discarded_unretained'] == 300
+    assert report['gaps'] == [{'case_id': 'function:parent-a:1000',
+                               'reason': 'function-missing-committed-frame'}]
+    assert world.pool.counts()['completed'] == world.pool.counts()['obligations'] == 1
+    assert world.pool.metadata('function_import:parent-a') is not None
+
+
+def test_function_ticks_bound_inventory_hashing_and_keep_standalone_receipt_identity(world, resident, monkeypatch):
+    from taosc_llm.incremental import warm
+
+    ids = tuple(range(2, 262))
+    resident.state['ids'] = ids
+    inventory = ResidentInventory('parent-a', 'b' * 64, ids, frozenset(ids))
+    clock = SimpleNamespace(now=0.)
+
+    def advancing_clock():
+        clock.now += .001
+        return clock.now
+
+    with monkeypatch.context() as patch:
+        patch.setattr(warm, 'time', SimpleNamespace(monotonic=advancing_clock))
+        batches = warm._function_batches(world.pool, resident.root, resident.endpoint,
+            timeout=120, deadline=None, ready=(resident.metadata, inventory), batch_seconds=.02)
+        assert next(batches) == (0, 0)
+        assert next(batches) == (0, 0)
+        assert world.pool.counts()['obligations'] == 0
+        assert not world.pool._connection.in_transaction
+        while True:
+            try:
+                next(batches)
+            except StopIteration as done:
+                report = done.value
+                break
+    assert report['imported'] == ['function:parent-a:2']
+    assert len(report['gaps']) == 259
+    monkeypatch.setattr(wire, 'read_binradar',
+                        lambda *args: pytest.fail('cooperative receipt identity differs from standalone'))
+    again = import_functions(world.pool, resident.root, resident.endpoint)
+    assert again['imported'] == again['gaps'] == []
+
+
+def test_function_tick_elapsed_budget_commits_and_resumes_without_duplicate_observations(
+        world, resident, monkeypatch):
+    from taosc_llm.incremental import warm
+
+    ids = tuple(range(2, 12))
+    resident.state['ids'] = ids
+    _commits(resident.root / 'binradar.br', ids)
+    clock = SimpleNamespace(now=0.)
+    finish = world.pool._finish
+
+    def timed_finish(case_id, **kwargs):
+        result = finish(case_id, **kwargs)
+        clock.now += .011
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(warm, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+        patch.setattr(world.pool, '_finish', timed_finish)
+        batches = warm._function_batches(world.pool, resident.root, resident.endpoint,
+            timeout=120, deadline=None, batch_seconds=.02)
+        assert next(batches) == (1, 2)
+        assert world.pool.counts()['obligations'] == world.pool.counts()['completed'] == 2
+        assert not world.pool._connection.in_transaction
+        saved = world.pool.case('function:parent-a:2').evidence_id
+        batches.close()
+    assert world.pool.metadata('function_import:parent-a') is None
+    report = import_functions(world.pool, resident.root, resident.endpoint)
+    assert report['imported'] == []
+    assert [gap['case_id'] for gap in report['gaps']] == [f'function:parent-a:{i}' for i in range(4, 12)]
+    assert world.pool.case('function:parent-a:2').evidence_id == saved
+    assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == len(ids)
+
+
+def test_function_ticks_return_summary_only_after_completed_receipt(world, resident):
+    from taosc_llm.incremental.warm import _function_batches
+
+    batches = _function_batches(world.pool, resident.root, resident.endpoint,
+                                timeout=120, deadline=None, batch_seconds=.02)
+    assert next(batches) == (1, 1)
+    assert world.pool.metadata('function_import:parent-a') is None
+    assert not world.pool._connection.in_transaction
+    with pytest.raises(StopIteration) as done:
+        next(batches)
+    assert done.value.value['imported'] == ['function:parent-a:2']
+    assert world.pool.metadata('function_import:parent-a') is not None
+
+
 @pytest.mark.parametrize('committed,transactions', [(True, 4), (False, 5)])
 def test_function_import_batches_usable_and_gap_transactions(world, resident, committed, transactions):
     ids = tuple(range(2, 262))
@@ -848,6 +1060,9 @@ def test_function_import_batches_usable_and_gap_transactions(world, resident, co
     assert sum(sql == 'BEGIN IMMEDIATE' for sql in statements) == transactions
     assert sum(sql == 'COMMIT' for sql in statements) == transactions
     assert not any(sql.startswith('SAVEPOINT') for sql in statements)
+    assert not any('GROUP BY' in sql.upper() or 'json_extract' in sql.lower() for sql in statements)
+    assert world.pool.counts() == dict(system=0, function=1, targets=0, normals=0,
+                                      representative_target=0, obligations=260, completed=260)
     reason = 'missing-function-sidecar' if committed else 'function-missing-committed-frame'
     assert world.pool.case('function:parent-a:261').reason == reason
 
@@ -881,6 +1096,31 @@ def test_function_batch_failure_rolls_back_only_incomplete_batch_and_resumes(wor
     assert [row['case_id'] for row in report['gaps']] == ['function:parent-a:130', 'function:parent-a:131']
     assert world.pool.case('function:parent-a:2').evidence_id == saved
     assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 130
+    assert world.pool.metadata('function_import:parent-a') is not None
+
+
+def test_function_deadline_preserves_committed_batches_without_receipt(world, resident, monkeypatch):
+    from taosc_llm.incremental import warm
+    ids = tuple(range(2, 132))
+    resident.state['ids'] = ids
+    _commits(resident.root / 'binradar.br', ids)
+    clock = SimpleNamespace(now=0.0)
+    finish = world.pool._finish
+    def finish_then_expire(case_id, **kwargs):
+        result = finish(case_id, **kwargs)
+        if case_id == 'function:parent-a:130':
+            clock.now = 1.0
+        return result
+    with monkeypatch.context() as patch:
+        patch.setattr(warm, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+        patch.setattr(world.pool, '_finish', finish_then_expire)
+        with pytest.raises(ValueError, match='function-import-admission-deadline'):
+            import_functions(world.pool, resident.root, resident.endpoint, deadline=1)
+    assert world.pool.metadata('function_import:parent-a') is None
+    assert world.pool._case_status('function:parent-a:129')[1] == 'unavailable'
+    assert world.pool._case_status('function:parent-a:130') is None
+    again = import_functions(world.pool, resident.root, resident.endpoint)
+    assert [row['case_id'] for row in again['gaps']] == ['function:parent-a:130', 'function:parent-a:131']
     assert world.pool.metadata('function_import:parent-a') is not None
 
 

@@ -688,6 +688,83 @@ def test_verify_reports_compressed_recording_damage(pool, tmp_path, damage):
     assert audit['verified'] is False
 
 
+def test_counts_track_revisions_and_restore_sealed_scope_without_capture_reads(pool, tmp_path):
+    target = system_entry(pool, tmp_path, 'target-count', representative=True)
+    target['original']['classification'] = 'target_crash'
+    normal = system_entry(pool, tmp_path, 'normal-count', order=1)
+    function = function_entry(pool, tmp_path)
+    pool.admit_cases([target, normal, function])
+    statements = []
+    pool._connection.set_trace_callback(statements.append)
+    try:
+        for entry in (target, normal):
+            finish_usable(pool, entry)
+            assert pool.counts()['completed'] in (1, 2)
+        expected = dict(system=2, function=0, targets=1, normals=1,
+                        representative_target=1, obligations=3, completed=2)
+        assert pool.counts() == expected
+        detached = pool.counts()
+        detached['targets'] = 100
+        assert pool.counts() == expected
+        sealed = pool.seal(unavailable_domains=(
+            {'case_id': 'producer:FUNCTION', 'domain': 'FUNCTION',
+             'state': 'unavailable', 'reason': 'producer-gap', 'count': 5},))
+        pool.finish(target['case_id'], state='unavailable', reason='later-gap',
+                    neutral=None, recording=None)
+        current = {**expected, 'system': 1, 'targets': 0, 'representative_target': 0}
+        assert pool.counts() == current
+    finally:
+        pool._connection.set_trace_callback(None)
+    assert not any('GROUP BY' in sql.upper() or 'json_extract' in sql.lower() for sql in statements)
+
+    def metadata_only(action, table, column, database, trigger):
+        if action == sqlite3.SQLITE_READ and table == 'observations':
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    pool._connection.set_authorizer(metadata_only)
+    try:
+        assert pool.epoch_counts(sealed.epoch_id) == expected
+    finally:
+        pool._connection.set_authorizer(None)
+    with EvidencePool(pool.root, pool.generation, readonly=True) as resumed:
+        assert resumed.counts() == current
+        assert resumed.epoch_counts(sealed.epoch_id) == expected
+
+
+def test_counts_rollback_nested_admissions_and_finished_revisions(pool, tmp_path):
+    first = system_entry(pool, tmp_path, 'count-kept')
+    extra = function_entry(pool, tmp_path)
+    pool.admit_cases([first])
+    finish_usable(pool, first)
+    before = pool.counts()
+    with pytest.raises(RuntimeError, match='abort-count-batch'):
+        with pool._transaction():
+            pool.admit_cases([extra])
+            pool.begin(extra['case_id'])
+            pool.finish(first['case_id'], state='unavailable', reason='rolled-back-gap',
+                        neutral=None, recording=None)
+            assert pool.counts()['normals'] == 0
+            raise RuntimeError('abort-count-batch')
+    assert pool.counts() == before
+    assert pool._case_status(extra['case_id']) is None
+    assert pool.case(first['case_id']).state == 'usable'
+
+
+def test_counts_cutoff_and_resume_preserve_admitted_obligations(pool, tmp_path):
+    entries = [system_entry(pool, tmp_path, name, order=index)
+               for index, name in enumerate(('started-count', 'pending-count'))]
+    pool.admit_cases(entries)
+    pool.begin(entries[0]['case_id'])
+    assert pool.cutoff_pending() == 1
+    assert pool.counts()['obligations'] == 2
+    assert pool.counts()['completed'] == 1
+    assert pool.cutoff_pending() == 0
+    assert pool.resume_pending() == 2
+    assert pool.counts()['completed'] == 0
+    assert pool.counts()['obligations'] == 2
+
+
 def test_failed_commit_rolls_back_and_leaves_pool_writable(pool, monkeypatch):
     connection = pool._connection
 

@@ -7,11 +7,12 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from binradar.general_patch import compile_patch
 from binradar.gpe_evaluation import Evaluation, Evaluator, Selection, SEMANTICS
@@ -77,6 +78,12 @@ class _Cache:
                 CREATE TABLE IF NOT EXISTS activities (identity TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS report_keys (key TEXT PRIMARY KEY, id TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS assessments (id TEXT PRIMARY KEY, binding TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS assessment_cursors (
+                    id TEXT PRIMARY KEY, position INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS assessment_cases (
+                    assessment TEXT NOT NULL, position INTEGER NOT NULL, function INTEGER NOT NULL,
+                    value TEXT, PRIMARY KEY (assessment, position));
             ''')
             row = self.db.execute("SELECT value FROM metadata WHERE key='format'").fetchone()
             if row is not None and row[0] != _CACHE_FORMAT:
@@ -176,6 +183,26 @@ class _Cache:
                                 (key, report['report_id']))
 
 
+class EvaluationStopped(ValueError):
+    """Stop at a case boundary while retaining completed case-cache work."""
+
+
+@dataclass
+class _Progress:
+    # One in-flight host report, not a reusable execution cache. Retain gap
+    # rows (including any prefix activity) until this assessment is finished.
+    epoch_id: str
+    candidate: Selection
+    results: list
+    assessment_id: str | None = None
+    position: int = 0
+    functions: list[int] = field(default_factory=list)
+    replayed: int = 0
+    gaps: dict = field(default_factory=dict)
+    checkpointed: bool = False
+    steps: int = 0
+
+
 class EpochEvaluator:
     """Evaluate a sealed population, reusing only identity-bound case results.
 
@@ -198,6 +225,109 @@ class EpochEvaluator:
         self._entries = ()
         self._scope = None
         self.last_stats = {}
+        self.check_admission = None
+        self.replay_deadline = None
+        self._replay_seconds = .125
+        self._progress = None
+        # The host supplies a durable admission token. It is not a candidate
+        # execution key: completing an assessment retires its transient gaps.
+        self.assessment_id = None
+        self.retain_assessment = False
+
+    def _assessment_binding(self, epoch_id, candidate):
+        epoch = self.pool.epoch(epoch_id)
+        return _json([VERSION, self.pool.context, epoch_id, epoch.scope_digest,
+                      _selection(candidate)])
+
+    def continuing(self, epoch_id, candidate):
+        progress = self._progress
+        return (progress is not None and progress.assessment_id == self.assessment_id
+                and progress.epoch_id == epoch_id and progress.candidate == candidate
+                and progress.candidate.statement == candidate.statement)
+
+    def _restore_progress(self, epoch_id, candidate, entries):
+        progress = _Progress(epoch_id, candidate, [None] * len(entries), assessment_id=self.assessment_id)
+        if self.assessment_id is None:
+            return progress
+        binding = self._assessment_binding(epoch_id, candidate)
+        saved = self._cache.db.execute('SELECT binding FROM assessments WHERE id=?',
+                                      (self.assessment_id,)).fetchone()
+        if saved is not None and saved[0] != binding:
+            raise ValueError('interrupted assessment identity mismatch')
+        if saved is None:
+            return progress
+        progress.checkpointed = True
+        cursor = self._cache.db.execute('SELECT position FROM assessment_cursors WHERE id=?',
+                                        (self.assessment_id,)).fetchone()
+        stored = {}
+        legacy_position = 0
+        for index, function, value in self._cache.db.execute(
+                'SELECT position,function,value FROM assessment_cases WHERE assessment=? ORDER BY position',
+                (self.assessment_id,)):
+            if (not 0 <= index < len(entries) or function not in (0, 1)
+                    or (function and entries[index].case.kind != 'FUNCTION')
+                    or (cursor is None and index != legacy_position)):
+                raise ValueError('interrupted assessment membership mismatch')
+            legacy_position = index + 1
+            if value is not None:
+                result = json.loads(value)
+                if (result['identity'] != [entries[index].case.identity, entries[index].evidence_id]
+                        or ('digest' in result and result['digest'] != _digest(result['result']))
+                        or result['result']['verdict'] not in ('pass', 'fail', 'rejected', 'unavailable')):
+                    raise ValueError('interrupted assessment case identity mismatch')
+                stored[index] = result['result']
+            elif not function:
+                raise ValueError('interrupted assessment is missing a case result')
+        progress.position = legacy_position if cursor is None else cursor[0]
+        if not 0 <= progress.position <= len(entries) or any(i >= progress.position for i in stored):
+            raise ValueError('interrupted assessment membership mismatch')
+        for index in range(progress.position):
+            entry = entries[index]
+            result = stored.get(index)
+            if result is None:
+                result = self._cache.execution(self._case_key(entry.case, candidate), self.pool.context, entry)
+            if result is None:
+                if entry.case.kind != 'FUNCTION':
+                    raise ValueError('interrupted assessment is missing a case result')
+                progress.functions.append(index)
+            progress.results[index] = result
+        return progress
+
+    def _checkpoint_progress(self, progress, entries):
+        if self.assessment_id is None:
+            return
+        self._cache.db.execute('INSERT OR IGNORE INTO assessments VALUES (?,?)',
+            (self.assessment_id, self._assessment_binding(progress.epoch_id, progress.candidate)))
+        self._cache.db.execute('INSERT OR REPLACE INTO assessment_cursors VALUES (?,?)',
+                               (self.assessment_id, progress.position))
+        # Only temporary gaps need a second representation. Successful outcomes
+        # are reconstructed from the authenticated execution cache on restart.
+        self._cache.db.executemany('INSERT OR REPLACE INTO assessment_cases VALUES (?,?,?,?)',
+            ((self.assessment_id, index, int(entries[index].case.kind == 'FUNCTION'),
+              _json({'identity': [entries[index].case.identity, entries[index].evidence_id],
+                     'result': result})) for index, result in progress.gaps.items()))
+        self._cache.db.commit()
+        self._cache._writes = 0
+        progress.gaps.clear()
+        progress.checkpointed = True
+        progress.steps = 0
+
+    def _completed_case(self, progress, index, entries):
+        result = progress.results[index]
+        if result is not None and result['verdict'] == 'unavailable':
+            progress.gaps[index] = result
+        progress.steps += 1
+        if progress.steps >= 128 and progress.gaps:
+            self._checkpoint_progress(progress, entries)
+
+    def _finish_progress(self):
+        self._progress = None
+        if (self.assessment_id is not None and self._cache.db.execute(
+                'SELECT 1 FROM assessments WHERE id=?', (self.assessment_id,)).fetchone() is not None):
+            with self._cache.db:
+                self._cache.db.execute('DELETE FROM assessment_cases WHERE assessment=?', (self.assessment_id,))
+                self._cache.db.execute('DELETE FROM assessment_cursors WHERE id=?', (self.assessment_id,))
+                self._cache.db.execute('DELETE FROM assessments WHERE id=?', (self.assessment_id,))
 
     def __enter__(self):
         return self
@@ -247,46 +377,99 @@ class EpochEvaluator:
         key = self._report_key(epoch, candidate, execute, witness)
         self.last_stats = {'case_cache_hits': 0, 'case_evaluations': 0,
                            'executed_cases': 0, 'offline_reuses': 0, 'report_cache_hit': False}
+        resumable = execute and not cold and self.check_admission is not None
         if not cold:
             saved = self._cache.report(key)
             if saved is not None:
                 self.pool.assert_valid()
                 self.last_stats['report_cache_hit'] = True
+                if resumable and not self.retain_assessment:
+                    self._finish_progress()
                 return saved
         entries = self._bind_entries(epoch)
         self._known_trap = witness is not None
+        progress = self._progress if resumable and self.continuing(epoch_id, candidate) else None
+        if resumable:
+            self._progress = None
         with self._cache.db:
-            results = self._evaluate_entries(entries, candidate, engine, execute, cold)
-            self.pool.assert_valid()
-        return self._report(epoch, candidate, execute, entries, results)
+            if progress is None:
+                progress = (self._restore_progress(epoch_id, candidate, entries) if resumable else
+                            _Progress(epoch_id, candidate, [None] * len(entries)))
+            try:
+                self._evaluate_entries(entries, progress, engine, execute, cold, resumable)
+                self.pool.assert_valid()
+                if (resumable and self.retain_assessment
+                        and (progress.gaps or (progress.checkpointed and progress.steps))):
+                    self._checkpoint_progress(progress, entries)
+                report = self._report(epoch, candidate, execute, entries, progress.results)
+            except BaseException:
+                if resumable:
+                    # The case whose call raised has not advanced either cursor.
+                    self._checkpoint_progress(progress, entries)
+                    self._progress = progress
+                raise
+        if resumable:
+            if self.retain_assessment:
+                self._progress = progress
+            else:
+                self._finish_progress()
+        return report
 
-    def _evaluate_entries(self, entries, candidate, engine, execute, cold):
-        results = [None] * len(entries)
-        functions = []
-        for index, entry in enumerate(entries):
+    def _evaluate_entries(self, entries, progress, engine, execute, cold, resumable):
+        candidate, results, functions = progress.candidate, progress.results, progress.functions
+        for index in range(progress.position, len(entries)):
+            if self.check_admission is not None:
+                self.check_admission()
+            entry = entries[index]
             case_key = self._case_key(entry.case, candidate)
             cached = None if cold else self._cache.execution(case_key, self.pool.context, entry)
+            function = False
             if cached is not None:
                 self.last_stats['case_cache_hits'] += 1
                 results[index] = cached
-                continue
-            self.last_stats['case_evaluations'] += 1
-            result = engine.compare_neutral(entry.case, candidate, entry.evidence_id, self.pool.load_recording)
-            neutral = result.recording
-            if execute and result.verdict == 'unavailable':
-                if entry.case.kind == 'FUNCTION':
-                    functions.append(index)
-                    continue
-                result = engine.evaluate(entry.case, candidate)
-            results[index] = self._save_case(entry, case_key, candidate, result,
-                                            neutral.fingerprint if neutral is not None else None)
-        if functions:
-            observed = engine.evaluate_functions([entries[index].case for index in functions], candidate)
-            for index, result in zip(functions, observed):
+            else:
+                self.last_stats['case_evaluations'] += 1
+                result = engine.compare_neutral(entry.case, candidate, entry.evidence_id, self.pool.load_recording)
+                neutral = result.recording
+                if execute and result.verdict == 'unavailable':
+                    if entry.case.kind == 'FUNCTION':
+                        function = True
+                    else:
+                        result = engine.evaluate(entry.case, candidate)
+                if not function:
+                    results[index] = self._save_case(entry, case_key, candidate, result,
+                                                    neutral.fingerprint if neutral is not None else None)
+            if function:
+                functions.append(index)
+            progress.position = index + 1
+            if resumable:
+                self._completed_case(progress, index, entries)
+        while progress.replayed < len(functions):
+            if self.check_admission is not None:
+                self.check_admission()
+            start = progress.replayed
+            size = len(functions)
+            if self.replay_deadline is not None:
+                # Bound cancellation latency without a request per fast case.
+                # Native evaluate_functions returns only terminal-confirmed
+                # batches; a raised call must not advance the replay cursor.
+                started = time.monotonic()
+                window = min(1., max(0., self.replay_deadline - started) / 2)
+                size = min(256, max(1, int(window / self._replay_seconds)))
+            batch = functions[start:start + size]
+            observed = engine.evaluate_functions([entries[index].case for index in batch], candidate)
+            if len(observed) != len(batch):
+                raise ValueError('incomplete terminal-confirmed FUNCTION batch')
+            if self.replay_deadline is not None:
+                cost = (time.monotonic() - started) / len(batch)
+                self._replay_seconds = max(.001, cost, self._replay_seconds / 2)
+            for index, result in zip(batch, observed, strict=True):
                 entry = entries[index]
                 results[index] = self._save_case(entry, self._case_key(entry.case, candidate),
                                                 candidate, result, None)
-        return results
+                progress.replayed += 1
+                if resumable:
+                    self._completed_case(progress, index, entries)
 
     def _report(self, epoch, candidate, execute, entries, results):
         # A trap discovered in any epoch of this generation remains a veto.

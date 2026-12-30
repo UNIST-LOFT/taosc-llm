@@ -1,0 +1,518 @@
+"""Subject accounting and recovery using only SQLite and controlled clocks."""
+from dataclasses import replace
+import json
+import sqlite3
+
+import pytest
+
+from taosc_llm.incremental import journal as module
+from taosc_llm.incremental.journal import Journal, JournalError, Limits
+
+
+IDENTITY = {'generation_id': 'generation-a', 'subject': 'inert', 'policy': 1}
+LIMITS = Limits(end=100, collect=60, search=80, max_evaluations=2)
+
+
+class Clock:
+    def __init__(self):
+        self.monotonic = 1000.0
+        self.wall = 10000.0
+
+    def advance(self, seconds):
+        self.monotonic += seconds
+        self.wall += seconds
+
+    def open(self, root, identity=IDENTITY, limits=LIMITS, **kwargs):
+        return Journal(root, identity, limits, clock=lambda: self.monotonic,
+                       wall_clock=lambda: self.wall, **kwargs)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    monkeypatch.setattr(module, '_host_binding', lambda: {'host': 'test-host', 'boot': 'boot-a'})
+    return Clock()
+
+
+def test_restart_retains_interrupted_reservations_and_downtime(tmp_path, clock):
+    root = tmp_path / 'subject'
+    with pytest.raises(InterruptedError):
+        with clock.open(root) as journal:
+            assert journal.reserve('search-1', kind='search', evaluations=1,
+                                   search_seconds=25, payload={'epoch': 'epoch-1'})
+            clock.advance(10)
+            raise InterruptedError('simulated interruption before work completion')
+    clock.advance(30)
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 40
+        assert resumed.remaining('collect') == 20
+        assert resumed.remaining('search') == 40
+        assert resumed.deadlines == {'collect': 1060, 'search': 1080, 'end': 1100}
+        assert resumed.deadline() == 1100
+        assert resumed.budget()['evaluations'] == 1
+        assert resumed.budget()['search_seconds'] == 25
+        assert resumed.pending() == [{'id': 'search-1', 'kind': 'search', 'evaluations': 1,
+                                      'search_seconds': 25, 'started': 0,
+                                      'payload': {'epoch': 'epoch-1'}}]
+        with pytest.raises(JournalError, match='already reserved'):
+            resumed.reserve('search-1', kind='search', evaluations=1)
+        resumed.finish('search-1', {'status': 'interrupted'}, search_seconds=10, interrupted=True)
+        assert resumed.budget()['search_seconds'] == 25
+        assert resumed.reserve('search-2', kind='search', evaluations=1, search_seconds=15)
+        resumed.finish('search-2', {'status': 'done'}, search_seconds=20)
+        assert resumed.budget()['search_seconds'] == 45
+        assert resumed.budget()['evaluations'] == 2
+        assert not resumed.reserve('search-3', kind='evaluation', evaluations=1)
+        assert resumed.pending() == []
+    clock.advance(1)
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 41
+        assert resumed.budget()['search_seconds'] == 45
+        assert resumed.budget()['evaluations'] == 2
+        with pytest.raises(JournalError, match='already reserved'):
+            resumed.reserve('search-2', kind='search')
+
+
+@pytest.mark.parametrize('interrupted,seconds,expected', [
+    (False, 3, 3), (False, 0, 0), (True, 3, 20), (True, 25, 25),
+    (False, None, 20), (True, None, 20),
+])
+def test_settlement_refunds_only_measured_completed_work(tmp_path, clock, interrupted, seconds, expected):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        assert journal.reserve('operation', kind='search', evaluations=1, search_seconds=20)
+    with clock.open(root) as resumed:
+        assert resumed.budget()['search_seconds'] == 20
+        resumed.finish('operation', search_seconds=seconds, interrupted=interrupted)
+        assert resumed.budget()['search_seconds'] == expected
+        assert resumed.budget()['evaluations'] == 1
+    with clock.open(root) as resumed:
+        assert resumed.budget()['search_seconds'] == expected
+        assert resumed.budget()['evaluations'] == 1
+        assert resumed.pending() == []
+
+
+def test_search_reservation_is_distinct_from_evaluation_admissions(tmp_path, clock):
+    with clock.open(tmp_path / 'subject') as journal:
+        assert journal.reserve('operation-1', kind='search', search_seconds=50)
+        assert journal.budget()['evaluations'] == 0
+        assert not journal.reserve('operation-2', kind='search', search_seconds=31)
+        assert len(journal.pending()) == 1
+        journal.finish('operation-1', search_seconds=55)
+        assert journal.budget()['search_seconds'] == 55
+        with pytest.raises(JournalError, match='already finished'):
+            journal.finish('operation-1')
+        assert journal.reserve('operation-2', kind='search', search_seconds=25)
+        journal.finish('operation-2', search_seconds=0)
+        assert journal.reserve('operation-3', kind='search', search_seconds=25)
+        assert journal.budget()['search_seconds'] == 80
+
+
+@pytest.mark.parametrize('identity,limits,message', [
+    ({**IDENTITY, 'generation_id': 'generation-b'}, LIMITS, 'identity/generation'),
+    ({**IDENTITY, 'policy': 2}, LIMITS, 'identity/generation'),
+    (IDENTITY, replace(LIMITS, max_evaluations=3), 'limits/configuration'),
+    (IDENTITY, replace(LIMITS, collect=50), 'limits/configuration'),
+])
+def test_resume_rejects_incompatible_identity_or_configuration(tmp_path, clock, identity, limits, message):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.set('cursor', {'committed': 2})
+    with pytest.raises(JournalError, match=message):
+        clock.open(root, identity, limits)
+    with clock.open(root) as journal:
+        assert journal.get('cursor') == {'committed': 2}
+
+
+def test_completed_resume_returns_frozen_detached_final_result(tmp_path, clock):
+    root = tmp_path / 'subject'
+    result = {'status': 'partial', 'epoch': 'epoch-1', 'cases': ['case-1'],
+              'verified': False, 'independent_verification': 'not_run'}
+    with clock.open(root) as journal:
+        journal.transition_epoch('epoch-1', detail={'cases': ['case-1']})
+        journal.complete_epoch('epoch-1', archive={'checkpoint': 'report-1'})
+        clock.advance(11)
+        assert journal.complete(result) == result
+    clock.advance(1000)
+    with clock.open(root) as resumed:
+        assert resumed.completed
+        assert resumed.elapsed() == 11
+        assert resumed.final_result == result
+        detached = resumed.final_result
+        detached['cases'].append('late-case')
+        assert resumed.final_result == result
+        assert resumed.complete(result) == result
+        for mutate in (lambda: resumed.set('cursor', {'committed': 9}),
+                       lambda: resumed.transition_epoch('epoch-2'),
+                       lambda: resumed.reserve('new', kind='search'),
+                       lambda: resumed.record_process('resident', {'pid': 2}),
+                       lambda: resumed.complete({**result, 'cases': ['case-1', 'late-case']})):
+            with pytest.raises(JournalError, match='immutable'):
+                mutate()
+    with pytest.raises(JournalError, match='identity/generation'):
+        clock.open(root, {**IDENTITY, 'corpus': 'larger-corpus'})
+
+
+@pytest.mark.parametrize('changes', [
+    {'collect': 81}, {'search': 100}, {'end': 0}, {'collect': -1},
+    {'search': float('inf')}, {'drain': float('nan')}, {'cleanup': -1},
+    {'max_evaluations': -1}, {'max_evaluations': True}, {'end': True},
+])
+def test_invalid_deadline_layout_or_limits(changes):
+    with pytest.raises(ValueError):
+        replace(LIMITS, **changes)
+
+
+def test_collection_search_and_end_boundaries_do_not_reset(tmp_path, clock):
+    root = tmp_path / 'subject'
+    # Drain may overlap the search period; it need not fit in the final tail.
+    assert LIMITS.drain + LIMITS.cleanup > LIMITS.end - LIMITS.search
+    with clock.open(root) as journal:
+        clock.advance(60)
+        assert not journal.reserve('producer', kind='producer')
+        assert journal.reserve('evaluation', kind='evaluation', evaluations=1)
+        clock.advance(20)
+        assert not journal.reserve('late-evaluation', kind='evaluation', evaluations=1)
+        assert journal.remaining('search') == 0
+        assert journal.remaining() == 20
+    clock.advance(21)
+    with clock.open(root) as journal:
+        assert journal.elapsed() == 101
+        assert journal.remaining() == 0
+        assert journal.deadline('end') == 1100
+
+
+def test_active_writer_blocks_open_and_overwrite_without_deleting_files(tmp_path, clock):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.set('retained', True)
+        for overwrite in (False, True):
+            with pytest.raises(JournalError, match='active writer'):
+                clock.open(root, overwrite=overwrite)
+        assert journal.get('retained') is True
+        journal.set('still-writable', True)
+    with clock.open(root) as resumed:
+        assert resumed.get('still-writable') is True
+
+
+def test_overwrite_replaces_only_owned_database(tmp_path, clock):
+    root = tmp_path / 'subject'
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'input').write_text('original')
+    with clock.open(root, protected_paths=(source,)) as journal:
+        journal.reserve('old-work', kind='search', evaluations=1)
+        journal.complete({'status': 'old'})
+    unrelated = root / 'unrelated'
+    unrelated.mkdir()
+    (unrelated / 'keep').write_text('keep')
+    (root / 'archive.sqlite3').write_bytes(b'unrelated archive')
+    clock.advance(10)
+    with clock.open(root, {**IDENTITY, 'generation_id': 'generation-b'}, overwrite=True,
+                    protected_paths=(source,)) as fresh:
+        assert fresh.elapsed() == 0
+        assert fresh.pending() == []
+        assert fresh.budget()['evaluations'] == 0
+        assert not fresh.completed
+    assert (unrelated / 'keep').read_text() == 'keep'
+    assert (root / 'archive.sqlite3').read_bytes() == b'unrelated archive'
+    assert (source / 'input').read_text() == 'original'
+
+
+@pytest.mark.parametrize('relation', ['same', 'source-parent', 'source-child'])
+@pytest.mark.parametrize('overwrite', [False, True])
+def test_source_overlap_rejected_before_creating_or_erasing_anything(tmp_path, clock, relation, overwrite):
+    source = tmp_path / 'inputs'
+    source.mkdir()
+    marker = source / 'original'
+    marker.write_text('untouched')
+    root = {'same': source, 'source-parent': source / 'output', 'source-child': tmp_path}[relation]
+    with pytest.raises(JournalError, match='overlaps'):
+        clock.open(root, overwrite=overwrite, protected_paths=(source,))
+    assert marker.read_text() == 'untouched'
+    assert not (root / 'coordinator.sqlite3').exists()
+    assert not (root / 'coordinator.lock').exists()
+
+
+def test_atomic_checkpoint_rolls_back_state_event_and_clock(tmp_path, clock):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.checkpoint({'cursor': {'seq': 1}, 'archive': {'report': 'old'}},
+                           event='scope-checkpoint', detail={'epoch': 'epoch-1'})
+        before = journal.events()
+        clock.advance(2)
+        with pytest.raises(ValueError):
+            journal.checkpoint({'cursor': {'seq': 2}, 'archive': {'score': float('nan')}},
+                               event='scope-checkpoint')
+        assert journal.get('cursor') == {'seq': 1}
+        assert journal.get('archive') == {'report': 'old'}
+        assert journal.events() == before
+        journal.checkpoint({'cursor': {'seq': 2}, 'archive': {'report': 'new'}},
+                           event='scope-checkpoint', detail={'epoch': 'epoch-2'})
+    with clock.open(root) as resumed:
+        assert resumed.get('cursor') == {'seq': 2}
+        assert resumed.get('archive') == {'report': 'new'}
+        events = [entry for entry in resumed.events() if entry['event'] == 'scope-checkpoint']
+        assert [entry['detail']['epoch'] for entry in events] == ['epoch-1', 'epoch-2']
+
+
+def test_epoch_completion_and_archive_pointer_are_atomic(tmp_path, clock, monkeypatch):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.transition_epoch('epoch-1', archive={'checkpoint': 'draft-1'},
+                                 detail={'ordered_ids': ['a', 'b'], 'watermark': 2})
+        with monkeypatch.context() as patch:
+            def fail_event(*args):
+                raise OSError('simulated checkpoint storage failure')
+            patch.setattr(journal, '_event', fail_event)
+            with pytest.raises(OSError):
+                journal.complete_epoch('epoch-1', archive={'checkpoint': 'complete-1'})
+        assert journal.last_completed_epoch is None
+        journal.complete_epoch('epoch-1', archive={'checkpoint': 'complete-1'})
+        journal.transition_epoch('epoch-2', detail={'ordered_ids': ['a', 'b', 'c'], 'watermark': 3})
+        assert journal.current_epoch == 'epoch-2'
+        assert journal.last_completed_epoch == 'epoch-1'
+        journal.complete_epoch('epoch-1')
+        assert journal.last_completed_epoch == 'epoch-1'
+        with pytest.raises(JournalError, match='admitted epoch'):
+            journal.complete_epoch('never-admitted')
+    with clock.open(root) as resumed:
+        assert resumed.current_epoch == 'epoch-2'
+        assert resumed.last_completed_epoch == 'epoch-1'
+    with sqlite3.connect(root / 'coordinator.sqlite3') as db:
+        rows = db.execute('SELECT id,parent,archive,detail FROM epochs ORDER BY rowid').fetchall()
+        assert rows[1][1] == 'epoch-1'
+        assert json.loads(rows[0][2]) == {'checkpoint': 'complete-1'}
+        assert json.loads(rows[0][3])['ordered_ids'] == ['a', 'b']
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+
+
+@pytest.mark.parametrize('completion_order', [('epoch-1', 'epoch-2'), ('epoch-2', 'epoch-1')])
+def test_historical_epoch_completion_never_regresses_latest_checkpoint(tmp_path, clock, completion_order):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.transition_epoch('epoch-1', detail={'ordered_ids': ['a']})
+        journal.transition_epoch('epoch-2', detail={'ordered_ids': ['a', 'b']})
+        journal.complete_epoch(completion_order[0], archive={'checkpoint': completion_order[0]})
+        assert journal.current_epoch == 'epoch-2'
+        assert journal.last_completed_epoch == completion_order[0]
+        clock.advance(1)
+        journal.complete_epoch(completion_order[1], archive={'checkpoint': completion_order[1]})
+        assert journal.current_epoch == 'epoch-2'
+        assert journal.last_completed_epoch == 'epoch-2'
+        before = journal.events()
+        journal.complete_epoch('epoch-1', archive={'checkpoint': 'must-not-replace-completed'})
+        assert journal.events() == before
+        assert journal.last_completed_epoch == 'epoch-2'
+    with clock.open(root) as resumed:
+        resumed.complete_epoch('epoch-1')
+        assert resumed.current_epoch == 'epoch-2'
+        assert resumed.last_completed_epoch == 'epoch-2'
+    with sqlite3.connect(root / 'coordinator.sqlite3') as db:
+        rows = db.execute('SELECT id,archive FROM epochs ORDER BY rowid').fetchall()
+        assert [(epoch_id, json.loads(archive)) for epoch_id, archive in rows] == [
+            ('epoch-1', {'checkpoint': 'epoch-1'}), ('epoch-2', {'checkpoint': 'epoch-2'})]
+
+
+def test_reconciliation_after_search_uses_subject_end_and_separate_seconds(tmp_path, clock):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        assert journal.reserve('search', kind='search', evaluations=2, search_seconds=80)
+        journal.finish('search')
+        clock.advance(80)
+        assert not journal.reserve('late-search', kind='search')
+        assert journal.reserve('final-1', kind='reconcile', evaluations=0, search_seconds=0)
+        clock.advance(5)
+        journal.finish('final-1', {'status': 'partial'}, search_seconds=5)
+        assert journal.budget()['search_seconds'] == 80
+        assert journal.budget()['reconcile_seconds'] == 5
+        assert journal.budget()['evaluations'] == 2
+        assert journal.reserve('final-2', kind='reconcile', search_seconds=2)
+    clock.advance(1)
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 86
+        assert resumed.budget()['reconcile_seconds'] == 7
+        assert resumed.pending()[0]['id'] == 'final-2'
+        resumed.finish('final-2', search_seconds=3)
+        assert resumed.budget()['reconcile_seconds'] == 8
+        assert resumed.budget()['search_seconds'] == 80
+        clock.advance(14)
+        assert resumed.remaining('end') == 0
+        assert not resumed.reserve('too-late', kind='reconcile')
+
+
+def test_owned_process_binding_cannot_rebind_resident_after_resume(tmp_path, clock):
+    root = tmp_path / 'subject'
+    binding = {'pid': 123, 'start_time': 45, 'resident_id': 'resident-a', 'owned': True}
+    with clock.open(root) as journal:
+        journal.record_process('resident-a', binding)
+        journal.update_process('resident-a', {'status': 'running'})
+    with clock.open(root) as resumed:
+        resumed.record_process('resident-a', binding)
+        with pytest.raises(JournalError, match='new ownership binding'):
+            resumed.record_process('resident-a', {**binding, 'pid': 124})
+        assert resumed.processes() == [{'id': 'resident-a', 'binding': binding,
+                                       'state': {'status': 'running'}}]
+        resumed.update_process('resident-a', {'status': 'lost'})
+        with pytest.raises(JournalError, match='no owned binding'):
+            resumed.update_process('unowned', {'status': 'stopped'})
+
+
+@pytest.mark.parametrize('host', [
+    {'host': 'test-host', 'boot': 'boot-b'},
+    {'host': 'test-host', 'boot': None},
+    {'host': 'other-host', 'boot': 'boot-a'},
+])
+def test_reboot_uses_elapsed_checkpoint_plus_wall_downtime(tmp_path, clock, monkeypatch, host):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.transition_epoch('epoch-1')
+        assert journal.reserve('interrupted', kind='search', evaluations=1, search_seconds=25,
+                               payload={'epoch': 'epoch-1'})
+        clock.advance(10)
+    clock.advance(30)
+    clock.monotonic = 2
+    monkeypatch.setattr(module, '_host_binding', lambda: host)
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 40
+        assert resumed.remaining() == 60
+        assert resumed.deadline() == 62
+        assert resumed.current_epoch == 'epoch-1'
+        assert resumed.last_completed_epoch is None
+        assert resumed.budget()['evaluations'] == 1
+        assert resumed.budget()['search_seconds'] == 25
+        assert resumed.pending()[0]['id'] == 'interrupted'
+        resumed.finish('interrupted', {'status': 'interrupted'}, search_seconds=5, interrupted=True)
+        assert resumed.pending() == []
+        assert resumed.last_completed_epoch is None
+        assert resumed.budget()['search_seconds'] == 25
+        with pytest.raises(JournalError, match='already reserved'):
+            resumed.reserve('interrupted', kind='search')
+
+
+@pytest.mark.parametrize('wall_delta', [-100, 100])
+def test_same_boot_resume_uses_monotonic_despite_wall_adjustments(tmp_path, clock, wall_delta):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        journal.reserve('pending', kind='search', evaluations=1, search_seconds=20)
+        clock.advance(5)
+    clock.monotonic += 10
+    clock.wall += wall_delta
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 15
+        assert resumed.deadlines == {'collect': 1060, 'search': 1080, 'end': 1100}
+        assert resumed.budget()['search_seconds'] == 20
+        assert resumed.budget()['evaluations'] == 1
+
+
+def test_resume_rejects_monotonic_regression(tmp_path, clock):
+    root = tmp_path / 'subject'
+    with clock.open(root):
+        clock.advance(5)
+    clock.monotonic -= 1
+    with pytest.raises(JournalError, match='monotonic clock regression'):
+        clock.open(root)
+
+
+@pytest.mark.parametrize('wall_delta', [-100, 100])
+def test_in_process_wall_adjustment_preserves_deadlines_and_budgets(tmp_path, clock, wall_delta):
+    with clock.open(tmp_path / 'subject') as journal:
+        clock.advance(10)
+        clock.wall += wall_delta
+        assert journal.reserve('adjusted-time', kind='search', evaluations=1, search_seconds=20)
+        assert journal.elapsed() == 10
+        assert journal.deadline() == 1100
+        clock.advance(3)
+        clock.wall -= 2 * wall_delta
+        journal.finish('adjusted-time', search_seconds=3)
+        assert journal.budget()['elapsed'] == 13
+        assert journal.budget()['search_seconds'] == 3
+        assert journal.budget()['evaluations'] == 1
+
+
+@pytest.mark.parametrize('boot', ['boot-b', None])
+def test_different_boot_rejects_negative_wall_downtime(tmp_path, clock, monkeypatch, boot):
+    root = tmp_path / 'subject'
+    with clock.open(root):
+        clock.advance(5)
+    clock.wall -= 1
+    monkeypatch.setattr(module, '_host_binding', lambda: {'host': 'test-host', 'boot': boot})
+    with pytest.raises(JournalError, match='wall clock moved backwards'):
+        clock.open(root)
+
+
+@pytest.mark.parametrize('monotonic_delta,wall_delta', [(-1, -1), (-1, 1)])
+@pytest.mark.parametrize('operation', ['reserve', 'finish', 'complete', 'observe'])
+def test_observed_clock_regression_cannot_refund_or_complete_work(
+        tmp_path, clock, monotonic_delta, wall_delta, operation):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        clock.advance(20)
+        assert journal.reserve('pending', kind='search', evaluations=1, search_seconds=5)
+        # An observation need not write a checkpoint to establish progression.
+        clock.advance(2)
+        assert journal.elapsed() == 22
+        clock.monotonic += monotonic_delta
+        clock.wall += wall_delta
+        with pytest.raises(JournalError, match='monotonic clock regression'):
+            if operation == 'reserve':
+                journal.reserve('later', kind='evaluation', evaluations=1)
+            elif operation == 'finish':
+                journal.finish('pending', search_seconds=10)
+            elif operation == 'complete':
+                journal.complete({'status': 'partial'})
+            else:
+                journal.elapsed()
+        clock.monotonic -= monotonic_delta
+        clock.wall -= wall_delta
+        assert not journal.completed
+        assert [work['id'] for work in journal.pending()] == ['pending']
+        assert journal.budget()['evaluations'] == 1
+        assert journal.budget()['search_seconds'] == 5
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 22
+        assert resumed.budget()['evaluations'] == 1
+
+
+@pytest.mark.parametrize('settled_seconds', [3, 15])
+def test_failed_reservation_and_finish_do_not_spend_or_retire_work(tmp_path, clock, monkeypatch,
+                                                                  settled_seconds):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        before = journal.events()
+        with monkeypatch.context() as patch:
+            def fail_event(*args):
+                raise OSError('simulated accounting storage failure')
+            patch.setattr(journal, '_event', fail_event)
+            with pytest.raises(OSError):
+                journal.reserve('retry', kind='search', evaluations=1, search_seconds=10)
+        assert journal.pending() == []
+        assert journal.budget()['evaluations'] == 0
+        assert journal.budget()['search_seconds'] == 0
+        assert journal.events() == before
+        assert journal.reserve('retry', kind='search', evaluations=1, search_seconds=10)
+        before = journal.events()
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, '_event', fail_event)
+            with pytest.raises(OSError):
+                journal.finish('retry', {'status': 'done'}, search_seconds=settled_seconds)
+        assert journal.events() == before
+        assert journal.budget()['search_seconds'] == 10
+    with clock.open(root) as resumed:
+        assert [work['id'] for work in resumed.pending()] == ['retry']
+        resumed.finish('retry', {'status': 'done'}, search_seconds=settled_seconds)
+        assert resumed.pending() == []
+        assert resumed.budget()['evaluations'] == 1
+        assert resumed.budget()['search_seconds'] == settled_seconds
+
+
+def test_missing_epoch_parent_is_recoverable_without_partial_transition(tmp_path, clock):
+    with clock.open(tmp_path / 'subject') as journal:
+        journal.transition_epoch('epoch-1')
+        before = journal.events()
+        with pytest.raises(JournalError, match='parent epoch'):
+            journal.transition_epoch('epoch-2', parent='not-admitted')
+        assert journal.current_epoch == 'epoch-1'
+        assert journal.last_completed_epoch is None
+        assert journal.events() == before
+        journal.transition_epoch('epoch-2', parent='epoch-1')
+        assert journal.current_epoch == 'epoch-2'

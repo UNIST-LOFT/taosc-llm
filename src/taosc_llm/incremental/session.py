@@ -18,12 +18,12 @@ from binradar.gpe_generation import _output_lock
 from binradar.gpe_selection import Observation, decide, fixed_templates, pre_action_key
 
 from .archive import Archive
-from .evaluation import EpochEvaluator, _digest
+from .evaluation import EpochEvaluator, EvaluationStopped, _digest
 from .model import Candidate, Report, Row
 from .store import CaseEntry, EvidencePool
 
 
-class SearchLimit(ValueError):
+class SearchLimit(EvaluationStopped):
     """No new evaluation may be admitted; completed evidence remains usable."""
 
 
@@ -77,6 +77,11 @@ class Session:
         self.scope_revision = 0
         self._deadline = None
         self._evaluation_limit = None
+        self._sweep_key = None
+        self._active_sweep = False
+        self._settled = set()
+        self._proposal_frontier = self._fixed_frontier = None
+        self._next_proposal = self._next_fixed = None
         try:
             pool.protect_output(self.output)
             pool.protect_output(cache_dir)
@@ -117,6 +122,7 @@ class Session:
                 self._closed = True
                 self.scope_revision += 1
                 self._frames.clear()
+                self._proposal_frontier = self._fixed_frontier = None
                 self._resources.close()
 
     def _pin(self, epoch_id):
@@ -135,6 +141,10 @@ class Session:
         self._frame_bytes = 0
         self._neutral_counts.clear()
         if previous != epoch_id:
+            self._sweep_key = None
+            self._settled.clear()
+            self._proposal_frontier = self._fixed_frontier = None
+            self._next_proposal = self._next_fixed = None
             self._pending = self.archive.shortlist() if previous is not None else ()
         else:
             saved = self.archive.state('recheck')
@@ -199,12 +209,14 @@ class Session:
         candidate = Candidate.create(self.pool, statement, origin)
         if execute:
             self._admit_evaluation()
-            self.archive.set_state('pending', {'epoch_id': self.epoch_id, 'candidate': candidate.to_dict()})
+            if not getattr(self, '_reserved', False):
+                self.archive.set_state('pending', {'epoch_id': self.epoch_id, 'candidate': candidate.to_dict()})
         raw = self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute)
         report = self.assess(candidate, raw)
         self.archive.record(report)
         self._withdraw_veto(candidate)
         if execute:
+            self._settle_proposal(candidate)
             self.archive.set_state('pending', None)
         return report.with_veto(self.archive.trap_witness(candidate.id), self.archive.fixed_reason(candidate.id))
 
@@ -222,6 +234,7 @@ class Session:
                     and pending['candidate']['origin'] == 'fixed'
                     and pending['candidate']['statement'] == statement):
                 self.archive.set_state('pending', None)
+            self._settle_proposal(Candidate.create(self.pool, statement, 'fixed'))
             return None, str(error)
 
     def _recheck(self, candidate):
@@ -355,6 +368,42 @@ class Session:
                     if emitted == 64:
                         return
 
+    def _begin_sweep(self, mode, weakness, fixed_first, max_atoms, beam_width):
+        key = _digest([self.epoch_id, mode, weakness, fixed_first, max_atoms, beam_width])
+        if key != self._sweep_key:
+            self._sweep_key = key
+            self._settled = set(self.archive._db.execute(
+                'SELECT origin,candidate_id FROM proposal_traversal WHERE sweep=?', (key,)))
+            self._proposal_frontier = self._fixed_frontier = None
+            self._next_proposal = self._next_fixed = None
+        self._active_sweep = True
+
+    def _settle_proposal(self, candidate):
+        if not self._active_sweep or candidate.origin not in ('fixed', 'no-llm'):
+            return
+        identity = (candidate.origin, candidate.id)
+        if identity not in self._settled:
+            with self.archive._db:
+                self.archive._db.execute('INSERT OR IGNORE INTO proposal_traversal VALUES (?,?,?)',
+                    (self._sweep_key, *identity))
+            self._settled.add(identity)
+
+    def _fixed_candidates(self, weakness):
+        if not self._active_sweep:
+            yield from fixed_templates(weakness, self.generation)
+            return
+        if self._fixed_frontier is None:
+            self._fixed_frontier = iter(fixed_templates(weakness, self.generation))
+        while True:
+            if self._next_fixed is None:
+                self._next_fixed = next(self._fixed_frontier, None)
+            if self._next_fixed is None:
+                return
+            candidate = Candidate.create(self.pool, self._next_fixed, 'fixed')
+            if ('fixed', candidate.id) not in self._settled:
+                yield self._next_fixed
+            self._next_fixed = None
+
     def _save_pending(self):
         self.archive.set_state('recheck', {'epoch_id': self.epoch_id,
                                'candidates': [candidate.to_dict() for candidate in self._pending]})
@@ -365,22 +414,25 @@ class Session:
         while self._pending:
             candidate = self._pending[0]
             try:
-                self._admit_evaluation()
+                # evaluate() owns admission. A consumer may reuse an already
+                # completed host assessment without spending another admission.
+                if not self.archive.rejected(candidate.id):
+                    report = self._recheck(candidate)
+                    if report is not None:
+                        reports.append(report)
             except SearchLimit:
                 break
-            if not self.archive.rejected(candidate.id):
-                report = self._recheck(candidate)
-                if report is not None:
-                    reports.append(report)
             self._pending = self._pending[1:]
             self._save_pending()
         return tuple(reports)
 
     def search(self, *, mode='no-llm', weakness=None, statement=None, max_evaluations=512,
                timeout=10800, max_atoms=1024, beam_width=12, rounds=4, provider_env=None,
-               fixed_first=True, publish_result=True):
+               fixed_first=True, publish_result=True, operation_timeout=3600):
         if (mode not in ('manual', 'no-llm', 'llm') or type(max_evaluations) is not int
-                or max_evaluations < 0 or not math.isfinite(timeout) or timeout <= 0):
+                or max_evaluations < 0 or not math.isfinite(timeout) or timeout <= 0
+                or isinstance(operation_timeout, bool) or not math.isfinite(operation_timeout)
+                or not 0 < operation_timeout <= 3600):
             raise ValueError('invalid search mode or cumulative limits')
         if mode == 'manual' and not statement:
             raise ValueError('manual mode requires a full GPE statement')
@@ -390,6 +442,9 @@ class Session:
         self._evaluation_limit = max_evaluations
         result, selected = {'verified': False, 'mode': mode, 'epoch_id': self.epoch_id}, None
         reason = 'exhausted'
+        limited = False
+        if mode != 'manual':
+            self._begin_sweep(mode, weakness, fixed_first, max_atoms, beam_width)
         try:
             if mode != 'manual':
                 self.reconcile()
@@ -412,14 +467,27 @@ class Session:
                     if incumbent is not None and self._objective_floor(incumbent):
                         selected, reason = incumbent, 'observed-epoch-optimum'
                 if selected is None and mode == 'no-llm':
-                    self._admit_evaluation()
-                    from ..no_llm.gpe import proposals
-                    for proposal in proposals(self.generation.plan, self.samples(), max_atoms=max_atoms,
-                                              beam_width=beam_width, deadline=self._deadline):
-                        candidate = Candidate.create(self.pool, proposal, 'no-llm')
-                        if self.archive.rejected(candidate.id):
+                    from ..no_llm.gpe import ProposalPreparationTimeout, proposals
+                    while True:
+                        self._admit_evaluation()
+                        if self._proposal_frontier is None:
+                            self._proposal_frontier = iter(proposals(self.generation.plan, self.samples(),
+                                max_atoms=max_atoms, beam_width=beam_width, deadline=lambda: self._deadline))
+                        if self._next_proposal is None:
+                            try:
+                                self._next_proposal = next(self._proposal_frontier, None)
+                            except ProposalPreparationTimeout:
+                                self._proposal_frontier = None
+                                raise SearchLimit('search admission deadline reached') from None
+                        if self._next_proposal is None:
+                            break
+                        candidate = Candidate.create(self.pool, self._next_proposal, 'no-llm')
+                        if (('no-llm', candidate.id) in self._settled
+                                or self.archive.rejected(candidate.id)):
+                            self._next_proposal = None
                             continue
-                        self.evaluate(proposal, origin='no-llm')
+                        self.evaluate(self._next_proposal, origin='no-llm')
+                        self._next_proposal = None
                         best = self.incumbent
                         if best is not None and self._objective_floor(best):
                             reason = 'observed-epoch-optimum'
@@ -428,7 +496,9 @@ class Session:
                     self._admit_evaluation()
                     if provider_env is None or not 1 <= rounds <= 16:
                         raise ValueError('LLM fallback requires a provider file and 1–16 rounds')
-                    from ..gpe_model import InvalidProposal, propose
+                    from ..gpe_model import (
+                        InvalidProposal, ModelOperationCancelled, ModelOperationDeadline, propose,
+                    )
                     seen = set()
                     for _ in range(rounds):
                         self._admit_evaluation()
@@ -437,13 +507,18 @@ class Session:
                         directory = Path(tempfile.mkdtemp(prefix=f'model-{operation:06d}-', dir=self.output))
                         try:
                             proposal = propose(self, provider_env, directory,
-                                               deadline=min(self._deadline, time.monotonic() + 3600))
+                                deadline=min(self._deadline, time.monotonic() + operation_timeout),
+                                cancelled=getattr(self, '_model_cancelled', None))
+                        except ModelOperationDeadline as error:
+                            raise SearchLimit('model-operation-deadline') from error
+                        except ModelOperationCancelled as error:
+                            raise SearchLimit('coordinator-operation-boundary') from error
                         except InvalidProposal:
                             result.setdefault('invalid_proposal_rounds', []).append(operation)
                             reason = 'invalid-proposal'
                             continue
                         if proposal is None:
-                            reason = 'abstained-or-deadline'
+                            reason = 'abstained'
                             break
                         candidate = Candidate.create(self.pool, proposal, 'llm')
                         if candidate.id in seen:
@@ -457,15 +532,19 @@ class Session:
                 if selected is None:
                     selected = self.incumbent
         except SearchLimit as error:
-            reason = str(error)
+            reason, limited = str(error), True
             if mode != 'manual':
                 selected = self.incumbent
         finally:
             self.archive.set_state('spent_seconds', spent + time.monotonic() - started)
             self._deadline = self._evaluation_limit = None
+            self._active_sweep = False
+        unassessed = (limited and self.archive._db.execute(
+            "SELECT 1 FROM reports WHERE epoch_id=? AND mode='host' LIMIT 1",
+            (self.epoch_id,)).fetchone() is None)
         result.update(reason=reason, evaluations=self.archive.evaluations,
                       spent_seconds=self.archive.state('spent_seconds'),
-                      candidate=None, status='no_candidate')
+                      candidate=None, status='partial' if unassessed else 'no_candidate')
         if selected is not None and not selected.rejected and any(row.outcome is not None for row in selected.rows):
             if publish_result:
                 from .publication import publish
@@ -508,7 +587,7 @@ def fixed_trials(sessions, weakness, *, deadline=None, max_evaluations=None):
         stops = session.archive.state('fixed_stops', {})
         stopped.update(stops)
         environment = pre_action_key(session.generation)
-        for statement in fixed_templates(weakness, session.generation):
+        for statement in session._fixed_candidates(weakness):
             candidate = Candidate.create(session.pool, statement, 'fixed')
             key = _digest([environment, candidate.descriptor.hex()])
             record = {'generation_id': session.generation.generation_id,

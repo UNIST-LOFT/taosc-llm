@@ -138,6 +138,9 @@ class Archive:
                 CREATE TABLE IF NOT EXISTS fixed_rejections (
                     candidate_id TEXT PRIMARY KEY REFERENCES candidates(id), reason TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS counterexamples (id TEXT NOT NULL UNIQUE);
+                CREATE TABLE IF NOT EXISTS proposal_traversal (
+                    sweep TEXT NOT NULL, origin TEXT NOT NULL, candidate_id TEXT NOT NULL,
+                    PRIMARY KEY(sweep, origin, candidate_id));
                 CREATE TABLE IF NOT EXISTS assessment_payloads (
                     id TEXT PRIMARY KEY, value BLOB NOT NULL);
                 CREATE TABLE IF NOT EXISTS scope_cases (

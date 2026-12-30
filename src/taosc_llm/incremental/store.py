@@ -179,6 +179,8 @@ class EvidencePool:
         self._connection = None
         self._writer = None
         self._pinned: Epoch | None = None
+        self._counts = self._empty_counts()
+        self._cutoff_count = 0
         self._protect(generation.artifact.parent.resolve())
         if concrete_run is not None:
             self._protect(Path(concrete_run).resolve())
@@ -226,6 +228,13 @@ class EvidencePool:
             saved = connection.execute('SELECT identity_json FROM pool_info WHERE id=1').fetchone()
             if saved is None or json.loads(saved[0]) != identity:
                 raise ValueError('incompatible evidence pool generation/context/semantics')
+            # One metadata aggregate on open; ordinary updates maintain deltas.
+            for domain, state, label, representative, number in connection.execute('''
+                    SELECT domain,state,json_extract(original_json,'$.classification'),representative,COUNT(*)
+                    FROM cases GROUP BY domain,state,json_extract(original_json,'$.classification'),representative'''):
+                self._adjust_counts(domain, state, label, representative, number)
+                if state == 'unstarted-at-cutoff':
+                    self._cutoff_count += number
         except BaseException:
             self.close()
             raise
@@ -270,6 +279,53 @@ class EvidencePool:
                                  (_json(identity),))
         self._connection.commit()
 
+    @staticmethod
+    def _empty_counts():
+        return dict(system=0, function=0, targets=0, normals=0,
+                    representative_target=0, obligations=0, completed=0)
+
+    def _adjust_counts(self, domain, state, label, representative, number):
+        counts = self._counts
+        counts['obligations'] += number
+        if state not in ('pending', 'started'):
+            counts['completed'] += number
+        if state == 'usable':
+            counts[domain.lower()] += number
+            if domain == 'SYSTEM':
+                if label == 'target_crash':
+                    counts['targets'] += number
+                    if representative:
+                        counts['representative_target'] += number
+                elif label == 'normal':
+                    counts['normals'] += number
+
+    def counts(self) -> dict:
+        """Return current admitted scope counts without scanning case metadata."""
+        return dict(self._counts)
+
+    def epoch_counts(self, epoch_id: str) -> dict:
+        """Reconstruct a sealed scope once, reading metadata but never captures."""
+        epoch = self.epoch(epoch_id)
+        counts = self._empty_counts()
+        counts['system'], counts['function'] = len(epoch.system_ids), len(epoch.function_ids)
+        counts['obligations'] = counts['completed'] = counts['system'] + counts['function']
+        for label, representative in self._connection.execute('''
+                SELECT json_extract(c.original_json,'$.classification'),c.representative
+                FROM epoch_members m JOIN cases c ON c.case_id=m.case_id
+                WHERE m.epoch_id=? AND c.domain='SYSTEM' ''', (epoch_id,)):
+            if label == 'target_crash':
+                counts['targets'] += 1
+                counts['representative_target'] += bool(representative)
+            elif label == 'normal':
+                counts['normals'] += 1
+        for gap in epoch.exclusions:
+            # Producer-domain diagnostics are not admitted case obligations.
+            if gap['case_id'].startswith('producer:'):
+                continue
+            counts['obligations'] += 1
+            counts['completed'] += gap['state'] not in ('pending', 'started')
+        return counts
+
     @contextmanager
     def _transaction(self):
         if self.readonly:
@@ -279,11 +335,13 @@ class EvidencePool:
             yield
             return
         self._connection.execute('BEGIN IMMEDIATE')
+        saved_counts, saved_cutoff = dict(self._counts), self._cutoff_count
         try:
             yield
             self._connection.commit()
         except BaseException:
             self._connection.rollback()
+            self._counts, self._cutoff_count = saved_counts, saved_cutoff
             raise
 
     def __enter__(self):
@@ -371,7 +429,7 @@ class EvidencePool:
                 raise ValueError('pool output overlaps a case input')
             prepared.append((case_id, case.identity, case.kind, _json(case_to_dict(case)),
                              _json(entry['original']), entry['order'], int(entry['representative']),
-                             str(protected)))
+                             str(protected), entry['original'].get('classification')))
         inserted = []
         try:
             with self._transaction():
@@ -390,6 +448,7 @@ class EvidencePool:
                         "INSERT INTO cases(case_id,identity,domain,case_json,original_json,position,"
                         "representative,state) VALUES(?,?,?,?,?,?,?,'pending')", row[:7])
                     self._connection.execute('INSERT OR IGNORE INTO protected_paths VALUES(?)', (row[7],))
+                    self._adjust_counts(row[2], 'pending', row[8], row[6], 1)
                     inserted.append(row[0])
                 self._write_metadata(values)
         except sqlite3.IntegrityError as exc:
@@ -530,6 +589,9 @@ class EvidencePool:
             self._connection.execute(
                 'UPDATE cases SET state=?,reason=?,evidence_id=?,neutral_json=? WHERE case_id=?',
                 (state, reason, evidence_id, neutral_json, case_id))
+            label = entry.original.get('classification')
+            self._adjust_counts(entry.case.kind, entry.state, label, entry.representative, -1)
+            self._adjust_counts(entry.case.kind, state, label, entry.representative, 1)
         return evidence_id
 
     def cutoff_pending(self, *, unsubmitted=()) -> int:
@@ -540,16 +602,22 @@ class EvidencePool:
                 self._connection.executemany(
                     "UPDATE cases SET state='pending' WHERE case_id=? AND domain='SYSTEM' AND state='started'",
                     ((entry.case_id,) for entry in unsubmitted))
-            return self._connection.execute(
+            changed = self._connection.execute(
                 "UPDATE cases SET state='unstarted-at-cutoff',reason='unstarted-at-cutoff' "
                 "WHERE domain='SYSTEM' AND state='pending'").rowcount
+            self._counts['completed'] += changed
+            self._cutoff_count += changed
+            return changed
 
     def resume_pending(self) -> int:
         self.assert_valid()
         with self._transaction():
-            return self._connection.execute(
+            changed = self._connection.execute(
                 "UPDATE cases SET state='pending',reason=NULL WHERE state IN "
                 "('started','unstarted-at-cutoff')").rowcount
+            self._counts['completed'] -= self._cutoff_count
+            self._cutoff_count = 0
+            return changed
 
     def protect_output(self, output: Path) -> None:
         """Check a new writer root against indexed input paths, without reading inputs."""
@@ -582,7 +650,8 @@ class EvidencePool:
             raise ValueError('unknown observation revision')
         return None if row[0] is None else recording_from_data(json.loads(row[0]), row[1])
 
-    def seal(self, *, policy: dict | None = None, parent_epoch: str | None = None) -> Epoch:
+    def seal(self, *, policy: dict | None = None, parent_epoch: str | None = None,
+             unavailable_domains: tuple[dict, ...] = ()) -> Epoch:
         """Pin current usable evidence without dropping earlier sealed obligations.
 
         An explicit older parent names lineage, not reduced generation coverage:
@@ -634,6 +703,15 @@ class EvidencePool:
                         'endpoint': str(case.endpoint), 'mutation_ids': [], 'case_ids': []})
                     resident['mutation_ids'].append(case.mutation_id)
                     resident['case_ids'].append(case_id)
+            for gap in unavailable_domains:
+                if (gap.get('domain') not in ('SYSTEM', 'FUNCTION')
+                        or not isinstance(gap.get('reason'), str) or not gap['reason']
+                        or gap.get('state') != 'unavailable'
+                        or not str(gap.get('case_id', '')).startswith('producer:')
+                        or gap.get('count') is not None and
+                        (type(gap['count']) is not int or gap['count'] < 0)):
+                    raise ValueError('invalid unavailable producer-domain accounting')
+                exclusions.append(dict(gap))
             body = {'schema_version': _FORMAT, 'generation_id': self.generation_id,
                     'context': self.context, 'concrete_watermark': self.metadata('concrete_boundary'),
                     'system_ids': system_ids, 'function_ids': function_ids, 'members': members,

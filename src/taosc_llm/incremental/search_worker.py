@@ -1,0 +1,283 @@
+"""Private, persistent search owner for the opt-in subject coordinator.
+
+The host writes one request at a time. SIGUSR1 cancels at a case boundary;
+SIGTERM unwinds owned native children. Neither signal authorizes publication.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import secrets
+import signal
+import time
+
+from binradar.gpe_generation import load_generation
+
+from .model import Candidate
+from .publication import _atomic, _json, publish, withdraw
+from .session import SearchLimit, Session
+from .store import EvidencePool
+
+
+class CoordinatedSession(Session):
+    """Charge host admissions before execution, including interrupted work."""
+
+    def configure(self, request, emit, stopped):
+        self.request = request
+        self.emit = emit
+        self.stopped = stopped
+        self.evaluator.check_admission = self.boundary
+        self.evaluator.replay_deadline = request['deadline']
+        self.evaluator.retain_assessment = True
+        self._model_cancelled = stopped
+        reservation = self.archive.state('coordinator_reservation')
+        pending = (None if reservation is None else {
+            'epoch_id': reservation['epoch_id'], 'candidate': reservation['candidate']})
+        if self.archive.state('pending') != pending:
+            self.archive.set_state('pending', pending)
+
+    def _try_fixed(self, statement):
+        report, error = super()._try_fixed(statement)
+        if report is None:
+            reservation = self.archive.state('coordinator_reservation')
+            if (reservation is not None and reservation['epoch_id'] == self.epoch_id
+                    and reservation['candidate']['origin'] == 'fixed'
+                    and reservation['candidate']['statement'] == statement):
+                self._complete_reservation()
+        return report, error
+
+    def boundary(self):
+        if self.stopped() or time.monotonic() >= self.request['deadline']:
+            raise SearchLimit('coordinator-operation-boundary')
+
+    def _complete_reservation(self):
+        self.archive.set_state('coordinator_reservation', None)
+        self.evaluator._finish_progress()
+        self.evaluator.assessment_id = None
+
+    def evaluate(self, statement, *, execute=True, origin='manual'):
+        if execute:
+            self.pool.assert_valid()
+            candidate = Candidate.create(self.pool, statement, origin)
+            self.boundary()
+            reservation = self.archive.state('coordinator_reservation')
+            continuing = (reservation is not None and reservation['epoch_id'] == self.epoch_id
+                          and reservation['candidate'] == candidate.to_dict())
+            # Resuming enumeration must not repeatedly spend an admission on
+            # an identical, completed host assessment in this exact epoch.
+            row = self.archive._db.execute('''SELECT r.value FROM candidate_scopes c
+                JOIN reports r ON r.id=c.best_report JOIN host_admissions h
+                ON h.evaluation_id=r.id AND h.candidate_id=c.candidate_id
+                WHERE c.epoch_id=? AND c.candidate_id=? AND h.origin=?''',
+                (self.epoch_id, candidate.id, origin)).fetchone()
+            if row is not None:
+                report = self.archive._restore(row[0])
+                if (not continuing and (self.request['kind'] == 'reconcile'
+                        or all(item.outcome is not None and item.hits is not None for item in report.rows))):
+                    from dataclasses import replace
+                    report = replace(report, candidate=candidate).with_veto(
+                        self.evaluator.trap(candidate.descriptor) or self.archive.trap_witness(candidate.id),
+                        self.archive.fixed_reason(candidate.id))
+                    if report.rejected:
+                        self.archive.record(report)
+                        self._withdraw_veto(candidate)
+                    self._settle_proposal(candidate)
+                    if reservation is None:
+                        self.archive.set_state('pending', None)
+                    self.emit('evaluated', self, report)
+                    return report
+            if not continuing:
+                self._admit_evaluation()
+                if reservation is not None:
+                    self.evaluator.assessment_id = reservation['id']
+                    self.evaluator._finish_progress()
+                    self.evaluator.assessment_id = None
+                reservation = {'id': secrets.token_hex(16), 'epoch_id': self.epoch_id,
+                               'candidate': candidate.to_dict()}
+                pending = {'epoch_id': self.epoch_id, 'candidate': candidate.to_dict()}
+                # Charge and retain the proposal in one archive transaction.
+                # A crash before the evaluator starts cannot lose a model
+                # proposal or charge it again when this admission resumes.
+                with self.archive._db:
+                    self.archive._db.executemany('INSERT OR REPLACE INTO metadata VALUES (?,?)', [
+                        ('search:coordinator_admissions', json.dumps(
+                            self.archive.state('coordinator_admissions', 0) + 1)),
+                        ('search:coordinator_reservation', json.dumps(reservation)),
+                        ('search:pending', json.dumps(pending))])
+            if self.evaluator.assessment_id != reservation['id']:
+                self.evaluator._progress = None
+            self.evaluator.assessment_id = reservation['id']
+            # Session.evaluate checks admission again. This reservation has
+            # already been charged, so admit exactly this one call at the cap.
+            self._reserved = True
+            try:
+                report = super().evaluate(statement, execute=True, origin=origin)
+            finally:
+                self._reserved = False
+            self._complete_reservation()
+            self.emit('evaluated', self, report)
+            return report
+        self.boundary()
+        return super().evaluate(statement, execute=False, origin=origin)
+
+    def _admit_evaluation(self):
+        self.boundary()
+        if not getattr(self, '_reserved', False):
+            if self.archive.state('coordinator_admissions', 0) >= self.request['max_evaluations']:
+                raise SearchLimit('cumulative evaluation limit reached')
+        # The coordinator counts reservations, not only completed reports.
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            raise SearchLimit('search admission deadline reached')
+
+
+def operate(session, request, emit, stopped):
+    session.configure(request, emit, stopped)
+    session.advance(request['epoch_id'], recheck=False)
+    if request['kind'] == 'reconcile':
+        pending_candidate = session.archive.state('pending')
+        if not session._pending:
+            session._pending = session.archive.shortlist()
+            session._save_pending()
+        session._deadline = request['deadline']
+        try:
+            if pending_candidate is not None:
+                # Keep the durable proposal until its host assessment settles.
+                # In the same epoch this continues the original admission;
+                # after a scope transition it needs a fresh admission.
+                candidate = Candidate.from_dict(pending_candidate['candidate'])
+                session._recheck(candidate)
+                session._pending = tuple(item for item in session._pending if item != candidate)
+                session._save_pending()
+            session.reconcile()
+        except SearchLimit:
+            pass
+        finally:
+            session._deadline = None
+        last = session.archive.state('last_result', {})
+        if last.get('epoch_id') != session.epoch_id:
+            last = {}
+        unassessed = session.archive._db.execute(
+            "SELECT 1 FROM reports WHERE epoch_id=? AND mode='host' LIMIT 1",
+            (session.epoch_id,)).fetchone() is None
+        unexecuted = unassessed and (
+            session.archive.state('pending') is not None or not last
+            or last['status'] == 'partial'
+            or last['reason'] in ('cumulative evaluation limit reached',
+                'search admission deadline reached', 'coordinator-operation-boundary', 'model-operation-deadline'))
+        pending = bool(unexecuted or session._pending or session.archive.state('pending'))
+        selected = session.incumbent
+        result = {'status': 'partial' if pending else 'no_candidate',
+                  'reason': ('search-incomplete' if unexecuted else 'reconciliation-incomplete' if pending
+                             else 'no-eligible-candidate'),
+                  'candidate': None, 'epoch_id': session.epoch_id, 'verified': False,
+                  'reconciled': not pending}
+        if not pending and selected is not None:
+            result.update(status='evaluated', reason='final-pool-reconciled', candidate=publish(session, selected))
+        else:
+            withdraw(session)
+        return result
+    options = dict(request['search'])
+    if options.get('provider_env') is not None:
+        options['provider_env'] = Path(options['provider_env'])
+    options['max_evaluations'] = request['max_evaluations']
+    options['timeout'] = max(1e-9, session.archive.state('spent_seconds', 0.0)
+                             + request['deadline'] - time.monotonic())
+    result = session.search(**options, publish_result=False)
+    if result['reason'] == 'exhausted' and time.monotonic() >= request['deadline']:
+        result['reason'] = 'coordinator-operation-boundary'
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--control', type=Path, required=True)
+    args = parser.parse_args(argv)
+    root = args.control
+    binding = json.loads((root / 'binding.json').read_bytes())
+    generation = load_generation(Path(binding['generation']), Path(binding['concrete_run']))
+    cancelled = False
+
+    def cancel(*_):
+        nonlocal cancelled
+        cancelled = True
+
+    def terminate(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGUSR1, cancel)
+    signal.signal(signal.SIGTERM, terminate)
+    handled = None
+    with ExitStack() as stack:
+        pool = stack.enter_context(EvidencePool(Path(binding['pool']), generation, readonly=True))
+        session = None
+        while True:
+            path = root / 'request.json'
+            if not path.exists():
+                time.sleep(0.05)
+                continue
+            request = json.loads(path.read_bytes())
+            if request['id'] == handled:
+                time.sleep(0.05)
+                continue
+            cancelled = False
+            handled = request['id']
+            operation_started = request['started'] if 'started' in request else time.monotonic()
+            if session is None:
+                session = stack.enter_context(CoordinatedSession(pool, epoch_id=request['epoch_id'],
+                    output=Path(binding['output']), cache_dir=Path(binding['cache']),
+                    shortlist_size=binding['shortlist_size']))
+
+            def emit(state, current, report=None):
+                incumbent = current.incumbent
+                record = {'id': handled, 'state': state, 'epoch_id': current.epoch_id,
+                          'evaluations': current.archive.state('coordinator_admissions', 0),
+                          'reports': current.archive.evaluations,
+                          'spent_seconds': current.archive.state('spent_seconds', 0.0),
+                          'incumbent': None if incumbent is None else incumbent.candidate.id,
+                          'pending': current.archive.state('pending'),
+                          'recheck': current.archive.state('recheck'), 'verified': False}
+                if report is not None:
+                    current.archive.set_state('coordinator_last_evaluation', {
+                        'id': report.evaluation_id, 'candidate': report.candidate.id,
+                        'epoch_id': report.epoch_id,
+                        'origin': report.candidate.origin, 'qualification': report.qualification})
+                    if current.archive.state('coordinator_first_evaluation') is None:
+                        current.archive.set_state('coordinator_first_evaluation', {
+                            'monotonic': time.monotonic(), 'epoch_id': current.epoch_id,
+                            'id': report.evaluation_id, 'candidate': report.candidate.id})
+                record['last_evaluation'] = current.archive.state('coordinator_last_evaluation')
+                record['first_evaluation'] = current.archive.state('coordinator_first_evaluation')
+                _atomic(root / 'state.json', _json(record))
+
+            emit('running', session)
+            try:
+                result = operate(session, request, emit, lambda: cancelled)
+            except KeyboardInterrupt:
+                emit('interrupted', session)
+                raise
+            except Exception as error:
+                emit('failed', session)
+                _atomic(root / 'response.json', _json({'id': handled, 'error': str(error),
+                    'error_type': type(error).__name__,
+                    'elapsed_seconds': max(0.0, time.monotonic() - operation_started), 'verified': False}))
+            else:
+                # Large reports stay out of the polled state file.
+                checkpoint = session.incumbent
+                if checkpoint is not None:
+                    _atomic(root / 'checkpoint.json', _json({'status': 'checkpoint',
+                        'epoch_id': session.epoch_id, 'report': checkpoint.to_dict(),
+                        'verified': False, 'final_pool_winner': False}))
+                emit('complete', session)
+                if request['kind'] == 'search':
+                    result = {key: result[key] for key in ('status', 'epoch_id', 'reason', 'verified')}
+                _atomic(root / 'response.json', _json({'id': handled, 'result': result,
+                    'elapsed_seconds': max(0.0, time.monotonic() - operation_started), 'verified': False}))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        raise SystemExit(130)

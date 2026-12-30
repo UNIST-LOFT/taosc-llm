@@ -331,3 +331,47 @@ def test_invalid_label_or_foreign_plan_is_not_a_negative_sample():
         list(proposals(plan, [("timeout", frame(plan))]))
     with pytest.raises(ValueError, match="plan mismatch"):
         list(proposals(plan, [("target", frame(Plan(stack_size=1)))]))
+
+
+def test_retained_iterator_uses_updated_slice_deadline_without_repredicting(monkeypatch):
+    plan = Plan()
+    clock, deadline = [0.0], [10.0]
+    monkeypatch.setattr(gpe, 'monotonic', lambda: clock[0])
+    work = []
+    evaluate = gpe.evaluate_program
+
+    def counted(*args):
+        work.append(True)
+        return evaluate(*args)
+
+    monkeypatch.setattr(gpe, 'evaluate_program', counted)
+    iterator = proposals(plan, [('target', frame(plan))], max_atoms=8, beam_width=2,
+                         deadline=lambda: deadline[0])
+    first = next(iterator)
+    preparation_work = len(work)
+    # Expiry between the host's boundary check and next() must leave a ready
+    # proposal, not close the iterator. The host still checks before execution.
+    clock[0] = 11.0
+    second = next(iterator)
+    deadline[0] = 20.0
+    third = next(iterator)
+    assert len({first, second, third}) == 3 and len(work) == preparation_work
+    assert all(compile_patch(guard, plan) for guard in (first, second, third))
+
+
+def test_truncated_host_sliced_preparation_raises_instead_of_exhausting(monkeypatch):
+    plan = Plan(observation_count=1)
+    clock, deadline = [0.0], [0.02]
+    monkeypatch.setattr(gpe, 'monotonic', lambda: clock[0])
+
+    def slow_samples():
+        yield 'target', frame(plan, observations=(0,))
+        clock[0] = 0.015  # Past preparation_end (0.01) before finishing sampling.
+        yield 'normal', frame(plan, observations=(7,))
+
+    iterator = proposals(plan, slow_samples(), max_atoms=64, beam_width=2,
+                         deadline=lambda: deadline[0])
+    seed = next(iterator)
+    assert compile_patch(seed, plan)
+    with pytest.raises(gpe.ProposalPreparationTimeout):
+        next(iterator)

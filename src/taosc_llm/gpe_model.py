@@ -480,50 +480,80 @@ class InvalidProposal(ValueError):
     """A settled model turn did not produce a supported, cited statement."""
 
 
-def propose(session, provider_env: Path, directory: Path, *, deadline: float) -> str | None:
-    """Run one fresh Pi operation. The caller owns promotion and host execution.
+class ModelOperationDeadline(ValueError):
+    """The host model-operation window expired, without model abstention."""
 
-    ``directory`` is the caller's fresh private host operation directory. Adapter
-    errors/invalid proposals raise; an expired deadline or explicit abstention
-    returns None. No credential is passed through prompts, argv or tool results.
+
+class ModelOperationCancelled(ValueError):
+    """The host cancelled this operation, without model abstention."""
+
+
+def propose(session, provider_env: Path, directory: Path, *, deadline: float,
+            cancelled=None) -> str | None:
+    """Run one fresh Pi operation; only an explicit abstention returns None.
+
+    ``directory`` is the caller's fresh private host operation directory. Host
+    deadlines/cancellation and invalid proposals have distinct exceptions.
+    No credential is passed through prompts, argv or tool results.
     """
-    if time.monotonic() >= deadline:
-        return None
+    def boundary():
+        if cancelled is not None and cancelled():
+            raise ModelOperationCancelled('model-operation-cancelled')
+        if time.monotonic() >= deadline:
+            raise ModelOperationDeadline('model-operation-deadline')
+
+    boundary()
     provider = load_provider(provider_env)
-    if time.monotonic() >= deadline:
-        return None
+    boundary()
     tools = ToolSession(session, max_tool_calls=provider.max_tool_calls)
+
+    async def adapter(command):
+        pending = asyncio.create_task(bridge.run_adapter(
+            tools, provider, command, secrets.token_hex(16), directory / 'operation.jsonl',
+            gpe_prompt=(tools.initial_prompt() + '\nHost client budgets: ' + json.dumps({
+                'max_tool_calls': provider.max_tool_calls, 'max_turns': provider.max_turns,
+                'context_window': provider.context_window, 'max_tokens': provider.max_tokens,
+                'remaining_seconds': max(0, deadline - time.monotonic())})
+                + '. All work shares this absolute deadline. At 80% usage, finish with a checked '
+                'statement or abstain. Tools disappear on the final model turn or at the call limit.')))
+        try:
+            if cancelled is None:
+                return await pending
+            while True:
+                done, _ = await asyncio.wait((pending,), timeout=.1)
+                if done:
+                    return pending.result()
+                boundary()
+        finally:
+            if not pending.done():
+                pending.cancel()
+                try:
+                    await pending
+                except asyncio.CancelledError:
+                    pass  # run_adapter drains/cancels its owned process first.
 
     async def operation():
         token = bridge._SYNTHESIS_DEADLINE.set(deadline)
         try:
-            if time.monotonic() >= deadline:
-                return None
+            boundary()
             with bridge.pinned_adapter(bridge.adapter_command()) as command:
-                terminal = await bridge.run_adapter(
-                    tools, provider, command, secrets.token_hex(16), directory / 'operation.jsonl',
-                    gpe_prompt=(tools.initial_prompt() + '\nHost client budgets: ' + json.dumps({
-                        'max_tool_calls': provider.max_tool_calls, 'max_turns': provider.max_turns,
-                        'context_window': provider.context_window, 'max_tokens': provider.max_tokens,
-                        'remaining_seconds': max(0, deadline - time.monotonic())})
-                        + '. All work shares this absolute deadline. At 80% usage, finish with a checked '
-                        'statement or abstain. Tools disappear on the final model turn or at the call limit.'))
+                terminal = await adapter(command)
             if terminal['type'] != 'turn_complete':
                 code = terminal['error_code']
                 if code == 'host_evaluation_timeout' or (code == 'timeout' and time.monotonic() >= deadline):
-                    return None
+                    raise ModelOperationDeadline('model-operation-deadline')
                 raise bridge.AdapterError('GPE Pi operation failed: ' + code)
-            if time.monotonic() >= deadline:
-                return None
+            boundary()
             try:
                 statement = tools.validate_final(terminal['final_text'])
             except (ValueError, RecursionError) as error:
                 tools._check()  # A changed host scope is not a malformed model turn.
                 raise InvalidProposal('invalid or ungrounded GPE proposal') from error
-            return None if time.monotonic() >= deadline else statement
-        except TimeoutError:
+            boundary()
+            return statement
+        except TimeoutError as error:
             if time.monotonic() >= deadline:
-                return None
+                raise ModelOperationDeadline('model-operation-deadline') from error
             raise
         finally:
             bridge._SYNTHESIS_DEADLINE.reset(token)

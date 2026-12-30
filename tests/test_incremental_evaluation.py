@@ -8,7 +8,7 @@ from binradar.general_patch import Plan
 from binradar.gpe_capture import Binding, Frame, decode_program, encode_capture, evaluate_program, plan_digest
 from binradar.gpe_evaluation import BranchLog, Evaluation, Evaluator, NATIVE_POLICY, Oracle, Outcome
 from binradar.gpe_generation import Generation
-from taosc_llm.incremental.evaluation import EpochEvaluator
+from taosc_llm.incremental.evaluation import EpochEvaluator, EvaluationStopped
 from taosc_llm.incremental.store import EvidencePool
 from taosc_llm.warm import bind_epoch
 
@@ -397,3 +397,258 @@ def test_cache_hit_does_not_reload_neutral_capture(pool, tmp_path, executions, m
         report = evaluator.evaluate(second.epoch_id, statement('true'))
         assert report['summary']['pass'] == 1
         assert evaluator.last_stats['case_cache_hits'] == 1 and len(executions) == 1
+
+
+def test_timeout_gap_advances_across_slices_and_reopen_but_independent_assessment_retries(
+        pool, tmp_path, monkeypatch, executions):
+    identities = [pool.case(admit(pool, tmp_path, i)).case.identity for i in range(4)]
+    epoch = pool.seal()
+    execute = Evaluator._execute_system
+    attempts = []
+    remaining = [0]
+
+    def one_case_boundary():
+        if remaining[0] == 0:
+            raise EvaluationStopped('slice exhausted')
+        remaining[0] -= 1
+
+    def timeout_once(engine, case, candidate):
+        attempts.append(case.identity)
+        if attempts == [identities[0]]:
+            return Evaluation('unavailable', 'executed', 'timeout', prefix_fired=True)
+        return execute(engine, case, candidate)
+
+    monkeypatch.setattr(Evaluator, '_execute_system', timeout_once)
+    for _ in range(3):
+        with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+            evaluator.assessment_id = 'one-host-admission'
+            evaluator.check_admission = one_case_boundary
+            remaining[0] = 1
+            with pytest.raises(EvaluationStopped, match='slice exhausted'):
+                evaluator.evaluate(epoch.epoch_id, statement('true'))
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.assessment_id = 'one-host-admission'
+        evaluator.check_admission = one_case_boundary
+        remaining[0] = 1
+        report = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        assert attempts == identities
+        assert [row['case_identity'] for row in report['cases']] == identities
+        assert report['summary']['unavailable'] == 1 and report['summary']['pass'] == 3
+        assert evaluator.activity(report['cases'][0]) == {'hits': None, 'fired': True, 'trapped': False}
+        remaining[0] = 4
+        retried = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        assert attempts == [*identities, identities[0]]
+        assert retried['summary']['pass'] == 4 and retried['summary']['unavailable'] == 0
+        assert evaluator.last_stats['case_cache_hits'] == 3
+
+
+def test_interrupted_assessment_cannot_relabel_saved_gaps_as_another_candidate(pool, tmp_path, monkeypatch):
+    for index in range(2):
+        admit(pool, tmp_path, index)
+    epoch = pool.seal()
+    calls = []
+
+    def timeout(engine, case, candidate):
+        calls.append(case.identity)
+        return Evaluation('unavailable', 'executed', 'timeout')
+
+    def boundary():
+        if calls:
+            raise EvaluationStopped('slice exhausted')
+
+    monkeypatch.setattr(Evaluator, '_execute_system', timeout)
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.assessment_id = 'bound-admission'
+        evaluator.check_admission = boundary
+        with pytest.raises(EvaluationStopped):
+            evaluator.evaluate(epoch.epoch_id, statement('true'))
+    with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
+        resumed.assessment_id = 'bound-admission'
+        resumed.check_admission = lambda: None
+        with pytest.raises(ValueError, match='assessment identity mismatch'):
+            resumed.evaluate(epoch.epoch_id, statement('rax >= 0'))
+        assert len(calls) == 1
+        report = resumed.evaluate(epoch.epoch_id, statement('true'))
+        assert report['summary']['unavailable'] == 2 and len(calls) == 2
+
+
+def test_case_that_raises_does_not_advance_durable_cursor(pool, tmp_path, monkeypatch, executions):
+    identities = [pool.case(admit(pool, tmp_path, i)).case.identity for i in range(3)]
+    epoch = pool.seal()
+    execute = Evaluator._execute_system
+    attempts = []
+
+    def interrupted(engine, case, candidate):
+        attempts.append(case.identity)
+        if len(attempts) == 2:
+            raise RuntimeError('synthetic interruption within a case')
+        return execute(engine, case, candidate)
+
+    monkeypatch.setattr(Evaluator, '_execute_system', interrupted)
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.assessment_id = 'interrupted-admission'
+        evaluator.check_admission = lambda: None
+        with pytest.raises(RuntimeError, match='within a case'):
+            evaluator.evaluate(epoch.epoch_id, statement('true'))
+    with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
+        resumed.assessment_id = 'interrupted-admission'
+        resumed.check_admission = lambda: None
+        report = resumed.evaluate(epoch.epoch_id, statement('true'))
+    assert attempts == [identities[0], identities[1], identities[1], identities[2]]
+    assert report['summary']['pass'] == 3
+    assert [row['case_identity'] for row in report['cases']] == identities
+
+
+def test_fast_function_replays_use_adaptive_batches_and_keep_caller_order(pool, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from test_incremental_store import finish_usable, function_entry
+    entries = [function_entry(pool, tmp_path, mutation_id=i + 1, order=i) for i in range(300)]
+    pool.admit_cases(entries)
+    for entry in entries:
+        finish_usable(pool, entry, iteration=entry['case'].mutation_id)
+    epoch = pool.seal()
+    calls = []
+    clock = [0.0]
+    cancellation = {'enabled': True, 'stopped': False}
+
+    def boundary():
+        if cancellation['stopped']:
+            raise EvaluationStopped('cancelled after terminal batch')
+
+    class Resident:
+        def inventory(self):
+            return SimpleNamespace(resident_id='resident-a', execution_sha256='c' * 64)
+
+        def evaluate(self, patches, *, mutation_ids):
+            calls.append(tuple(mutation_ids))
+            clock[0] += .001 * len(mutation_ids)
+            cancellation['stopped'] = cancellation['enabled']
+            return [{'mutation': mutation, 'source': 'executed', 'outcome': 'normal', 'capture': None}
+                    for mutation in reversed(mutation_ids)] + [{'type': 'done'}]
+
+    monkeypatch.setattr(Evaluator, '_resident', lambda *args: Resident())
+    monkeypatch.setattr('taosc_llm.incremental.evaluation.time', SimpleNamespace(monotonic=lambda: clock[0]))
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.assessment_id = 'adaptive-admission'
+        evaluator.check_admission = boundary
+        evaluator.replay_deadline = 30.0
+        with pytest.raises(EvaluationStopped, match='terminal batch'):
+            evaluator.evaluate(epoch.epoch_id, statement('true'))
+        cancellation.update(enabled=False, stopped=False)
+        report = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        assert [row['case_id'] for row in report['cases']] == [entry['case_id'] for entry in entries]
+        assert report['summary']['pass'] == len(entries)
+        assert [mutation for batch in calls for mutation in batch] == list(range(1, len(entries) + 1))
+        assert len(calls) < len(entries) // 16 and all(1 < len(batch) <= 256 for batch in calls)
+        assert evaluator.evaluate(epoch.epoch_id, statement('true'), cold=True) == report
+
+
+def test_unconfirmed_function_batch_cannot_advance_any_case(pool, tmp_path, monkeypatch):
+    from test_incremental_store import finish_usable, function_entry
+    entries = [function_entry(pool, tmp_path, mutation_id=i + 1, order=i) for i in range(3)]
+    pool.admit_cases(entries)
+    for entry in entries:
+        finish_usable(pool, entry, iteration=entry['case'].mutation_id)
+    epoch = pool.seal()
+    calls = []
+
+    def replay(engine, cases, candidate):
+        calls.append(tuple(case.identity for case in cases))
+        result = Evaluation('pass', 'executed', outcome=Outcome('resident-normal'))
+        return [result] * (1 if len(calls) == 1 else len(cases))
+
+    monkeypatch.setattr(Evaluator, 'evaluate_functions', replay)
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.assessment_id = 'terminal-confirmation'
+        evaluator.check_admission = lambda: None
+        with pytest.raises(ValueError, match='terminal-confirmed'):
+            evaluator.evaluate(epoch.epoch_id, statement('true'))
+    with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
+        resumed.assessment_id = 'terminal-confirmation'
+        resumed.check_admission = lambda: None
+        report = resumed.evaluate(epoch.epoch_id, statement('true'))
+    expected = tuple(entry['case'].identity for entry in entries)
+    assert calls == [expected, expected]
+    assert report['summary']['pass'] == 3
+    assert [row['case_id'] for row in report['cases']] == [entry['case_id'] for entry in entries]
+
+
+def test_completed_case_hits_do_not_serialize_hash_or_write_assessment_corpus(
+        pool, tmp_path, executions, monkeypatch):
+    from taosc_llm.incremental import evaluation
+    for index in range(8):
+        admit(pool, tmp_path, index)
+    first = pool.seal()
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.evaluate(first.epoch_id, statement('true'))
+        changed = pool.seal(policy={'revision': 'new-report-same-case-cache'})
+        evaluator.assessment_id = 'successful-host-admission'
+        evaluator.check_admission = lambda: None
+        evaluator.retain_assessment = True
+        sql = []
+        evaluator._cache.db.set_trace_callback(sql.append)
+        digest, encode = evaluation._digest, evaluation._json
+
+        def no_result_hash(value):
+            assert not (isinstance(value, dict) and 'verdict' in value), 'per-case assessment hash'
+            return digest(value)
+
+        def no_assessment_copy(value):
+            assert not (isinstance(value, dict) and 'identity' in value and 'result' in value)
+            return encode(value)
+
+        monkeypatch.setattr(evaluation, '_digest', no_result_hash)
+        monkeypatch.setattr(evaluation, '_json', no_assessment_copy)
+        report = evaluator.evaluate(changed.epoch_id, statement('true'))
+        evaluator._finish_progress()
+        assert report['summary']['pass'] == 8 and len(executions) == 8
+        assert evaluator.last_stats['case_cache_hits'] == 8
+        assert not any(('INSERT' in query or 'DELETE' in query) and 'assessment' in query
+                       for query in sql)
+        assert evaluator._cache.db.execute('SELECT COUNT(*) FROM assessments').fetchone() == (0,)
+        assert evaluator._cache.db.execute('SELECT COUNT(*) FROM assessment_cases').fetchone() == (0,)
+
+
+@pytest.mark.parametrize('domain', ['SYSTEM', 'FUNCTION'])
+def test_256_unavailable_cases_checkpoint_sparse_gaps_with_bounded_commits(
+        pool, tmp_path, monkeypatch, domain):
+    if domain == 'SYSTEM':
+        for index in range(256):
+            admit(pool, tmp_path, index)
+    else:
+        from test_incremental_store import finish_usable, function_entry
+        entries = [function_entry(pool, tmp_path, mutation_id=i + 1, order=i) for i in range(256)]
+        pool.admit_cases(entries)
+        for entry in entries:
+            finish_usable(pool, entry, iteration=entry['case'].mutation_id)
+    epoch = pool.seal()
+    attempts = []
+
+    def timeout(engine, case, candidate):
+        attempts.append(case.identity)
+        return Evaluation('unavailable', 'executed', 'timeout', prefix_fired=True)
+
+    def unavailable_batch(engine, cases, candidate):
+        assert len(cases) == 256
+        return [timeout(engine, case, candidate) for case in cases]
+
+    monkeypatch.setattr(Evaluator, '_execute_system', timeout)
+    monkeypatch.setattr(Evaluator, 'evaluate_functions', unavailable_batch)
+    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        evaluator.assessment_id = 'one-gap-batch'
+        evaluator.check_admission = lambda: None
+        evaluator.retain_assessment = True
+        commits = []
+        evaluator._cache.db.set_trace_callback(lambda query: commits.append(query) if query == 'COMMIT' else None)
+        report = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        assert report['summary']['unavailable'] == 256 and len(attempts) == 256
+        assert 0 < len(commits) <= 4
+        assert evaluator._cache.db.execute('SELECT COUNT(*) FROM executions').fetchone() == (0,)
+        assert evaluator._cache.db.execute('SELECT COUNT(*) FROM assessment_cases').fetchone() == (256,)
+    with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
+        resumed.assessment_id = 'one-gap-batch'
+        resumed.check_admission = lambda: None
+        completed = resumed.evaluate(epoch.epoch_id, statement('true'))
+        assert completed == report and len(attempts) == 256
+        assert all(resumed.activity(row)['fired'] for row in completed['cases'])
+        assert resumed._cache.db.execute('SELECT COUNT(*) FROM assessment_cases').fetchone() == (0,)

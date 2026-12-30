@@ -1,4 +1,4 @@
-"""Operate opt-in GPE evidence and synthesis without starting evidence producers."""
+"""Operate opt-in GPE evidence, synthesis, and concurrent subject coordination."""
 from __future__ import annotations
 
 import argparse
@@ -75,6 +75,8 @@ def _parser():
     inspect = commands.add_parser('inspect', parents=[common], help='show a saved scope or current metadata')
     inspect.add_argument('--epoch')
     commands.add_parser('verify', parents=[common], help='explicit full stored evidence audit')
+    from .coordinator import add_arguments
+    add_arguments(commands)
     return parser
 
 
@@ -206,6 +208,9 @@ def _select(args):
 
 
 def _operate(args):
+    if args.command == 'coordinate':
+        from .coordinator import run_arguments
+        return run_arguments(args)
     if args.command == 'select':
         return _select(args)
     generation = load_generation(args.generation, args.concrete_run)
@@ -251,7 +256,8 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         if result.get('interrupted'):
             raise SystemExit(130)
-        if args.command == 'verify' and not result['ok']:
+        if (args.command == 'verify' and not result['ok'] or
+                args.command == 'coordinate' and result['status'] == 'infrastructure_error'):
             raise SystemExit(1)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))

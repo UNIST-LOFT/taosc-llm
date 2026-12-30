@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import zip_longest
 from time import monotonic
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from binradar.general_patch import Plan, compile_patch
 from binradar.gpe_capture import Frame, decode_program, evaluate_program
@@ -241,9 +241,13 @@ def _atoms(plan: Plan, frames: tuple[Frame, ...]) -> Iterator[str]:
     yield from projection
 
 
+class ProposalPreparationTimeout(TimeoutError):
+    """Host-sliced proposal preparation hit its slice cutoff before completing."""
+
+
 def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
               max_atoms: int = 1024, beam_width: int = 12,
-              deadline: float | None = None) -> Iterator[str]:
+              deadline: float | Callable[[], float | None] | None = None) -> Iterator[str]:
     """Yield full statements in deterministic predicted-quality order.
 
     Retain at most 64 priority hits and ``max_atoms`` distinct leaf/quantifier
@@ -251,19 +255,33 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     keeps *all* atoms as possible components, including trap-prone ones. Nothing
     is cached across calls. The deadline is absolute monotonic time; preparation
     stops at half the remaining interval, retaining a completely predicted atom
-    while sampling so a slow fetch cannot discard all proposal work. Nothing is
-    yielded after the caller's evaluation deadline. With no deadline the work
-    bound, rather than wall-clock scheduling, determines the result.
+    while sampling so a slow fetch cannot discard all proposal work. A numeric
+    deadline also bounds emission. With no deadline the work
+    bound, rather than wall-clock scheduling, determines the result. A callable
+    deadline bounds preparation by the initial host slice. The host then owns
+    admission between yields, so expiry never discards the buffered frontier;
+    if preparation itself was truncated by a short slice, ``ProposalPreparationTimeout``
+    is raised after yielding any ready candidates so the next slice can rebuild.
     """
     if max_atoms < 1 or beam_width < 1:
         raise ValueError("max_atoms and beam_width must be positive")
+    host_sliced = callable(deadline)
+    current_deadline = deadline if host_sliced else lambda: deadline
+    initial_deadline = current_deadline()
     now = monotonic()
-    if deadline is not None and now >= deadline:
+    if initial_deadline is not None and now >= initial_deadline:
+        if host_sliced:
+            raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
-    preparation_end = None if deadline is None else now + (deadline - now) / 2
+    preparation_end = None if initial_deadline is None else now + (initial_deadline - now) / 2
+    truncated = False
 
     def expired() -> bool:
-        return preparation_end is not None and monotonic() >= preparation_end
+        nonlocal truncated
+        if preparation_end is not None and monotonic() >= preparation_end:
+            truncated = True
+            return True
+        return False
 
     retained = []
     samples = iter(samples)
@@ -298,6 +316,8 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
             seed_trap |= (branch == 2) << len(retained)
         retained.append((label, frame))
     if not retained:
+        if host_sliced and truncated:
+            raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
     frames = tuple(frame for _, frame in retained)
     atoms: list[_Candidate] = []
@@ -306,9 +326,12 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
                                 Prediction(seed_truth, seed_trap, len(frames))))
     if expired():
         # Sampling may overrun its cutoff. Do no new prediction or composition
-        # work here; the already complete seed still respects the real deadline.
-        if atoms and deadline is not None and monotonic() < deadline:
+        # work here; retain only the complete seed, subject to host admission.
+        limit = current_deadline()
+        if atoms and (host_sliced or (limit is not None and monotonic() < limit)):
             yield _statement(atoms[0].expression)
+        if host_sliced:
+            raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
     targets = sum(1 << i for i, (label, _) in enumerate(retained) if label == "target")
     normals = sum(1 << i for i, (label, _) in enumerate(retained) if label == "normal")
@@ -425,8 +448,11 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
             break
     emitted: set[bytes] = set()
     for candidate in sorted(results, key=rank):
-        if deadline is not None and monotonic() >= deadline:
+        limit = current_deadline()
+        if not host_sliced and limit is not None and monotonic() >= limit:
             return
         if candidate.descriptor not in emitted:
             emitted.add(candidate.descriptor)
             yield _statement(candidate.expression)
+    if host_sliced and truncated:
+        raise ProposalPreparationTimeout("proposal preparation deadline reached")
