@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import math
@@ -504,12 +504,108 @@ def import_functions(pool: EvidencePool, resident_run: Path, endpoint: Path, *, 
             return done.value
 
 
+class _FunctionPrefix:
+    """Seek only the unconsumed interval of one append-only native log."""
+
+    def __init__(self, path, cursor):
+        self.cursor = cursor
+        self.stream = path.open('rb')
+        self.pending = None
+        try:
+            stat = path.stat()
+            self.size = stat.st_size
+            identity = [stat.st_dev, stat.st_ino]
+            if (cursor['file_identity'] is not None and cursor['file_identity'] != identity
+                    or self.size < cursor['offset']):
+                raise ValueError('FUNCTION committed prefix identity changed or truncated')
+            header = self.stream.read(evidence.HEADER_STRUCT.size)
+            expected = (evidence.MAGIC, evidence.BINRADAR_VERSION,
+                        int(evidence.EvidenceKind.BINRADAR), 0)
+            if (len(header) != evidence.HEADER_STRUCT.size
+                    or evidence.HEADER_STRUCT.unpack(header) != expected):
+                raise ValueError('FUNCTION import requires typed current committed evidence')
+            cursor['file_identity'] = identity
+        except BaseException:
+            self.close()
+            raise
+
+    def baseline(self):
+        saved = self.cursor['baseline']
+        if saved is not None:
+            return evidence.BinradarIteration(**{**saved, 'groups': [
+                evidence.BinradarGroup(**group) for group in saved['groups']]})
+        frame = self.peek()
+        if frame is None:
+            return None
+        self.consume()
+        # Only typed oracle fields and finding-stop certification participate in
+        # subsequent joins; do not copy a historical baseline vector per tick.
+        frame = replace(frame, groups=[replace(group, branches=None) for group in frame.groups])
+        self.cursor['baseline'] = asdict(frame)
+        return frame
+
+    def peek(self, limit=None):
+        if self.pending is not None:
+            return self.pending[0]
+        offset = self.cursor['offset']
+        if self.size - offset < evidence.FRAME_HEADER_STRUCT.size:
+            return None
+        self.stream.seek(offset)
+        length, raw_type, flags = evidence.FRAME_HEADER_STRUCT.unpack(
+            self.stream.read(evidence.FRAME_HEADER_STRUCT.size))
+        if limit is not None and length >= evidence.BINRADAR_ITERATION_STRUCT.size:
+            prefix = self.stream.read(evidence.BINRADAR_ITERATION_STRUCT.size)
+            if len(prefix) != evidence.BINRADAR_ITERATION_STRUCT.size:
+                return None
+            iteration, _ = evidence.BINRADAR_ITERATION_STRUCT.unpack(prefix)
+            if iteration > limit:
+                return None  # Future retentions are outside this exact join.
+            self.stream.seek(offset + evidence.FRAME_HEADER_STRUCT.size)
+        if length > evidence.MAX_FRAME_SIZE:
+            raise evidence.EvidenceError(f'evidence frame too large: {length} bytes')
+        end = offset + evidence.FRAME_HEADER_STRUCT.size + length + evidence.FRAME_CRC_STRUCT.size
+        if end > self.size:
+            return None  # A torn tail never advances the durable offset.
+        payload = self.stream.read(length)
+        checksum = self.stream.read(evidence.FRAME_CRC_STRUCT.size)
+        if (len(payload) != length or len(checksum) != evidence.FRAME_CRC_STRUCT.size
+                or evidence.FRAME_CRC_STRUCT.unpack(checksum)[0]
+                != evidence._frame_crc(raw_type, flags, payload)):
+            raise evidence.EvidenceError('FUNCTION evidence frame checksum mismatch or truncation')
+        allowed = (evidence.BINRADAR_ITERATION_TIMEOUT_EXCLUDED |
+                   evidence.BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED)
+        if raw_type != int(evidence.RecordType.BINRADAR_ITERATION) or flags & ~allowed:
+            raise evidence.EvidenceError('unexpected BINRADAR evidence frame')
+        frame = replace(evidence._parse_binradar_iteration(payload, evidence.BINRADAR_VERSION),
+            timeout_excluded=bool(flags & evidence.BINRADAR_ITERATION_TIMEOUT_EXCLUDED),
+            external_unsupported=bool(flags & evidence.BINRADAR_ITERATION_EXTERNAL_UNSUPPORTED))
+        previous = self.cursor['previous_iteration']
+        if (previous == 0 and frame.iteration != 1
+                or previous != 0 and frame.iteration <= previous):
+            raise evidence.EvidenceError('FUNCTION committed attempt ids changed or unordered')
+        if frame.external_unsupported and (not frame.timeout_excluded or frame.iteration <= 1
+                or len(frame.groups) != 1 or frame.groups[0].members != [0]):
+            raise evidence.EvidenceError('unexpected BINRADAR external-state diagnostic frame')
+        self.pending = frame, end
+        return frame
+
+    def consume(self):
+        frame, end = self.pending
+        self.cursor.update(offset=end, previous_iteration=frame.iteration)
+        self.pending = None
+
+    def close(self):
+        self.stream.close()
+
+
 def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=None,
-                      batch_seconds=None):
+                      batch_seconds=None, live=False):
     """Yield bounded committed deltas; close to suspend without an import receipt.
 
-    A supplied READY snapshot is authoritative. The optional tick budget is
-    checked between frame/case work; standalone imports retain 128-work batches.
+    A supplied authenticated snapshot is authoritative. Live mode checkpoints
+    its exact retained prefix without a closed-run receipt or closure-file gate.
+    The optional tick budget is checked between frame/case work; both modes
+    retain 128-work batches and never yield inside a transaction.
     """
     pool.assert_valid()
     if not math.isfinite(timeout) or timeout <= 0:
@@ -526,7 +622,6 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
     check_deadline()
     timeout = float(timeout)
     resident_run, endpoint = Path(resident_run).resolve(strict=True), Path(endpoint).resolve(strict=True)
-    run = json.loads((resident_run / 'gpe-run.json').read_text())
     if ready is None:
         transport_timeout = timeout if deadline is None else min(timeout, max(.001, deadline - time.monotonic()))
         client = GPEReplayClient(endpoint, pool.generation, timeout=transport_timeout)
@@ -534,56 +629,86 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
         inventory = client.inventory()
     else:
         status, inventory = ready
-    if (run.get('schema_version') != 1
-            or any(run.get(key) != value for key, value in {
-                'generation_id': pool.generation_id, 'resident_id': inventory.resident_id,
-                'execution_sha256': inventory.execution_sha256,
-                'model_sha256': status.get('model_sha256'),
-            }.items()) or not isinstance(run.get('model_sha256'), str)
-            or not run['model_sha256']):
+    model = status.get('model_sha256')
+    expected = {'generation_id': pool.generation_id, 'resident_id': inventory.resident_id,
+                'execution_sha256': inventory.execution_sha256, 'model_sha256': model}
+    closure = resident_run / 'gpe-run.json'
+    run = json.loads(closure.read_text()) if not live or closure.exists() else None
+    if (not isinstance(model, str) or not model
+            or run is not None and (run.get('schema_version') != 1
+                or any(run.get(key) != value for key, value in expected.items()))
+            or live and (any(status.get(key) != value for key, value in expected.items())
+                or status.get('inventory_revision') != inventory.inventory_revision)):
         raise ValueError('FUNCTION run/model/resident/execution identity mismatch')
     path = resident_run / 'binradar.br'
     imported, gaps = [], []
     summary = {'imported': imported, 'gaps': gaps, 'resident_id': inventory.resident_id,
                'retained': len(inventory.retained), 'discarded_unretained': 0, 'verified': False}
-    # FINISH freezes this inventory. Only a completed join can issue a receipt;
-    # an interrupted import resumes by indexed case ID, never a pool-wide scan.
-    receipt_key = 'function_import:' + inventory.resident_id
-    if batch_seconds is None:
-        retained_identity = _identity(inventory.mutation_ids)
+    if live:
+        cursor_key = 'function_cursor:' + inventory.resident_id
+        binding = {'schema_version': 1, **expected, 'timeout': timeout,
+                   'endpoint': str(endpoint), 'path': str(path)}
+        cursor = pool.metadata(cursor_key)
+        new_cursor = cursor is None
+        if new_cursor:
+            cursor = {**binding, 'revision': 0, 'last_mutation': 1,
+                      'offset': evidence.HEADER_STRUCT.size, 'previous_iteration': 0,
+                      'baseline': None, 'file_identity': None, 'discarded_unretained': 0}
+        elif (any(cursor.get(key) != value for key, value in binding.items())
+                or cursor['revision'] > inventory.inventory_revision
+                or cursor['revision'] and inventory.mutation_ids[cursor['revision'] - 1]
+                    != cursor['last_mutation']):
+            raise ValueError('FUNCTION live prefix resident/execution/model identity changed')
+        summary.update(discarded_unretained=cursor['discarded_unretained'],
+                       inventory_revision=inventory.inventory_revision, prefix_complete=True)
+        if cursor['revision'] == inventory.inventory_revision:
+            # An empty generating inventory may precede even the native log.
+            # Pin identity anyway, including the model, before any future joins.
+            if new_cursor:
+                pool.set_metadata(cursor_key, cursor)
+            return summary
+        frames = _FunctionPrefix(path, cursor)
     else:
-        # Match canonical JSON identity without allocating/encoding the entire
-        # retained inventory in one coordinator tick, even on receipt lookup.
-        digest = hashlib.sha256(b'[')
-        tick_started = time.monotonic()
-        for index, mutation_id in enumerate(inventory.mutation_ids):
-            check_deadline()
-            if index:
-                digest.update(b',')
-            digest.update(str(mutation_id).encode('ascii'))
-            if time.monotonic() - tick_started >= batch_seconds:
-                yield 0, 0
-                tick_started = time.monotonic()
-        digest.update(b']')
-        retained_identity = digest.hexdigest()
-    receipt = {'schema_version': 1, 'execution': inventory.execution_sha256,
-               'model': run['model_sha256'], 'retained': retained_identity,
-               'timeout': timeout, 'endpoint': str(endpoint), 'path': str(path),
-               'version': _version(path)}
-    saved = pool.metadata(receipt_key)
-    if (saved is not None and all(saved.get(key) == value for key, value in receipt.items())
-            and type(saved.get('discarded_unretained')) is int):
-        summary['discarded_unretained'] = saved['discarded_unretained']
-        return summary
-    if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != evidence.BINRADAR_VERSION:
-        raise ValueError('FUNCTION import requires typed current committed evidence')
-    frames = evidence.read_binradar(path)
-    processed = set()
+        # FINISH freezes this inventory. Only a completed join can issue a receipt;
+        # an interrupted import resumes by indexed case ID, never a pool-wide scan.
+        receipt_key = 'function_import:' + inventory.resident_id
+        if batch_seconds is None:
+            retained_identity = _identity(inventory.mutation_ids)
+        else:
+            # Match canonical JSON identity without allocating/encoding the entire
+            # retained inventory in one coordinator tick, even on receipt lookup.
+            digest = hashlib.sha256(b'[')
+            tick_started = time.monotonic()
+            for index, mutation_id in enumerate(inventory.mutation_ids):
+                check_deadline()
+                if index:
+                    digest.update(b',')
+                digest.update(str(mutation_id).encode('ascii'))
+                if time.monotonic() - tick_started >= batch_seconds:
+                    yield 0, 0
+                    tick_started = time.monotonic()
+            digest.update(b']')
+            retained_identity = digest.hexdigest()
+        receipt = {'schema_version': 1, 'execution': inventory.execution_sha256,
+                   'model': model, 'retained': retained_identity,
+                   'timeout': timeout, 'endpoint': str(endpoint), 'path': str(path),
+                   'version': _version(path)}
+        saved = pool.metadata(receipt_key)
+        if (saved is not None and all(saved.get(key) == value for key, value in receipt.items())
+                and type(saved.get('discarded_unretained')) is int):
+            summary['discarded_unretained'] = saved['discarded_unretained']
+            return summary
+        if evidence.evidence_version(path, evidence.EvidenceKind.BINRADAR) != evidence.BINRADAR_VERSION:
+            raise ValueError('FUNCTION import requires typed current committed evidence')
+        frames = evidence.read_binradar(path)
+    processed = None if live else set()
     parser = sbsv.parser(ignore_unknown=False)
     parser.add_schema(feedback.FEEDBACK_SCHEMAS[5])
     parser.add_schema(feedback._MUTATION_SCHEMA)
     with closing(frames):
-        attempt1 = next(frames, None)
+        tick_started = time.monotonic() if live else None
+        baseline_work = int(live and cursor['baseline'] is None)
+        attempt1 = frames.baseline() if live else next(frames, None)
         reference = baseline.reference_from_baseline(attempt1) if attempt1 is not None else None
         if reference is None or not attempt1.timeout_excluded:
             raise ValueError('FUNCTION import requires a typed attempt-1 native fault oracle')
@@ -592,7 +717,8 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
         def admit(mutation_id, frame=None):
             check_deadline()
             case_id = f'function:{inventory.resident_id}:{mutation_id}'
-            processed.add(mutation_id)
+            if processed is not None:
+                processed.add(mutation_id)
             oracle = Oracle('resident-normal', None)
             binding = [pool.context, 'FUNCTION', inventory.resident_id,
                        inventory.execution_sha256, mutation_id, oracle.identity]
@@ -617,7 +743,7 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
             original = {'reference': original_reference, 'resident_run': str(resident_run),
                         'resident_id': inventory.resident_id,
                         'execution_sha256': inventory.execution_sha256,
-                        'model_sha256': run['model_sha256'],
+                        'model_sha256': model,
                         'attempt': mutation_id, 'committed': frame is not None,
                         'neutral_groups': [asdict(group) for group in frame.groups] if frame else None}
             pool.admit_cases([{'case_id': case_id, 'case': case, 'original': original,
@@ -671,6 +797,55 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
                          recording=result.recording if result else None, evaluated=result,
                          compressed_capture=compressed_capture)
 
+        def missing_frame(mutation_id):
+            admitted = admit(mutation_id)
+            if admitted is not None:
+                case_id, _ = admitted
+                reason = 'function-missing-committed-frame'
+                pool.finish(case_id, state='unavailable', reason=reason,
+                            neutral={'reason': reason, 'outcome': None, 'verified': False},
+                            recording=None)
+                gaps.append({'case_id': case_id, 'reason': reason})
+
+        if live:
+            end_revision = inventory.inventory_revision
+            last_mutation = inventory.mutation_ids[-1]
+            exhausted = False
+            while cursor['revision'] < end_revision:
+                check_deadline()
+                before, skipped = len(imported), len(gaps)
+                with pool._transaction():
+                    work = baseline_work
+                    while cursor['revision'] < end_revision and work < 128:
+                        check_deadline()
+                        if (work and batch_seconds is not None
+                                and time.monotonic() - tick_started >= batch_seconds):
+                            break
+                        mutation_id = inventory.mutation_ids[cursor['revision']]
+                        frame = None if exhausted else frames.peek(last_mutation)
+                        work += 1
+                        if frame is None or frame.iteration > mutation_id:
+                            exhausted = frame is None
+                            missing_frame(mutation_id)
+                        elif frame.iteration < mutation_id:
+                            # Never advance past a retained obligation until its
+                            # admission and cursor can commit in the same batch.
+                            frames.consume()
+                            if frame.iteration not in inventory.retained:
+                                summary['discarded_unretained'] += 1
+                            continue
+                        else:
+                            import_frame(frame)
+                            frames.consume()
+                        cursor.update(revision=cursor['revision'] + 1, last_mutation=mutation_id)
+                    cursor['discarded_unretained'] = summary['discarded_unretained']
+                    pool.set_metadata(cursor_key, cursor)
+                added = len(imported) - before
+                yield added, added + len(gaps) - skipped
+                baseline_work = 0
+                tick_started = time.monotonic()
+            return summary
+
         def work_items():
             for frame in frames:
                 yield frame, None
@@ -702,14 +877,7 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
                     if frame is not None:
                         import_frame(frame)
                     elif mutation_id not in processed:
-                        admitted = admit(mutation_id)
-                        if admitted is not None:
-                            case_id, _ = admitted
-                            reason = 'function-missing-committed-frame'
-                            pool.finish(case_id, state='unavailable', reason=reason,
-                                        neutral={'reason': reason, 'outcome': None, 'verified': False},
-                                        recording=None)
-                            gaps.append({'case_id': case_id, 'reason': reason})
+                        missing_frame(mutation_id)
                     if (index == 127 or batch_seconds is not None
                             and time.monotonic() - tick_started >= batch_seconds):
                         break

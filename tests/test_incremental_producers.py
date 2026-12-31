@@ -118,6 +118,154 @@ def test_commands_bind_private_outputs_and_frozen_plan(source, tmp_path):
     assert resident[resident.index('--entrypoint') + 1] == '0x1000'
 
 
+def _resolved_generation_plan(preparation, weakness=None):
+    import argparse
+    from dataclasses import fields
+    from binradar import gpe_generation as gpe
+    from binradar.general_patch import Operand
+    from binradar.gpe_site import Site
+
+    preparation.plan.parent.mkdir(exist_ok=True)
+    preparation.plan.write_text('{}')
+    command = preparation.generation_argv(**preparation.generation_inputs(weakness))
+    parser = argparse.ArgumentParser()
+    gpe.add_arguments(parser)
+    arguments, _ = parser.parse_known_args(command[3:])
+    names = {field.name for field in fields(gpe.Inputs)}
+    inputs = gpe.Inputs(**{name: value for name, value in vars(arguments).items()
+                          if name in names and value is not None})
+    # A declared, ordinary memory divisor supplies both scalar and memory
+    # capabilities without decoding or executing any subject binary.
+    site = Site(b'\x48\xf7\x39', (Operand('mem', 8),), 1, None, (), 'idiv', (8,), (1,))
+    return inputs.resolve(site, [])
+
+
+@pytest.mark.parametrize(('weakness', 'providers', 'statement'), [
+    ('CWE-805', {'heap': 'plt'}, 'if (heap_oob(mem[0])) goto error_handling;'),
+    ('CWE-416', {'lifetime': True}, 'if (freed(mem[0])) goto error_handling;'),
+    ('CWE-823', {'permissions': True}, 'if (access_denied(mem[0])) goto error_handling;'),
+    ('CWE-369', {}, 'if (op[0] == 0) goto error_handling;'),
+    ('CWE-617', {}, 'if (true) goto error_handling;'),
+    ('CWE-999', {}, 'if (op[0] == 0) goto error_handling;'),
+    ('', {}, 'if (op[0] == 0) goto error_handling;'),
+    (None, {}, 'if (op[0] == 0) goto error_handling;'),
+])
+def test_generation_inputs_enable_only_weakness_capabilities(source, tmp_path, weakness,
+                                                             providers, statement):
+    from binradar.general_patch import compile_patch
+    weakness_path = source / 'weakness'
+    if weakness is None:
+        weakness_path.unlink()
+    else:
+        weakness_path.write_text(weakness + '\n')
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    assert preparation.generation_inputs() == {'stack_size': 0, **providers}
+    plan = _resolved_generation_plan(preparation)
+    compile_patch(statement, plan)
+    for predicate, enabled, mask in (
+            ('heap_oob', 'heap' in providers, plan.heap_mask),
+            ('freed', 'lifetime' in providers, plan.freed_mask),
+            ('access_denied', 'permissions' in providers, plan.denied_mask)):
+        assert mask == int(enabled)
+        if not enabled:
+            with pytest.raises(ValueError):
+                compile_patch(f'if ({predicate}(mem[0])) goto error_handling;', plan)
+    assert not plan.projection and not plan.ranges
+
+
+@pytest.mark.parametrize(('override', 'providers'), [
+    ('CWE-805', {'heap': 'plt'}),
+    ('CWE-416', {'lifetime': True}),
+    ('CWE-823', {'permissions': True}),
+    ('CWE-369', {}),
+    ('CWE-617', {}),
+    ('CWE-999', {}),
+    ('', {}),
+])
+def test_generation_inputs_weakness_override_replaces_staged_providers(source, tmp_path,
+                                                                      override, providers):
+    (source / 'weakness').write_text('CWE-805\n')
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    assert preparation.generation_inputs(override) == {'stack_size': 0, **providers}
+    assert preparation.generation_inputs() == {'stack_size': 0, 'heap': 'plt'}
+    assert (preparation.workdir / 'weakness').read_text() == 'CWE-805\n'
+    assert (source / 'weakness').read_text() == 'CWE-805\n'
+
+
+@pytest.mark.parametrize(('contents', 'extent'), [
+    (None, 0), ('0\n', 0), ('1\n', 1), ('00032\n', 32),
+    (' 8192 \n', 8192), ('1048576\n', 1048576),
+])
+def test_generation_inputs_retain_staged_stack_extent(source, tmp_path, contents, extent):
+    from binradar.general_patch import compile_patch
+    if contents is not None:
+        (source / 'stack-size').write_text(contents)
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    plan = _resolved_generation_plan(preparation)
+    assert plan.stack_size == extent
+    if extent:
+        compile_patch(f'if (stack({extent - 1}, 1) == 0) goto error_handling;', plan)
+    with pytest.raises(ValueError):
+        compile_patch(f'if (stack({extent}, 1) == 0) goto error_handling;', plan)
+    if contents is None:
+        assert not (preparation.workdir / 'stack-size').exists()
+        assert not (source / 'stack-size').exists()
+    else:
+        assert (preparation.workdir / 'stack-size').read_text() == contents
+        assert (source / 'stack-size').read_text() == contents
+
+
+@pytest.mark.parametrize('contents', [
+    '', ' \n', '-1\n', '1048577\n', '0x20\n', '1.5\n', '1_024\n',
+    '+1\n', '00000000\n', '\u0663\u0662\n', '32\n64\n',
+])
+def test_generation_inputs_reject_invalid_staged_stack_extent(source, tmp_path, contents):
+    (source / 'stack-size').write_text(contents)
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    with pytest.raises(ValueError, match='stack-size must be decimal 0..1048576'):
+        preparation.generation_inputs()
+    assert (source / 'stack-size').read_text() == contents
+    assert (preparation.workdir / 'stack-size').read_text() == contents
+
+
+def test_generation_inputs_resume_uses_frozen_metadata_not_live_init(source, tmp_path):
+    (source / 'weakness').write_text('CWE-805\n')
+    (source / 'stack-size').write_text('8192\n')
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    (source / 'weakness').write_text('CWE-416\n')
+    (source / 'stack-size').write_text('16\n')
+    resumed = Preparation(source, tmp_path / 'subject')
+    resumed.stage_source()
+    assert resumed.generation_inputs() == {'stack_size': 8192, 'heap': 'plt'}
+    assert resumed.generation_inputs('CWE-823') == {'stack_size': 8192, 'permissions': True}
+    assert (source / 'weakness').read_text() == 'CWE-416\n'
+    assert (source / 'stack-size').read_text() == '16\n'
+
+
+@pytest.mark.parametrize('options', [
+    {'stack_size': 32, 'heap': 'ring', 'projection': True, 'permissions': True},
+    {'heap': 'plt', 'lifetime': True, 'quarantine_bytes': 64},
+    {'registers_only': True},
+])
+def test_generation_argv_keeps_explicit_providers(source, tmp_path, options):
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    preparation.plan.parent.mkdir()
+    preparation.plan.write_text('{}')
+    command = preparation.generation_argv(**options)
+    for name, value in options.items():
+        flag = '--' + name.replace('_', '-')
+        assert flag in command
+        if value is not True:
+            assert command[command.index(flag) + 1] == str(value)
+    assert command[command.index('--stack-size') + 1] == str(options.get('stack_size', 0))
+
+
 @pytest.mark.parametrize('contents', [None, '', ' \n'])
 def test_plan_defers_missing_fault_file_to_committed_representative(source, tmp_path, contents):
     path = source / 'trace/crash.address'

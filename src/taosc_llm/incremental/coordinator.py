@@ -126,6 +126,7 @@ class Coordinator:
         self.collection_cutoff = False
         self.collection_frozen = False
         self.imported = False
+        self.function_prefix_complete = False
         self.pinned_resident = None
         self.function_batches = None
         self.function_import_failed = False
@@ -341,6 +342,8 @@ class Coordinator:
                     self.gaps['plan'] = 'stage-deadline'
                     return False
                 self._stage_output('plan')
+                # The planner starts at concrete elapsed=300s independently of
+                # this ceiling. Keep waiting for a late prerequisite target.
                 if not self._stage('plan', self.preparation.plan_argv(
                         self.planner_timeout, subject_timeout=remaining, max_wait=remaining), remaining):
                     return False
@@ -351,7 +354,8 @@ class Coordinator:
                 return False
             self._stage_output('build')
             if not self._stage('build', self.preparation.generation_argv(
-                    destination=self.destination, observation_plan=plan),
+                    destination=self.destination, observation_plan=plan,
+                    **self.preparation.generation_inputs(self.search.get('weakness'))),
                     min(self.planner_timeout, .25 * remaining)):
                 return False
             self.generation_path = self.preparation.generation
@@ -475,9 +479,9 @@ class Coordinator:
         if self.system_only or self.imported or self.collection_frozen or self.function_import_failed:
             return
         owned = 'resident' in self.processes
-        if (not owned and self.pinned_resident is None
-                and (self.collection_cutoff or self.journal.remaining('collect') <= 0)):
-            self.gaps['resident'] = 'resident-not-ready-at-collection-cutoff'
+        borrowed_cutoff = not owned and (self.collection_cutoff or self.journal.remaining('collect') <= 0)
+        if borrowed_cutoff and self.pinned_resident is None:
+            self.gaps['resident'] = 'resident-unavailable-at-collection-cutoff'
             return
         deadline = self._drain_deadline()
         if time.monotonic() >= deadline:
@@ -486,53 +490,87 @@ class Coordinator:
         endpoint = self.resident_run / 'replay.sock'
         try:
             if self.function_batches is None:
-                if self.pinned_resident is None:
+                terminal = (self.pinned_resident is not None and
+                            self.pinned_resident['state'] in ('ready', 'evaluating'))
+                if (self.pinned_resident is None or self.function_prefix_complete
+                        and not terminal and not borrowed_cutoff):
                     now = time.monotonic()
                     if now < self.next_resident_poll:
                         return
                     self.next_resident_poll = now + 1.
                     if not endpoint.exists():
                         if owned and self.processes['resident'].poll() is not None:
-                            self.gaps['resident'] = 'resident-exited-before-ready'
+                            self.gaps['resident'] = 'resident-exited-before-closure'
                         return
                     timeout = min(1, self.limits.drain, max(.001, deadline - time.monotonic()))
-                    if self.resident_client is None:
+                    new_client = self.resident_client is None
+                    if new_client:
                         self.resident_client = GPEReplayClient(endpoint, self.generation, timeout=timeout)
                     self.resident_client.timeout = timeout
-                    status = self.resident_client.status(ready_only=True)
+                    status = self.resident_client.status(compact=True)
                     previous = self.journal.get('resident_identity')
                     if previous is not None and previous != status['resident_id']:
                         raise ValueError('resident snapshot changed on resume')
                     if previous is None:
                         self.journal.set('resident_identity', status['resident_id'])
-                    self.resident_status = status
-                    if status['state'] != 'ready':
-                        return
-                    # A request started before cutoff may finish afterward. A
-                    # borrowed parent keeps generating, so only a pre-cutoff
-                    # READY acknowledgement can authorize its fixed inventory.
+                    # A borrowed parent's later reply cannot enlarge the cutoff
+                    # population, even if its request began before the deadline.
                     if not owned and self.journal.remaining('collect') <= 0:
-                        self.gaps['resident'] = 'resident-not-ready-at-collection-cutoff'
+                        borrowed_cutoff = True
+                        if self.pinned_resident is None:
+                            self.gaps['resident'] = 'resident-unavailable-at-collection-cutoff'
+                            return
+                    elif status['state'] in ('ready', 'evaluating') or status.get('replay_available'):
+                        inventory = self.resident_client.inventory()
+                        previous = self.pinned_resident
+                        if previous is not None and (
+                                previous['execution_sha256'] != inventory.execution_sha256
+                                or previous['model_sha256'] != status.get('model_sha256')
+                                or new_client and tuple(previous['mutation_ids']) !=
+                                   inventory.mutation_ids[:len(previous['mutation_ids'])]):
+                            raise ValueError('resident execution/model/prefix changed on resume')
+                        changed = (previous is None or len(previous['mutation_ids']) != inventory.inventory_revision
+                                   or previous['state'] != status['state'])
+                        if changed:
+                            self.pinned_resident = {**status, 'mutation_ids': list(inventory.mutation_ids)}
+                            self.function_prefix_complete = False
+                            self.journal.checkpoint({'resident_inventory': self.pinned_resident,
+                                'function_prefix_import': None}, event='function-prefix-pinned')
+                        self.resident_status = self.pinned_resident
+                    else:
+                        self.resident_status = status
                         return
-                    self.pinned_resident = status
-                    self.journal.set('resident_inventory', status)
+                if self.function_prefix_complete:
+                    if borrowed_cutoff or self.pinned_resident['state'] in ('ready', 'evaluating'):
+                        self.imported = True
+                        self.gaps.pop('resident', None)
+                        self.journal.checkpoint({'function_import': self.journal.get('function_prefix_import')},
+                                                event='function-evidence-admitted')
+                    return
                 status = self.pinned_resident
                 ids = tuple(status['mutation_ids'])
                 inventory = ResidentInventory(status['resident_id'], status['execution_sha256'], ids, frozenset(ids))
                 self.function_batches = _function_batches(self.pool, self.resident_run, endpoint,
-                    timeout=self.case_timeout, deadline=deadline, ready=(status, inventory),
+                    timeout=self.case_timeout, deadline=deadline, ready=(status, inventory), live=True,
                     batch_seconds=min(.02, self.poll_interval))
             next(self.function_batches)
         except StopIteration as done:
             self.function_batches = None
-            self.imported = True
+            self.function_prefix_complete = True
+            self.imported = (self.pinned_resident['state'] in ('ready', 'evaluating') or
+                             not owned and (self.collection_cutoff or self.journal.remaining('collect') <= 0))
             self.gaps.pop('resident', None)
-            self.journal.checkpoint({'function_import': done.value}, event='function-evidence-admitted')
+            changes = {'function_prefix_import': done.value}
+            if self.imported:
+                changes['function_import'] = done.value
+            self.journal.checkpoint(changes, event='function-evidence-admitted' if self.imported
+                                    else 'function-prefix-admitted')
         except (OSError, ValueError, RuntimeError) as error:
-            if self.function_batches is not None:
+            joining = self.function_batches is not None
+            if joining:
                 self.function_batches.close()
                 self.function_batches = None
-            self.function_import_failed = self.pinned_resident is not None
+            self.function_import_failed = joining or not isinstance(error, OSError)
             self.gaps['resident'] = 'function-evidence-unavailable: ' + str(error)
 
     def _seal(self, counts, *, final=False):
@@ -647,7 +685,8 @@ class Coordinator:
                 if state.get('last_evaluation') and self.journal.get('first_evaluation') is None:
                     self.journal.set('first_evaluation', {'elapsed': self.journal.elapsed(),
                         'concrete_running': self._concrete_running(),
-                        'resident_ready': self.imported, **state['last_evaluation']})
+                        'resident_ready': (self.pinned_resident is not None and
+                            self.pinned_resident['state'] in ('ready', 'evaluating')), **state['last_evaluation']})
         if self.request is None:
             return
         response = self.control / 'response.json'
@@ -719,11 +758,11 @@ class Coordinator:
             self.journal.checkpoint(changes, event='collection-cutoff')
             if changes.get('concrete_stop_requested'):
                 concrete.send_signal(signal.SIGINT)
-            # Borrowed producers are never signalled; freeze their consumed prefix
-            # and only retain a resident READY inventory admitted before cutoff.
+            # Borrowed producers are never signalled; freeze the last committed
+            # concrete and resident prefixes acknowledged before cutoff.
             self.external_cutoff = not self._owns('concrete')
             if not self.system_only and 'resident' not in self.processes and self.pinned_resident is None:
-                self.gaps['resident'] = 'resident-not-ready-at-collection-cutoff'
+                self.gaps['resident'] = 'resident-unavailable-at-collection-cutoff'
         resident = self.processes.get('resident')
         if (resident is not None and resident.poll() is None and not self.imported
                 and not self.journal.get('resident_stop_accepted', False)):
@@ -798,9 +837,10 @@ class Coordinator:
             self._resident()
             if not self.imported:
                 self.gaps.setdefault('resident', 'function-import-incomplete-at-cutoff'
-                                    if self.pinned_resident is not None else 'resident-not-ready-at-collection-cutoff')
-                if self.pinned_resident is None and not self._stop_process('resident'):
-                    self.gaps.setdefault('resident', 'producer-cleanup-incomplete')
+                                    if self.pinned_resident is not None else 'resident-unavailable-at-collection-cutoff')
+                if (self.pinned_resident is None or self.pinned_resident['state'] not in ('ready', 'evaluating')):
+                    if not self._stop_process('resident'):
+                        self.gaps.setdefault('resident', 'producer-cleanup-incomplete')
         if self.function_batches is not None:
             self.function_batches.close()
             self.function_batches = None
@@ -950,6 +990,7 @@ class Coordinator:
                     if self.pinned_resident is not None:
                         self.resident_status = self.pinned_resident
                     self.imported = self.journal.get('function_import') is not None
+                    self.function_prefix_complete = self.journal.get('function_prefix_import') is not None
                     summary = self.warm.summary()
                     if self.collection_frozen:
                         self._record_concrete_gap(summary)

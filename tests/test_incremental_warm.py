@@ -568,13 +568,14 @@ def resident(world, monkeypatch):
         def __init__(self, endpoint, generation, *, timeout):
             self.cached = None
 
-        def status(self):
+        def status(self, *, ready_only=False, compact=False):
             state['status_calls'] += 1
             self.cached = ResidentInventory(state['resident_id'], state['execution_sha256'],
                                             tuple(state['ids']), frozenset(state['ids']))
             return {**metadata, 'resident_id': state['resident_id'],
                     'execution_sha256': state['execution_sha256'],
-                    'model_sha256': state['model_sha256'], 'state': 'ready'}
+                    'model_sha256': state['model_sha256'], 'state': 'ready',
+                    'inventory_revision': len(state['ids']), 'retained_mutations': len(state['ids'])}
 
         def inventory(self):
             assert self.cached is not None
@@ -1231,3 +1232,324 @@ def test_function_import_preserves_compressed_capture_and_decompresses_once(worl
     assert restored.capture == decompress(physical)
     assert restored.branch_log.branches == (0,) * 128
     assert replace(restored).fingerprint == restored.fingerprint
+
+
+def _live_batches(pool, resident, ids, *, status=None, **kwargs):
+    from taosc_llm.incremental.warm import _function_batches
+
+    ids = tuple(ids)
+    inventory = ResidentInventory('parent-a', 'b' * 64, ids, frozenset(ids))
+    pinned = {**resident.metadata, 'state': 'generating', 'replay_available': True,
+              'mutation_ids': list(ids), 'inventory_revision': len(ids)}
+    if status is not None:
+        pinned.update(status)
+    return _function_batches(pool, resident.root, resident.endpoint,
+        timeout=120, deadline=None, ready=(pinned, inventory), live=True, **kwargs)
+
+
+def _completed_function_prefix(batches):
+    while True:
+        try:
+            next(batches)
+        except StopIteration as done:
+            return done.value
+
+
+def _append_function_commits(path, ids):
+    with path.open('ab') as stream:
+        for index in ids:
+            wire._write_frame(stream, wire.RecordType.BINRADAR_ITERATION,
+                struct.pack('<II', index, 1) + _group(),
+                wire.BINRADAR_ITERATION_TIMEOUT_EXCLUDED)
+
+
+def test_live_function_generating_without_closure_imports_exact_native_pair(world, resident):
+    (resident.root / 'gpe-run.json').unlink()
+    report = _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert report['imported'] == ['function:parent-a:2']
+    assert report['gaps'] == []
+    assert report['prefix_complete'] and report['inventory_revision'] == 1
+    entry = world.pool.case('function:parent-a:2')
+    assert entry.original['model_sha256'] == 'c' * 64
+    assert world.pool.load_recording(entry.evidence_id).actual.iteration == 2
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == 1
+    assert world.pool.metadata('function_import:parent-a') is None
+    assert resident.state['status_calls'] == 0
+
+
+def test_live_function_zero_revision_needs_neither_closure_nor_log(world, resident, monkeypatch):
+    (resident.root / 'gpe-run.json').unlink()
+    (resident.root / 'binradar.br').unlink()
+    report = _completed_function_prefix(_live_batches(world.pool, resident, ()))
+    assert report['retained'] == report['inventory_revision'] == 0
+    assert report['imported'] == report['gaps'] == []
+    assert report['prefix_complete']
+    assert world.pool.counts()['obligations'] == 0
+    cursor = world.pool.metadata('function_cursor:parent-a')
+    assert cursor['revision'] == 0 and cursor['baseline'] is None
+    monkeypatch.setattr(world.pool, 'set_metadata',
+                        lambda *args: pytest.fail('idle empty prefix rewrote its cursor'))
+    assert _completed_function_prefix(_live_batches(world.pool, resident, ())) == report
+
+
+def test_live_function_growth_seeks_new_sparse_interval_after_pool_resume(world, resident, monkeypatch):
+    (resident.root / 'gpe-run.json').unlink()
+    parsed = []
+    parse = wire._parse_binradar_iteration
+
+    def counted(payload, version):
+        frame = parse(payload, version)
+        parsed.append(frame.iteration)
+        return frame
+
+    monkeypatch.setattr(wire, '_parse_binradar_iteration', counted)
+    first = _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert first['imported'] == ['function:parent-a:2'] and parsed == [1, 2]
+    saved = world.pool.case('function:parent-a:2').evidence_id
+    _append_function_commits(resident.root / 'binradar.br', (3, 5, 8))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 8)
+    world.pool.close()
+    with EvidencePool(world.root / 'pool', world.generation) as resumed:
+        second = _completed_function_prefix(_live_batches(resumed, resident, (2, 8)))
+        assert second['imported'] == ['function:parent-a:8']
+        assert second['discarded_unretained'] == 2 and second['gaps'] == []
+        assert parsed == [1, 2, 3, 5, 8]
+        assert resumed.case('function:parent-a:2').evidence_id == saved
+        assert resumed._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 2
+        monkeypatch.setattr(wire, '_parse_binradar_iteration',
+                            lambda *args: pytest.fail('unchanged prefix reread historical frames'))
+        again = _completed_function_prefix(_live_batches(resumed, resident, (2, 8)))
+        assert again['imported'] == again['gaps'] == []
+        assert again['discarded_unretained'] == 2
+
+
+def test_live_function_frozen_prefix_excludes_later_retention_and_preserves_its_frame(world, resident):
+    _append_function_commits(resident.root / 'binradar.br', (4,))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 4)
+    batches = _live_batches(world.pool, resident, (2,))
+    assert next(batches) == (1, 1)
+    # Both inventory and file can grow while this exact prefix is suspended.
+    resident.state['ids'] = (2, 4, 7)
+    _append_function_commits(resident.root / 'binradar.br', (7,))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 7)
+    report = _completed_function_prefix(batches)
+    assert report['retained'] == 1 and report['imported'] == ['function:parent-a:2']
+    assert world.pool._case_status('function:parent-a:4') is None
+    assert world.pool._case_status('function:parent-a:7') is None
+    assert world.pool.metadata('function_cursor:parent-a')['previous_iteration'] == 2
+    grown = _completed_function_prefix(_live_batches(world.pool, resident, (2, 4, 7)))
+    assert grown['imported'] == ['function:parent-a:4', 'function:parent-a:7']
+    assert grown['discarded_unretained'] == 0
+
+
+def test_live_function_unretained_torn_tail_and_orphan_pairs_never_create_cases(world, resident):
+    path = resident.root / 'binradar.br'
+    _commits(path, (2, 4), torn=4)
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 4)
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 9)
+    first = _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    cursor = world.pool.metadata('function_cursor:parent-a')
+    assert first['imported'] == ['function:parent-a:2']
+    assert world.pool._case_status('function:parent-a:4') is None
+    second = _completed_function_prefix(_live_batches(world.pool, resident, (2, 4)))
+    assert second['imported'] == []
+    assert second['gaps'] == [{'case_id': 'function:parent-a:4',
+                               'reason': 'function-missing-committed-frame'}]
+    assert world.pool.metadata('function_cursor:parent-a')['offset'] == cursor['offset']
+    assert world.pool._case_status('function:parent-a:9') is None
+    # Completing the old torn tail must not retry a completed gap or count it
+    # as unretained when a genuinely new retained obligation arrives.
+    with path.open('r+b') as stream:
+        stream.truncate(cursor['offset'])
+    _append_function_commits(path, (4, 6))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 6)
+    third = _completed_function_prefix(_live_batches(world.pool, resident, (2, 4, 6)))
+    assert third['imported'] == ['function:parent-a:6']
+    assert third['discarded_unretained'] == 0
+    assert world.pool.case('function:parent-a:4').state == 'unavailable'
+    assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 3
+
+
+def test_live_function_missing_sidecar_is_a_case_gap_without_blocking_next_retention(world, resident):
+    _append_function_commits(resident.root / 'binradar.br', (5,))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 5)
+    resident.paths[1].unlink()
+    report = _completed_function_prefix(_live_batches(world.pool, resident, (2, 5)))
+    assert report['imported'] == ['function:parent-a:5']
+    assert report['gaps'] == [{'case_id': 'function:parent-a:2', 'reason': 'missing-function-sidecar'}]
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == 2
+
+
+@pytest.mark.parametrize('field', ['resident_id', 'execution_sha256', 'model_sha256'])
+def test_live_function_status_and_closure_must_identify_same_parent(world, resident, field):
+    with pytest.raises(ValueError, match='identity mismatch'):
+        _completed_function_prefix(_live_batches(world.pool, resident, (2,),
+            status={field: 'another-parent-or-model'}))
+    assert world.pool.counts()['obligations'] == 0
+    assert world.pool.metadata('function_cursor:parent-a') is None
+
+
+def test_live_function_model_and_inventory_prefix_cannot_change_after_admission(world, resident):
+    (resident.root / 'gpe-run.json').unlink()
+    _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    with pytest.raises(ValueError, match='identity changed'):
+        _completed_function_prefix(_live_batches(world.pool, resident, (2,),
+            status={'model_sha256': 'd' * 64}))
+    with pytest.raises(ValueError, match='identity changed'):
+        _completed_function_prefix(_live_batches(world.pool, resident, (3, 4)))
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == 1
+    assert world.pool.counts()['obligations'] == 1
+
+
+@pytest.mark.parametrize('missing', ['fault', 'timeout-certification'])
+def test_live_function_requires_typed_native_baseline_without_closure(world, resident, missing):
+    (resident.root / 'gpe-run.json').unlink()
+    _commits(resident.root / 'binradar.br', baseline_normal=missing == 'fault',
+             baseline_certified=missing != 'timeout-certification')
+    with pytest.raises(ValueError, match='typed attempt-1 native fault oracle'):
+        _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert world.pool.counts()['obligations'] == 0
+    assert world.pool.metadata('function_cursor:parent-a') is None
+
+
+def test_live_function_ticks_bound_unretained_frames_and_resume_without_history(world, resident, monkeypatch):
+    _commits(resident.root / 'binradar.br', tuple(range(2, 302)))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 301)
+    parsed = []
+    parse = wire._parse_binradar_iteration
+
+    def counted(payload, version):
+        frame = parse(payload, version)
+        parsed.append(frame.iteration)
+        return frame
+
+    monkeypatch.setattr(wire, '_parse_binradar_iteration', counted)
+    batches = _live_batches(world.pool, resident, (301,), batch_seconds=10)
+    assert next(batches) == (0, 0)
+    assert parsed == list(range(1, 129))
+    assert not world.pool._connection.in_transaction
+    assert world.pool.counts()['obligations'] == 0
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == 0
+    batches.close()
+    parsed.clear()
+    report = _completed_function_prefix(_live_batches(world.pool, resident, (301,)))
+    assert parsed == list(range(129, 302))
+    assert report['imported'] == ['function:parent-a:301']
+    assert report['discarded_unretained'] == 299
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == 1
+
+
+def test_live_function_elapsed_tick_suspends_with_atomic_cursor_and_no_duplicate(world, resident, monkeypatch):
+    from taosc_llm.incremental import warm
+
+    ids = tuple(range(2, 9))
+    _commits(resident.root / 'binradar.br', ids)
+    clock = SimpleNamespace(now=0.)
+    finish = world.pool._finish
+
+    def timed_finish(case_id, **kwargs):
+        result = finish(case_id, **kwargs)
+        clock.now += .011
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(warm, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+        patch.setattr(world.pool, '_finish', timed_finish)
+        batches = _live_batches(world.pool, resident, ids, batch_seconds=.02)
+        assert next(batches) == (1, 2)
+        assert not world.pool._connection.in_transaction
+        assert world.pool.metadata('function_cursor:parent-a')['revision'] == 2
+        assert world.pool.counts()['completed'] == 2
+        saved = world.pool.case('function:parent-a:2').evidence_id
+        batches.close()
+    report = _completed_function_prefix(_live_batches(world.pool, resident, ids))
+    assert report['imported'] == []
+    assert [row['case_id'] for row in report['gaps']] == [f'function:parent-a:{i}' for i in range(4, 9)]
+    assert world.pool.case('function:parent-a:2').evidence_id == saved
+    assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == len(ids)
+
+
+def test_live_function_failed_batch_rolls_back_cursor_and_only_uncommitted_cases(world, resident, monkeypatch):
+    import sqlite3
+
+    ids = tuple(range(2, 132))
+    _commits(resident.root / 'binradar.br', ids)
+    finish = world.pool._finish
+
+    def fail(case_id, **kwargs):
+        result = finish(case_id, **kwargs)
+        if case_id == 'function:parent-a:131':
+            raise sqlite3.OperationalError('controlled live batch failure')
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.pool, '_finish', fail)
+        with pytest.raises(sqlite3.OperationalError, match='controlled live batch failure'):
+            _completed_function_prefix(_live_batches(world.pool, resident, ids))
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == 127
+    assert world.pool._case_status('function:parent-a:128')[1] == 'unavailable'
+    assert world.pool._case_status('function:parent-a:129') is None
+    report = _completed_function_prefix(_live_batches(world.pool, resident, ids))
+    assert [row['case_id'] for row in report['gaps']] == [f'function:parent-a:{i}' for i in (129, 130, 131)]
+    assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == len(ids)
+    assert world.pool.metadata('function_cursor:parent-a')['revision'] == len(ids)
+
+
+def test_live_function_cursor_commit_failure_cannot_leave_orphan_admission(world, resident, monkeypatch):
+    import sqlite3
+
+    write = world.pool._write_metadata
+
+    def fail(values):
+        write(values)
+        if any(name.startswith('function_cursor:') for name, _ in values):
+            raise sqlite3.OperationalError('controlled cursor commit failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(world.pool, '_write_metadata', fail)
+        with pytest.raises(sqlite3.OperationalError, match='controlled cursor commit failure'):
+            _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert world.pool.metadata('function_cursor:parent-a') is None
+    assert world.pool._case_status('function:parent-a:2') is None
+    assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 0
+    report = _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert report['imported'] == ['function:parent-a:2']
+    assert world.pool._connection.execute('SELECT COUNT(*) FROM observations').fetchone()[0] == 1
+
+
+def test_live_function_missing_prefix_commit_does_not_consume_future_retention(world, resident, monkeypatch):
+    path = resident.root / 'binradar.br'
+    _append_function_commits(path, (7,))
+    _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 7)
+    parsed = []
+    parse = wire._parse_binradar_iteration
+
+    def counted(payload, version):
+        frame = parse(payload, version)
+        parsed.append(frame.iteration)
+        return frame
+
+    monkeypatch.setattr(wire, '_parse_binradar_iteration', counted)
+    report = _completed_function_prefix(_live_batches(world.pool, resident, (2, 6)))
+    assert report['imported'] == ['function:parent-a:2']
+    assert report['gaps'] == [{'case_id': 'function:parent-a:6',
+                              'reason': 'function-missing-committed-frame'}]
+    assert parsed == [1, 2]  # Attempt 7 is outside the frozen prefix, not work.
+    assert world.pool.metadata('function_cursor:parent-a')['previous_iteration'] == 2
+    later = _completed_function_prefix(_live_batches(world.pool, resident, (2, 6, 7)))
+    assert later['imported'] == ['function:parent-a:7']
+    assert parsed == [1, 2, 7]
+    assert later['discarded_unretained'] == 0
+
+
+def test_live_function_complete_corrupt_commit_cannot_admit_or_advance_cursor(world, resident):
+    path = resident.root / 'binradar.br'
+    raw = path.read_bytes()
+    path.write_bytes(raw[:-1] + bytes((raw[-1] ^ 1,)))
+    with pytest.raises(wire.EvidenceError, match='checksum'):
+        _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert world.pool.metadata('function_cursor:parent-a') is None
+    assert world.pool._case_status('function:parent-a:2') is None
+    path.write_bytes(raw)
+    report = _completed_function_prefix(_live_batches(world.pool, resident, (2,)))
+    assert report['imported'] == ['function:parent-a:2']

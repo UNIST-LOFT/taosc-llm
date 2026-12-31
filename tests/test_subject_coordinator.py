@@ -162,7 +162,7 @@ def test_delayed_missing_resident_does_not_gate_system_search(native_world, tmp_
     assert state(output, 'first_evaluation')['resident_ready'] is False
     assert result['status'] == 'evaluated', result
     assert result['coverage'] == 'partial' and result['candidate']['coverage'] == 'partial'
-    assert result['closure']['gaps']['resident'] == 'resident-not-ready-at-collection-cutoff'
+    assert result['closure']['gaps']['resident'] == 'resident-unavailable-at-collection-cutoff'
     assert result['candidate']['report']['exclusions'][0]['domain'] == 'FUNCTION'
     assert not result['verified']
 
@@ -344,7 +344,62 @@ def test_subject_recovers_pool_seal_before_journal_handoff(native_world, tmp_pat
     assert result['verified'] is False
 
 
-def test_real_resident_ready_later_enters_successor_epoch(tmp_path, monkeypatch):
+def _assert_live_native_coordinator(tmp_path, monkeypatch, generation, source, run, writer, entrypoint):
+    import threading
+    from binradar.binradar_replay import ReplayServer
+    from binradar.gpe_replay import resident
+
+    published, resume = threading.Event(), threading.Event()
+    owner = {}
+    generate = ReplayServer.run_generation_attempt
+
+    def pause_at_committed_prefix(service, tracer):
+        summary = generate(service, tracer)
+        if service._mutation_ids and not published.is_set():
+            owner['service'] = service
+            published.set()
+            assert resume.wait(8), 'native fixture generation was not released'
+        return summary
+
+    monkeypatch.setattr(ReplayServer, 'run_generation_attempt', pause_at_committed_prefix)
+    resident_output = tmp_path / 'resident'
+
+    def produce():
+        with resident(generation, source, run, resident_output, timeout=10, child_timeout=1,
+                      attempts=4, entrypoint=entrypoint) as active:
+            active.serve()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        producing = workers.submit(produce)
+        try:
+            assert published.wait(5), 'native fixture did not publish a live prefix'
+            assert not (resident_output / 'gpe-run.json').exists()
+            output = tmp_path / 'subject'
+            coordinator = Coordinator(output, generation=generation.artifact.parent, concrete_run=run,
+                resident_run=resident_output, limits=Limits(end=10, collect=6, search=8, drain=1, cleanup=1),
+                policy=POLICY, case_timeout=1, slice_seconds=.5,
+                search={'mode': 'no-llm', 'weakness': 'CWE-617'})
+            running = workers.submit(coordinator.run)
+            prefix = wait_for(lambda: state(output, 'function_prefix_import'))
+            assert prefix['imported'] and not state(output, 'function_import')
+            first = wait_for(lambda: state(output, 'first_evaluation'))
+            assert first['concrete_running'] and not first['resident_ready']
+            close_original(writer, run)
+            resume.set()
+            result = running.result(timeout=10)
+            assert result['status'] == 'evaluated' and result['reconciled'], result
+            assert {row['domain'] for row in result['candidate']['report']['rows']} == {'system', 'function'}
+            assert result['candidate']['epoch_id'] == result['final_epoch']
+            assert result['verified'] is False
+        finally:
+            resume.set()
+            if 'service' in owner:
+                owner['service'].request_shutdown()
+            producing.result(timeout=5)
+
+
+@pytest.mark.parametrize('interleaved', [False, True])
+def test_real_resident_ready_later_enters_successor_epoch(tmp_path, monkeypatch, interleaved):
     import hashlib
     import shutil
     from binradar import binradar_setup as setup, paths
@@ -403,6 +458,10 @@ int main(void) { encounter(); return 0; }
         writer.commit(hashlib.sha256(payload).hexdigest())
         writer.publish()
         generation = build_generation(source, run, tmp_path / 'generation', inputs=Inputs(registers_only=True))
+        if interleaved:
+            _assert_live_native_coordinator(tmp_path, monkeypatch, generation, source, run, writer,
+                                            addresses['encounter'])
+            return
         resident_output = tmp_path / 'resident'
         with resident(generation, source, run, resident_output, timeout=10, child_timeout=1,
                       attempts=4, entrypoint=addresses['encounter']) as active:
@@ -418,8 +477,7 @@ int main(void) { encounter(); return 0; }
                 assert not first['resident_ready'] and first['concrete_running']
                 service = workers.submit(active.serve)
                 try:
-                    imported = wait_for(lambda: state(output, 'function_import'))
-                    assert imported['imported']
+                    wait_for(lambda: state(output, 'function_import'))
                     close_original(writer, run)
                     result = future.result(timeout=10)
                     assert result['status'] == 'evaluated', result

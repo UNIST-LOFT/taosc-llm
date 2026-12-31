@@ -357,7 +357,7 @@ class Preparation:
             with tempfile.TemporaryDirectory(prefix='.prepare-', dir=self.output) as temporary:
                 private = Path(temporary) / 'workdir'
                 private.mkdir(mode=0o700)
-                for name in ('args', 'poc', 'weakness', 'patch-format', 'patch-location',
+                for name in ('args', 'poc', 'weakness', 'stack-size', 'patch-format', 'patch-location',
                              'destinations', 'generate-concrete.env', f'{binary}.orig'):
                     path = self.source / name
                     if path.is_file():
@@ -409,6 +409,29 @@ class Preparation:
         if subject_timeout is not None:
             argv += ['--subject-timeout', str(_positive(subject_timeout, 'subject timeout'))]
         return argv
+
+    def generation_inputs(self, weakness: str | None = None) -> dict:
+        """Resolve providers and stack bytes from the frozen private init inputs."""
+        stack_path = self.workdir / 'stack-size'
+        stack = stack_path.read_text().strip() if stack_path.exists() else '0'
+        # The upstream init adapter emits a decimal byte count, not a base-0
+        # address. Keep its format and the native plan's one-MiB bound.
+        if (not 1 <= len(stack) <= 7 or not stack.isascii() or not stack.isdecimal()
+                or int(stack) > 1048576):
+            raise ValueError('stack-size must be decimal 0..1048576')
+        inputs = {'stack_size': int(stack)}
+        if weakness is None:
+            path = self.workdir / 'weakness'
+            weakness = path.read_text().strip() if path.exists() else None
+        if weakness == 'CWE-805':
+            inputs['heap'] = 'plt'
+        elif weakness == 'CWE-416':
+            # Lifetime independently selects the PLT allocator; heap would also
+            # request unrelated spatial bounds for every supported access.
+            inputs['lifetime'] = True
+        elif weakness == 'CWE-823':
+            inputs['permissions'] = True
+        return inputs
 
     def generation_argv(self, destination=None, *, observation_plan=None, stack_size=0,
                         registers_only=False, heap=None, projection=False, lifetime=False,

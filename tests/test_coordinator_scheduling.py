@@ -157,7 +157,7 @@ def test_borrowed_ready_at_or_after_cutoff_never_enters_epoch(world, resident, m
     client = warm.GPEReplayClient
     with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
         class LateClient(client):
-            def status(self, *, ready_only=False):
+            def status(self, *, ready_only=False, compact=False):
                 status = super().status()
                 clock.now = 8.1
                 return status
@@ -166,7 +166,7 @@ def test_borrowed_ready_at_or_after_cutoff_never_enters_epoch(world, resident, m
         coordinator._resident()
         epoch = coordinator._seal(coordinator._counts_now(), final=True)
         assert epoch.function_ids == ()
-        assert epoch.exclusions[0]['reason'] == 'resident-not-ready-at-collection-cutoff'
+        assert epoch.exclusions[0]['reason'] == 'resident-unavailable-at-collection-cutoff'
         assert resident.state['status_calls'] == int(crossing)
         assert coordinator.pinned_resident is None
         assert coordinator._drain_deadline() == pytest.approx(9)
@@ -176,7 +176,7 @@ def test_pre_cutoff_ready_inventory_can_finish_import_without_repoll(world, resi
     client = warm.GPEReplayClient
     with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
         class ReadyClient(client):
-            def status(self, *, ready_only=False):
+            def status(self, *, ready_only=False, compact=False):
                 return {**super().status(), 'mutation_ids': list(resident.state['ids']),
                         'retained_mutations': len(resident.state['ids'])}
         monkeypatch.setattr(module, 'GPEReplayClient', ReadyClient)
@@ -193,6 +193,91 @@ def test_pre_cutoff_ready_inventory_can_finish_import_without_repoll(world, resi
         epoch = coordinator._seal(coordinator._counts_now(), final=True)
         assert epoch.function_ids == ('function:parent-a:2',)
         assert resident.state['status_calls'] == 1
+
+
+@pytest.mark.parametrize('late_reply', [False, True])
+def test_live_prefix_enters_epoch_and_borrowed_cutoff_freezes_last_acknowledgement(
+        world, resident, monkeypatch, late_reply):
+    import struct
+    from test_incremental_warm import wire, _group, _function_pair_fixture
+
+    client = warm.GPEReplayClient
+    (resident.root / 'gpe-run.json').unlink()
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        class Live(client):
+            def status(self, *, compact=False):
+                result = {**super().status(), 'state': 'generating', 'replay_available': True,
+                          'inventory_revision': len(resident.state['ids'])}
+                if late_reply and resident.state['status_calls'] == 2:
+                    clock.now = 8.1
+                return result
+        monkeypatch.setattr(module, 'GPEReplayClient', Live)
+        for _ in range(8):
+            coordinator._resident()
+            if coordinator.function_prefix_complete:
+                break
+        assert coordinator.function_prefix_complete and not coordinator.imported, coordinator.gaps
+        first = coordinator._seal(coordinator._counts_now())
+        assert first.function_ids == ('function:parent-a:2',)
+        assert coordinator.journal.get('function_import') is None
+        with (resident.root / 'binradar.br').open('ab') as stream:
+            wire._write_frame(stream, wire.RecordType.BINRADAR_ITERATION,
+                struct.pack('<II', 5, 1) + _group(), wire.BINRADAR_ITERATION_TIMEOUT_EXCLUDED)
+        _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 5)
+        resident.state['ids'] = (2, 5)
+        clock.now = 1.1
+        coordinator._resident()
+        for _ in range(8):
+            if coordinator.function_prefix_complete:
+                break
+            coordinator._resident()
+        assert coordinator.function_prefix_complete, coordinator.gaps
+        clock.now = 8.1
+        coordinator.collection_cutoff, coordinator.cutoff_at = True, 8.
+        resident.state['ids'] = (2, 5, 9)
+        coordinator._resident()
+        final = coordinator._seal(coordinator._counts_now(), final=True)
+        expected = ('function:parent-a:2',) if late_reply else ('function:parent-a:2', 'function:parent-a:5')
+        assert final.function_ids == expected
+        assert first.function_ids == ('function:parent-a:2',)
+        assert coordinator.imported and not coordinator.gaps
+        assert resident.state['status_calls'] == 2
+        assert coordinator.journal.get('function_import')['retained'] == len(expected)
+
+
+def test_owned_resident_imports_final_prefix_during_drain(world, resident, monkeypatch):
+    import struct
+    from test_incremental_warm import wire, _group, _function_pair_fixture
+
+    client = warm.GPEReplayClient
+    phase = {'state': 'generating'}
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        class Live(client):
+            def status(self, *, compact=False):
+                return {**super().status(), 'state': phase['state'], 'replay_available': True}
+        monkeypatch.setattr(module, 'GPEReplayClient', Live)
+        coordinator.processes['resident'] = SimpleNamespace(poll=lambda: None)
+        for _ in range(8):
+            coordinator._resident()
+            if coordinator.function_prefix_complete:
+                break
+        assert coordinator.function_prefix_complete and not coordinator.imported, coordinator.gaps
+        with (resident.root / 'binradar.br').open('ab') as stream:
+            wire._write_frame(stream, wire.RecordType.BINRADAR_ITERATION,
+                struct.pack('<II', 5, 1) + _group(), wire.BINRADAR_ITERATION_TIMEOUT_EXCLUDED)
+        _function_pair_fixture(resident.root / 'binradar-feedback', world.generation.binding, 5)
+        resident.state['ids'] = (2, 5)
+        phase['state'] = 'ready'
+        clock.now = 8.1
+        coordinator.collection_cutoff, coordinator.cutoff_at = True, 8.
+        for _ in range(8):
+            coordinator._resident()
+            if coordinator.imported:
+                break
+        assert coordinator.imported and not coordinator.gaps
+        assert coordinator._seal(coordinator._counts_now(), final=True).function_ids == (
+            'function:parent-a:2', 'function:parent-a:5')
+        assert resident.state['status_calls'] == 2
 
 
 def test_response_consumed_once_and_model_timeout_resumes_with_longer_window(world, resident, monkeypatch):
