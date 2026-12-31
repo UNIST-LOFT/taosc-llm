@@ -317,7 +317,8 @@ def _child_timeout(value):
 class Preparation:
     """Disjoint private workdir, evidence outputs and per-stage execution scratch."""
 
-    def __init__(self, source: Path, output: Path):
+    def __init__(self, source: Path, output: Path, *, execution_policy=None):
+        self.execution_policy = execution_policy
         self.source = Path(source).resolve(strict=True)
         self.output = Path(output).resolve()
         if self.output.is_relative_to(self.source) or self.source.is_relative_to(self.output):
@@ -336,6 +337,12 @@ class Preparation:
         from binradar.patch_selection import _copy_tree
 
         self.output.mkdir(parents=True, exist_ok=True)
+        if self.execution_policy is not None:
+            policy_path = self.output / 'execution-policy.json'
+            if policy_path.exists() and json.loads(policy_path.read_text()) != self.execution_policy:
+                raise ProcessOwnershipError('preparation execution policy changed')
+            if not policy_path.exists():
+                _publish(policy_path, self.execution_policy)
         with (self.output / '.preparation.lock').open('a') as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -367,6 +374,13 @@ class Preparation:
                 # Setup consumes config.env, not generate-concrete.env. Bind
                 # it to the same frozen paths/argv whose inputs we just copied.
                 shutil.copy2(self.source / 'generate-concrete.env', private / 'config.env')
+                if self.execution_policy is not None:
+                    from binradar.binradar_setup import save_env
+                    config = load_env(private / 'config.env')
+                    effective = self.execution_policy['effective']
+                    config.update(BINRADAR_QEMU_EXEC_TIMEOUT=str(effective['case_timeout']),
+                                  BINRADAR_QEMU_MEMORY_MB=str(effective['memory_mb']))
+                    save_env(config, private / 'config.env')
                 directory, poc = paths
                 _copy_tree(self.source / directory, private / directory)
                 if not (private / poc).exists():
@@ -410,16 +424,14 @@ class Preparation:
             argv += ['--subject-timeout', str(_positive(subject_timeout, 'subject timeout'))]
         return argv
 
+    def stack_argv(self, timeout) -> list[str]:
+        return _python('binradar.taosc_adapter', '--measure-stack', self.workdir,
+                       '--timeout', _positive(timeout, 'stack measurement timeout'))
+
     def generation_inputs(self, weakness: str | None = None) -> dict:
-        """Resolve providers and stack bytes from the frozen private init inputs."""
-        stack_path = self.workdir / 'stack-size'
-        stack = stack_path.read_text().strip() if stack_path.exists() else '0'
-        # The upstream init adapter emits a decimal byte count, not a base-0
-        # address. Keep its format and the native plan's one-MiB bound.
-        if (not 1 <= len(stack) <= 7 or not stack.isascii() or not stack.isdecimal()
-                or int(stack) > 1048576):
-            raise ValueError('stack-size must be decimal 0..1048576')
-        inputs = {'stack_size': int(stack)}
+        """Resolve providers and the explicitly prepared stack byte extent."""
+        from binradar.taosc_adapter import read_stack_size
+        inputs = {'stack_size': read_stack_size(self.workdir / 'stack-size')}
         if weakness is None:
             path = self.workdir / 'weakness'
             weakness = path.read_text().strip() if path.exists() else None
@@ -429,6 +441,10 @@ class Preparation:
             # Preserve standalone-capable PLT tracking by default. A supplied
             # generation can explicitly select the engine-owned QASAN source.
             inputs['lifetime'] = True
+            if self.execution_policy is not None:
+                source = self.execution_policy['effective']['lifetime_source']
+                if source != 'plt':
+                    inputs['lifetime_source'] = source
         elif weakness == 'CWE-823':
             inputs['permissions'] = True
         return inputs
@@ -442,6 +458,8 @@ class Preparation:
         argv = _python('binradar.binradar_setup', '--generate-gpe', '-w', self.workdir,
                        '--concrete-run', self.concrete, '--output', self.generation,
                        '--observation-plan', plan, '--stack-size', stack_size)
+        if self.execution_policy is not None:
+            argv += ['--execution-policy', str(self.output / 'execution-policy.json')]
         for key, value in (('destination', hex(destination) if destination is not None else None),
                            ('heap', heap), ('lifetime-source', lifetime_source),
                            ('quarantine-bytes', quarantine_bytes)):
@@ -464,6 +482,11 @@ class Preparation:
                        '--source', source, '--concrete-run', concrete_run,
                        '--output', self.resident, '--timeout', _positive(timeout, 'resident timeout'),
                        '--child-timeout', _child_timeout(child_timeout), '--attempts', attempts)
+        if self.execution_policy is not None:
+            effective = self.execution_policy['effective']
+            if effective['mount_namespace']:
+                argv.append('--mount-namespace')
+            argv += ['--capture-max-bytes', str(effective['capture_max_bytes'])]
         if entrypoint is not None:
             argv += ['--entrypoint', hex(entrypoint)]
         return argv

@@ -9,8 +9,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import threading
-import time
 
 import pytest
 
@@ -138,35 +136,15 @@ def paired_fixture(tmp_path_factory):
     return {"source": source, "concrete_run": run, "gen_dir": gen_dir, "generation": generation}
 
 
-def test_paired_gpe_shares_sealed_epoch_uses_private_caches_and_gates_llm_slot(paired_fixture, tmp_path):
+def test_paired_gpe_shares_sealed_epoch_with_manual_arm_while_provider_slot_is_held(paired_fixture, tmp_path):
     slot_dir = tmp_path / "slots"
     slot_dir.mkdir()
     progress = tmp_path / "progress.json"
     out = tmp_path / "paired-out"
 
-    # Hold slot-0 briefly so the paired second arm must wait for it.
+    # Manual host evaluation must finish without acquiring provider capacity.
     slot0 = os.open(slot_dir / "slot-0", os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(slot0, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    released = threading.Event()
-
-    def release_later():
-        # Wait until progress reports WAIT_LLM (or up to 10s), then release.
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            if progress.is_file():
-                try:
-                    data = json.loads(progress.read_text())
-                    if data.get("phase") == "WAIT_LLM":
-                        time.sleep(0.25)
-                        break
-                except OSError:
-                    pass
-            time.sleep(0.05)
-        os.close(slot0)
-        released.set()
-
-    holder = threading.Thread(target=release_later, daemon=True)
-    holder.start()
     try:
         record = run_paired(
             out,
@@ -184,9 +162,7 @@ def test_paired_gpe_shares_sealed_epoch_uses_private_caches_and_gates_llm_slot(p
             llm_slot_dir=slot_dir,
         )
     finally:
-        holder.join(timeout=5)
-        if not released.is_set():
-            os.close(slot0)
+        os.close(slot0)
 
     assert record["format"] == FORMAT
     assert record["verified"] is False
@@ -203,7 +179,10 @@ def test_paired_gpe_shares_sealed_epoch_uses_private_caches_and_gates_llm_slot(p
     assert allocation["second_arm_work_until"] == 110
     assert record["generation_id"] == paired_fixture["generation"].generation_id
     assert record["final_epoch"] is not None
-    assert record["llm_slot_wait_seconds"] >= 0.2
+    assert record["llm_slot_wait_seconds"] == 0
+    assert record["arms"]["llm"]["provider_accounting"] == {}
+    assert record["arms"]["llm"]["search_policy"]["algorithm"] == "manual-gpe-v1"
+    assert 'session_feedback' not in record["arms"]["llm"]
     assert record["arms"]["no-llm"]["reconciled"] is True
     assert record["arms"]["llm"]["reconciled"] is True
     assert record["arms"]["no-llm"]["final_epoch"] == record["arms"]["llm"]["final_epoch"]

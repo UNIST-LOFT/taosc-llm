@@ -63,7 +63,7 @@ class Session:
     warm writers retain their original, separate calling-thread ownership.
     """
     def __init__(self, pool: EvidencePool, *, epoch_id: str, output: Path,
-                 cache_dir: Path, shortlist_size=8, overwrite=False):
+                 cache_dir: Path, shortlist_size=8, overwrite=False, execution_policy=None):
         self._mutex = RLock()
         self._closed = False
         self._resources = ExitStack()
@@ -82,6 +82,11 @@ class Session:
         self._settled = set()
         self._proposal_frontier = self._fixed_frontier = None
         self._next_proposal = self._next_fixed = None
+        self._retained_operations = []
+        self._model_feedback = []
+        self._provider_stats = {}
+        self._search_accounting = {}
+        self._sample_ids = []
         try:
             pool.protect_output(self.output)
             pool.protect_output(cache_dir)
@@ -89,7 +94,8 @@ class Session:
                 raise ValueError('synthesis output overlaps the private cache root')
             self.pool = self._resources.enter_context(EvidencePool(
                 pool.root, self.generation, readonly=True, threaded=True))
-            self.evaluator = self._resources.enter_context(EpochEvaluator(self.pool, cache_dir, threaded=True))
+            self.evaluator = self._resources.enter_context(EpochEvaluator(
+                self.pool, cache_dir, threaded=True, execution_policy=execution_policy))
             if overwrite:
                 # Preserve unrelated files and reusable case caches. Lock before
                 # removing only owned search/publication records.
@@ -117,6 +123,10 @@ class Session:
         self.close()
 
     def close(self):
+        # Never join a Pi thread while holding the mutex its last tool may need.
+        for operation in self._retained_operations:
+            operation.finish()
+        self._retained_operations.clear()
         with self._mutex:
             if not self._closed:
                 self._closed = True
@@ -124,6 +134,59 @@ class Session:
                 self._frames.clear()
                 self._proposal_frontier = self._fixed_frontier = None
                 self._resources.close()
+
+    def finish_feedback(self, result, *, deadline):
+        """One opt-in tool-free review; diagnostic failures cannot change the verdict."""
+        import sqlite3
+        from ..bridge import _SETTLEMENT_SECONDS
+        try:
+            return self._finish_feedback(result, deadline=deadline - _SETTLEMENT_SECONDS)
+        except (OSError, ValueError, RuntimeError, TypeError, KeyError, sqlite3.Error, KeyboardInterrupt) as error:
+            for operation in self._retained_operations:
+                operation.finish()
+            self._retained_operations.clear()
+            feedback = {'status': 'failed', 'reason': 'cancelled' if isinstance(error, KeyboardInterrupt)
+                        else 'feedback-preparation-or-persistence-error'}
+            result['session_feedback'] = feedback
+            return feedback
+
+    def _finish_feedback(self, result, *, deadline):
+        if not getattr(self, '_session_feedback_enabled', False):
+            return {'status': 'disabled'}
+        selected = self.incumbent
+        eligible = selected is not None and result.get('candidate') is not None
+        decision = (self.epoch_id, selected.candidate.id if eligible else None)
+        if (getattr(self, '_feedback_decision', None) == decision
+                or self.archive.state('feedback_decision') == list(decision)):
+            feedback = self.archive.state('session_feedback', {
+                'status': 'skipped', 'reason': 'original-session-unavailable'})
+            result['session_feedback'] = feedback
+            return feedback
+        chosen = None
+        if eligible:
+            chosen = next((item for item in reversed(self._retained_operations)
+                if item.epoch_id == self.epoch_id and item.statement is not None
+                and Candidate.create(self.pool, item.statement, 'llm').id == selected.candidate.id), None)
+        feedback = {'status': 'skipped', 'reason': 'original-session-unavailable'}
+        self.archive.set_state('feedback_decision', list(decision))
+        for operation in self._retained_operations:
+            prompt = None
+            if operation is chosen and time.monotonic() < deadline:
+                import json
+                prompt = ('The host decision is frozen and cannot be changed. Review this original session '
+                    'once in Markdown, without tools or execution. Discuss evidence limitations; '
+                    'this is not independent FINAL verification. Host decision data: ' + json.dumps({
+                        'status': result.get('status'), 'reason': result.get('reason'),
+                        'verified': False, 'candidate': selected.statement,
+                        'assessment': selected.summary()}))
+            value = operation.finish(prompt, deadline=deadline)
+            if operation is chosen:
+                feedback = value if prompt is not None else {'status': 'skipped', 'reason': 'time-expired'}
+        self._retained_operations.clear()
+        self.archive.set_state('session_feedback', feedback)
+        self._feedback_decision = decision
+        result['session_feedback'] = feedback
+        return feedback
 
     def _pin(self, epoch_id):
         epoch = self.pool.epoch(epoch_id)
@@ -140,7 +203,18 @@ class Session:
         self._frames.clear()
         self._frame_bytes = 0
         self._neutral_counts.clear()
+        saved_feedback = self.archive.state('model_feedback', {})
+        self._model_feedback = (saved_feedback.get('items', [])
+            if saved_feedback.get('epoch_id') == epoch_id else [])
+        self._provider_stats = self.archive.state('provider_accounting', {})
+        self._search_accounting = self.archive.state('search_accounting', {})
+        saved_policy = self.archive.state('search_policy', {})
+        self._sample_ids = saved_policy.get('sample_ids', []) if saved_policy.get('epoch_id') == epoch_id else []
+        self._provider_configuration = saved_policy.get('model_configuration', {})
         if previous != epoch_id:
+            for operation in self._retained_operations:
+                operation.finish()
+            self._retained_operations.clear()
             self._sweep_key = None
             self._settled.clear()
             self._proposal_frontier = self._fixed_frontier = None
@@ -215,8 +289,24 @@ class Session:
                 self.archive.set_state('pending', {'epoch_id': self.epoch_id, 'candidate': candidate.to_dict()})
         capture = (origin != 'fixed' or 'qasan_system' not in self.generation.manifest
                    or candidate.descriptor == NEUTRAL)
-        raw = (self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute) if capture else
-               self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute, capture=False))
+        if execute:
+            origins = self._search_accounting.setdefault('proposals_by_origin', {})
+            origins[origin] = origins.get(origin, 0) + 1
+            self._search_accounting['host_admissions'] = self._search_accounting.get('host_admissions', 0) + 1
+        self.evaluator.last_stats = {}
+        try:
+            raw = (self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute) if capture else
+                   self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute, capture=False))
+        finally:
+            if execute:
+                stats = self.evaluator.last_stats
+                for key in ('case_cache_hits', 'case_evaluations', 'executed_cases', 'offline_reuses'):
+                    self._search_accounting[key] = self._search_accounting.get(key, 0) + stats.get(key, 0)
+                self._search_accounting['report_cache_hits'] = self._search_accounting.get('report_cache_hits', 0) + int(stats.get('report_cache_hit', False))
+                coordinated = self.archive.state('coordinator_admissions')
+                if coordinated is not None:
+                    self._search_accounting['host_admissions'] = coordinated
+                self.archive.set_state('search_accounting', self._search_accounting)
         report = self.assess(candidate, raw)
         self.archive.record(report)
         self._withdraw_veto(candidate)
@@ -254,7 +344,12 @@ class Session:
             if count is None:
                 metadata = self.pool.recording_metadata(case.entry.evidence_id)
                 log = metadata['branch_log'] if metadata is not None else None
-                count = len(log['branches']) if log is not None and log['complete'] else None
+                if log is not None and log['complete']:
+                    from binradar.branch_runs import BranchRuns
+                    branches = log['branches']
+                    count = len(BranchRuns.decode(branches['rle']) if isinstance(branches, dict) else branches)
+                else:
+                    count = None
             self._neutral_counts[case.id] = count
         return self._neutral_counts[case.id]
 
@@ -336,7 +431,8 @@ class Session:
             raise ValueError('neutral evidence is unavailable')
         capture = read_capture(record.capture, self.generation.binding, record.actual.id, record.actual.iteration)
         if (not capture.complete or record.branch_log is None or not record.branch_log.complete
-                or tuple(frame.branch for frame in capture.records) != record.branch_log.branches):
+                or len(capture.records) != len(record.branch_log.branches)
+                or any(frame.branch != branch for frame, branch in zip(capture.records, record.branch_log.branches))):
             raise ValueError('neutral capture/vector mismatch')
         size = len(record.capture) * 4 + len(capture.records) * (4096 if self.generation.plan.projection else 512)
         if size <= 32 * 1024 * 1024:
@@ -363,7 +459,10 @@ class Session:
                     frames = self.frames(identity)
                 except (OSError, ValueError):
                     continue
-                for frame in frames[:2]:
+                for index, frame in enumerate(frames[:2]):
+                    identity = {'case_id': case.id, 'hit_index': index, 'scope': scope}
+                    if identity not in self._sample_ids:
+                        self._sample_ids.append(identity)
                     yield scope, frame
 
         # Prioritize the representative and counterexamples within each label;
@@ -435,10 +534,70 @@ class Session:
             self._save_pending()
         return tuple(reports)
 
+    def _retain_selected_operation(self):
+        selected = self.incumbent
+        identity = None if selected is None else selected.candidate.id
+        retained = []
+        for operation in self._retained_operations:
+            if (operation.epoch_id == self.epoch_id and operation.statement is not None
+                    and Candidate.create(self.pool, operation.statement, 'llm').id == identity):
+                retained.append(operation)
+            else:
+                operation.finish()
+        for operation in retained[:-1]:
+            operation.finish()
+        self._retained_operations = retained[-1:]
+
+    def _refresh_search_policy(self, result):
+        policy = self.archive.state('search_policy', {})
+        if policy:
+            policy.update(epoch_id=self.epoch_id, scope_digest=self.scope_digest,
+                          sample_ids=self._sample_ids, accounting=dict(self._search_accounting),
+                          provider=dict(self._provider_stats),
+                          model_configuration=dict(getattr(self, '_provider_configuration', {})))
+            self.archive.set_state('search_policy', policy)
+        result['search_policy'] = policy
+        result['provider_accounting'] = dict(self._provider_stats)
+        return policy
+
+    def _feedback(self, *, statement=None, status, report=None):
+        outputs = self._search_accounting.setdefault('model_outputs', {})
+        kind = status.split(':', 1)[0]
+        outputs[kind] = outputs.get(kind, 0) + 1
+        self.archive.set_state('search_accounting', self._search_accounting)
+        item = {'status': status}
+        if statement is not None:
+            item['statement'] = statement
+        if report is not None:
+            item['basis'] = 'host-authorized-evaluation'
+            item['summary'] = report.summary()
+            item['counterexamples'] = [{'case_id': row.id, 'domain': row.domain, 'scope': row.scope,
+                'outcome': row.outcome, 'fired': row.fired, 'trapped': row.trapped,
+                'activity_available': row.hits is not None}
+                for row in report.rows if row.outcome == 'target' or row.trapped
+                    or (row.scope == 'normal' and row.fired) or row.outcome is None][:8]
+        self._model_feedback = (self._model_feedback + [item])[-8:]
+        self.archive.set_state('model_feedback', {'epoch_id': self.epoch_id, 'items': self._model_feedback})
+
     def search(self, *, mode='no-llm', weakness=None, statement=None, max_evaluations=512,
                timeout=10800, max_atoms=1024, beam_width=12, rounds=4, provider_env=None,
                fixed_first=True, publish_result=True, operation_timeout=3600,
-               stopped_guards=(), trap_vetoes=None):
+               stopped_guards=(), trap_vetoes=None, session_feedback=False,
+               llm_slots=None, llm_slot_dir=None, fixed_only=False):
+        if fixed_only and mode == 'manual':
+            raise ValueError('fixed-only diagnostics cannot evaluate a manual statement')
+        if fixed_only:
+            fixed_first = True
+        if session_feedback and fixed_only:
+            raise ValueError('fixed-only diagnostics cannot request session feedback')
+        if session_feedback and mode != 'llm':
+            raise ValueError('session feedback requires LLM mode')
+        if llm_slots is not None and (type(llm_slots) is not int or llm_slots < 1):
+            raise ValueError('llm_slots must be a positive integer')
+        self._session_feedback_enabled = session_feedback
+        self._llm_slots = llm_slots if llm_slots is not None else getattr(self, '_llm_slots', None)
+        self._llm_slot_dir = (Path(llm_slot_dir).resolve() if llm_slot_dir is not None
+                              else getattr(self, '_llm_slot_dir', None))
         if (mode not in ('manual', 'no-llm', 'llm') or type(max_evaluations) is not int
                 or max_evaluations < 0 or not math.isfinite(timeout) or timeout <= 0
                 or isinstance(operation_timeout, bool) or not math.isfinite(operation_timeout)
@@ -465,7 +624,7 @@ class Session:
         if mode != 'manual':
             self._begin_sweep(mode, weakness, fixed_first, max_atoms, beam_width)
         try:
-            if mode != 'manual':
+            if mode != 'manual' and not fixed_only:
                 self.reconcile()
                 pending = self.archive.state('pending')
                 if pending is not None and pending['epoch_id'] == self.epoch_id:
@@ -477,15 +636,24 @@ class Session:
             elif not self.has_target:
                 reason = 'missing-usable-neutral-target'
             else:
-                if fixed_first:
+                if fixed_only:
+                    incumbent = self.incumbent
+                    if (incumbent is not None and incumbent.candidate.origin == 'fixed'
+                            and incumbent.qualification['accepted'] and not incumbent.rejected
+                            and any(Candidate.create(self.pool, guard, 'fixed').id == incumbent.candidate.id
+                                    for guard in fixed_templates(weakness, self.generation))):
+                        selected, reason = incumbent, 'fixed-qualified'
+                if fixed_first and selected is None:
                     _, selected, result['trials'] = fixed_trials((self,), weakness)
                     if selected is not None:
                         reason = 'fixed-qualified'
-                if selected is None:
+                if fixed_only and selected is None:
+                    reason = 'fixed-only-diagnostic'
+                if selected is None and not fixed_only:
                     incumbent = self.incumbent
                     if incumbent is not None and self._objective_floor(incumbent):
                         selected, reason = incumbent, 'observed-epoch-optimum'
-                if selected is None and mode == 'no-llm':
+                if selected is None and not fixed_only and mode == 'no-llm':
                     from ..no_llm.gpe import ProposalPreparationTimeout, proposals
                     while True:
                         self._admit_evaluation()
@@ -513,14 +681,15 @@ class Session:
                         if best is not None and self._objective_floor(best):
                             reason = 'observed-epoch-optimum'
                             break
-                elif selected is None and mode == 'llm':
+                elif selected is None and not fixed_only and mode == 'llm':
                     self._admit_evaluation()
                     if provider_env is None or not 1 <= rounds <= 16:
                         raise ValueError('LLM fallback requires a provider file and 1–16 rounds')
                     from ..gpe_model import (
                         InvalidProposal, ModelOperationCancelled, ModelOperationDeadline, propose,
                     )
-                    seen = set()
+                    seen_record = self.archive.state('model_seen', {})
+                    seen = set(seen_record.get('ids', ())) if seen_record.get('epoch_id') == self.epoch_id else set()
                     for _ in range(rounds):
                         self._admit_evaluation()
                         operation = self.archive.state('model_operations', 0) + 1
@@ -536,29 +705,40 @@ class Session:
                             raise SearchLimit('coordinator-operation-boundary') from error
                         except InvalidProposal:
                             result.setdefault('invalid_proposal_rounds', []).append(operation)
+                            self._feedback(status='invalid-output: use strict JSON and a current checked descriptor citation')
                             reason = 'invalid-proposal'
                             continue
-                        if proposal is None:
-                            reason = 'abstained'
-                            break
-                        candidate = Candidate.create(self.pool, proposal, 'llm')
-                        if (_digest([pre_action_key(self.generation), candidate.descriptor.hex()])
-                                in self._stopped_fixed):
-                            reason = 'guard-independent-rejection'
-                            continue
-                        if candidate.id in seen:
-                            reason = 'repeated-proposal'
-                            break
-                        seen.add(candidate.id)
-                        self.evaluate(proposal, origin='llm')
+                        try:
+                            if proposal is None:
+                                self._feedback(status='abstained')
+                                reason = 'abstained'
+                                break
+                            candidate = Candidate.create(self.pool, proposal, 'llm')
+                            if (_digest([pre_action_key(self.generation), candidate.descriptor.hex()])
+                                    in self._stopped_fixed):
+                                self._feedback(statement=proposal, status='guard-independent-rejection')
+                                reason = 'guard-independent-rejection'
+                                continue
+                            if (candidate.id in seen and self.archive._db.execute(
+                                    "SELECT 1 FROM reports WHERE epoch_id=? AND candidate_id=? AND mode='host' LIMIT 1",
+                                    (self.epoch_id, candidate.id)).fetchone() is not None):
+                                self._feedback(statement=proposal, status='repeated-proposal: prior same-epoch host assessment retained')
+                                reason = 'repeated-proposal'
+                                break
+                            report = self.evaluate(proposal, origin='llm')
+                            seen.add(candidate.id)
+                            self.archive.set_state('model_seen', {'epoch_id': self.epoch_id, 'ids': sorted(seen)})
+                            self._feedback(statement=proposal, status='evaluated', report=report)
+                        finally:
+                            self._retain_selected_operation()
                         if self.incumbent is not None and self._objective_floor(self.incumbent):
                             reason = 'observed-epoch-optimum'
                             break
-                if selected is None:
+                if selected is None and not fixed_only:
                     selected = self.incumbent
         except SearchLimit as error:
             reason, limited = str(error), True
-            if mode != 'manual':
+            if mode != 'manual' and not fixed_only:
                 selected = self.incumbent
         finally:
             self.archive.set_state('spent_seconds', spent + time.monotonic() - started)
@@ -567,8 +747,20 @@ class Session:
         unassessed = (limited and self.archive._db.execute(
             "SELECT 1 FROM reports WHERE epoch_id=? AND mode='host' LIMIT 1",
             (self.epoch_id,)).fetchone() is None)
+        policy = {'algorithm': ('fixed-templates-v1' if fixed_only else {
+                                'no-llm': 'gpe-beam-atoms-v1', 'llm': 'pi-gpe-v1',
+                                'manual': 'manual-gpe-v1'}[mode]),
+                  'staged_control_algorithm': 'stratified-v2', 'fixed_first': fixed_first,
+                  'caps': {'max_evaluations': max_evaluations, 'max_atoms': max_atoms,
+                           'beam_width': beam_width, 'rounds': rounds, 'sample_hits': 64,
+                           'timeout_seconds': timeout, 'operation_timeout_seconds': operation_timeout},
+                  'epoch_id': self.epoch_id, 'scope_digest': self.scope_digest,
+                  'sample_ids': self._sample_ids, 'accounting': dict(self._search_accounting),
+                  'provider': dict(self._provider_stats),
+                  'model_configuration': dict(getattr(self, '_provider_configuration', {}))}
+        self.archive.set_state('search_policy', policy)
         result.update(reason=reason, evaluations=self.archive.evaluations,
-                      spent_seconds=self.archive.state('spent_seconds'),
+                      spent_seconds=self.archive.state('spent_seconds'), search_policy=policy,
                       candidate=None, status='partial' if unassessed else 'no_candidate')
         if selected is not None and not selected.rejected and any(row.outcome is not None for row in selected.rows):
             if publish_result:
@@ -585,6 +777,19 @@ class Session:
             'candidate_id': selected.candidate.id if result['candidate'] is not None else None,
             'evaluation_id': selected.evaluation_id if result['candidate'] is not None else None,
             'verified': False})
+        self._refresh_search_policy(result)
+        if publish_result:
+            from .publication import _atomic, _json
+            _atomic(self.output / 'search.json', _json(result))
+            if session_feedback:
+                import sqlite3
+                try:
+                    self.finish_feedback(result, deadline=min(started + max(0, timeout - spent),
+                                                             time.monotonic() + operation_timeout))
+                    self._refresh_search_policy(result)
+                    _atomic(self.output / 'search.json', _json(result))
+                except (OSError, ValueError, RuntimeError, sqlite3.Error, KeyboardInterrupt):
+                    result['session_feedback'] = {'status': 'failed', 'reason': 'feedback-persistence-error'}
         return result
 
     @staticmethod

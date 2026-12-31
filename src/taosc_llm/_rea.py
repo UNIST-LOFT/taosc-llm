@@ -18,7 +18,8 @@ _OPERATIONS = frozenset(("resolve_containing_procedure", "read_function_instruct
 
 class ReaSession:
     def __init__(self, executable: str, binary: Path, digest: str, environment: dict[str, str],
-                 directory: Path, timeout: int, query_timeout: int):
+                 directory: Path, timeout: int, query_timeout: int, *, deadline=None, check=None):
+        self.deadline, self.check = deadline, check
         self.executable, self.binary, self.digest = executable, binary, digest
         self.environment, self.directory = environment, directory
         self.timeout, self.query_timeout = timeout, query_timeout
@@ -32,8 +33,15 @@ class ReaSession:
         self._stderr = None
         self._cold = True
 
+    def _check(self):
+        if self.check is not None:
+            self.check()
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError('REA absolute operation deadline reached')
+
     def __enter__(self):
         try:
+            self._check()
             self._stderr = (self.directory / "rea-stderr.log").open("wb")
             self.process = subprocess.Popen(
                 [self.executable, "--mcp"], cwd=self.directory, env=self.environment,
@@ -66,7 +74,10 @@ class ReaSession:
     def _receive(self, identifier: int, timeout: int) -> dict:
         assert self.process is not None and self.process.stdout is not None
         deadline = time.monotonic() + timeout
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
         while True:
+            self._check()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"REA request exceeded {timeout} seconds")
@@ -90,14 +101,16 @@ class ReaSession:
                 return result
             if len(self._buffer) > _MAX_FRAME:
                 raise ValueError("REA response exceeds the 10 MiB frame bound")
-            if not self._selector.select(remaining):
-                raise TimeoutError(f"REA request exceeded {timeout} seconds")
+            wait = min(remaining, .1) if self.check is not None else remaining
+            if not self._selector.select(wait):
+                continue
             chunk = os.read(self.process.stdout.fileno(), 65536)
             if not chunk:
                 raise EOFError("REA exited before completing its response")
             self._buffer.extend(chunk)
 
     def _rpc(self, method: str, params: dict, timeout: int) -> dict:
+        self._check()
         self._sequence += 1
         self._pending = self._sequence
         self._send({"id": self._sequence, "method": method, "params": params})
@@ -134,6 +147,7 @@ class ReaSession:
                 self.failure = "REA initial analysis failed: " + str(result.get("error"))
             return result
         except (OSError, EOFError, ValueError) as exc:
+            self._check()
             # An active cancellation retires the native session. Never restart a
             # cold import for each remaining view after losing this session.
             self.failure = str(exc)

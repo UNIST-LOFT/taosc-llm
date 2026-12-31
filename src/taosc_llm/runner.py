@@ -624,18 +624,13 @@ class Experiment:
             self.persist()
             if args.stop_after == "observations":
                 return  # A diagnostic-only analysis is reportable, never an active runtime plan.
-            if (args.allow_k0_fallback
-                    and summary["analysis_status"] not in ("ok", "no_additional_separating_slot", "execution_error")
-                    and summary["slots"] == 0):
-                fallback_plan = _read_json(source)
-                if (isinstance(fallback_plan, dict) and fallback_plan.get("slots") == []
-                        and fallback_plan.get("analysis_status") == summary["analysis_status"]):
-                    fallback_plan["k0_fallback"] = True
-                    part = source.with_suffix(".json.part")
-                    part.write_text(json.dumps(fallback_plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-                    part.replace(source)
-                    record["k0_fallback"] = True
-                    self.persist()
+            from .generated_plan import admit_generated_plan
+            admitted = source.with_name('admitted-observation-plan.json')
+            receipt = admit_generated_plan(source, admitted, allow_k0=args.allow_k0_fallback,
+                original_target=bool(selection['target']['fault_addr']))
+            record.update(receipt, source="generated", diagnostic_source=receipt["source"])
+            source = admitted
+            self.persist()
         if args.prepared_run is not None:
             record["source"] = "prepared"
             plan_digest = args._prepared_files["observation-plan.json"]

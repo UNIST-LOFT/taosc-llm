@@ -185,7 +185,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         args.plan_observations = True
     if args.prepared_run is not None:
         args.prepared_run = _absolute(args.prepared_run, Path.cwd())
-        args.observation_plan = args.prepared_run / "observation-analysis" / "observation-plan.json"
+        args.observation_plan = args.prepared_run / "prepared" / "observation-plan.json"
     if not args.plan_observations and (args.observation_timeout is not None or args.observation_fault_reference is not None):
         parser.error("--observation-timeout and --observation-fault-reference require generated planning "
                      "(--plan-observations or --stop-after observations/preparation)")

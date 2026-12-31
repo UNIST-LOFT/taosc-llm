@@ -9,7 +9,7 @@ import { inspect } from 'node:util';
 const VERSION = 1;
 const MAX_FRAME = 4 * 1024 * 1024;
 const TOOL_NAMES = ['get_patch_context', 'get_function_analysis', 'list_cases', 'get_case', 'evaluate_predicate', 'test_candidate', 'get_candidate_result'];
-const GPE_TOOL_NAMES = ['get_gpe_context', 'list_gpe_cases', 'get_gpe_case', 'evaluate_gpe', 'get_gpe_result'];
+const GPE_TOOL_NAMES = ['get_gpe_context', 'get_gpe_analysis', 'list_gpe_cases', 'get_gpe_case', 'evaluate_gpe', 'get_gpe_result'];
 const operationTools = frame => frame.operation === 'gpe/1' ? GPE_TOOL_NAMES : TOOL_NAMES;
 const PROVIDER_ID = 'taosc-ollama-cloud';
 const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
@@ -308,7 +308,7 @@ function validateStart(frame) {
   const required = ['protocol_version', 'run_id', 'request_id', 'type', 'provider', 'synthesis_remaining_ms', 'system_prompt', 'user_prompt', 'context_id', 'tools', 'private_dir', 'session_path', 'error_dir'];
   exactKeys(frame, [...required, 'session_feedback', 'operation'], required);
   insist(frame.operation === undefined || frame.operation === 'gpe/1');
-  insist(frame.session_feedback === undefined || (frame.session_feedback === true && frame.operation === undefined));
+  insist(frame.session_feedback === undefined || frame.session_feedback === true);
   insist(frame.protocol_version === VERSION && frame.type === 'start_turn' && [frame.run_id, frame.request_id, frame.context_id].every(text));
   for (const path of [frame.session_path, frame.error_dir]) {
     insist(text(path) && isAbsolute(path) && !path.includes('\0'));

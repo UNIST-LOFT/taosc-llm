@@ -45,10 +45,20 @@ GPE_FIELDS = (
     "descriptor", "coverage", "reconciled", "final_epoch", "last_completed_epoch",
     "checkpoint_candidate_id", "checkpoint_statement", "checkpoint_epoch_id", "checkpoint_candidate_origin",
     "gpe_summary", "gpe_checkpoint_summary", "budget", "closure", "cleanup_gaps", "elapsed_seconds",
+    "campaign_id", "attempt_id", "source_attempt_id", "source", "attempt_mode", "arm", "arm_status",
+    "evidence_stage", "matched", "pairing_basis", "pairing_key", "pairing_error", "paired_arms",
+    "publication_identity", "verification_identity", "verification_attempt_id", "concrete_engine", "concrete_status", "concrete_coverage",
+    "concrete_counts", "mutation_counts", "held_out", "verification_domains", "execution_policy",
+    "schedule", "deadlines", "fallback", "observation_plan", "plan_admission", "llm_slot_wait_seconds", "resource_usage",
+    "lifetime_source", "model_usage", "provider_accounting", "search_policy", "session_feedback", "saved_metadata",
+    "gpe_case_rows", "gpe_case_details", "gpe_case_details_available", "gpe_exclusions", "evidence_rows", "saved_file", "attempt_metadata",
+    "identity_status", "recorded_verdict", "metadata_conflicts", "verification_id", "corpus_identity",
+    "held_out_identity", "held_out_inputs", "synthesis_execution_policy", "deadline_monotonic",
 )
 COLUMNS = ROW_FIELDS + METRIC_FIELDS + GPE_FIELDS
 _COMPACT_COLUMNS = (
-    "subject", "mode", "binradar_verification", "mutation_coverage", "mutation_reason",
+    "subject", "mode", "campaign_id", "attempt_id", "arm", "evidence_stage", "matched",
+    "binradar_verification", "mutation_coverage", "mutation_reason",
     "observation_fallback", "observation_analysis_status",
     "predicate", "final_admission", "target_status", "candidate_known", "candidate_normal",
     "system_candidate_target_crashes", "function_candidate_target_crashes",
@@ -114,8 +124,8 @@ def load_experiment_list(exp_file: str | Path) -> tuple[Path, list[Path], list[s
 
 def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
                   run_prefix: str = "taosc-llm-out", runs: str = "all",
-                  single_only: bool = False) -> list[RunSpec]:
-    """Discover exact prefix-numeric directories, sorting numerically then by name."""
+                  single_only: bool = False, include_gpe: bool = False) -> list[RunSpec]:
+    """Discover selected workdir runs; sibling GPE attempts require explicit opt-in."""
     _, subjects, labels = load_experiment_list(exp_file)
     pattern = re.compile(re.escape(run_prefix) + r"-([0-9]+)")
     found = []
@@ -123,9 +133,30 @@ def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
     for subject, label in zip(subjects, labels):
         directory = subject / workdir
         try:
-            if not directory.is_dir():
+            sibling = directory.with_name(directory.name + '-gpe')
+            if not directory.is_dir() and not (include_gpe and sibling.is_dir()):
                 found.append(RunSpec(label, directory, "missing_workdir",
                                      f"workdir not found: {directory}"))
+                continue
+            # Only explicit experiment/GPE discovery adds another workdir's
+            # immutable attempts to the selected workdir's numbered runs.
+            attempts = []
+            bases = [directory, directory / 'gpe', directory / 'out' / 'gpe']
+            if include_gpe:
+                bases.append(sibling)
+            for base in bases:
+                attempt_root = base / 'attempts'
+                if attempt_root.is_dir():
+                    attempts.extend(child for child in attempt_root.iterdir()
+                                    if child.is_dir() and not child.is_symlink()
+                                    and (child / 'attempt.json').is_file())
+            if (directory / 'attempt.json').is_file():
+                attempts.append(directory)
+            if attempts:
+                attempts = sorted(set(attempts), key=lambda path: path.name)
+                found.extend(RunSpec(label, path) for path in (attempts[-1:] if runs == 'latest' else attempts))
+            if (directory / 'manifest.json').is_file() and (directory / 'state.json').is_file():
+                found.append(RunSpec(label, directory))
                 continue
             patch_format = directory / "patch-format"
             if patch_format.is_file():
@@ -151,7 +182,7 @@ def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
                     found.append(RunSpec(label, directory))
                 elif single_only and selected.get("status") == "selected" and selected.get("selection") == "erm":
                     continue
-                else:
+                elif not attempts:
                     found.append(RunSpec(label, output, "missing_runs",
                                          f"no {run_prefix}-NUMERIC run directories: {output}"))
             for _, _, child in candidates:
@@ -165,10 +196,11 @@ def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
     return found
 
 
-def _path(value: object, base: Path) -> Path:
+def _path(value: object, base: Path, *, relocate=None) -> Path:
     if not isinstance(value, str) or not value:
         raise ValueError("saved path must be a nonempty string")
-    return Path(value) if Path(value).is_absolute() else base / value
+    path = Path(value)
+    return (relocate(path) if relocate else path) if path.is_absolute() else base / path
 
 
 def _compact(record: dict) -> dict:
@@ -190,13 +222,13 @@ def _compact(record: dict) -> dict:
     return result
 
 
-def _payload_path(root: Path, reference: dict, dependencies: list[Path] | None = None) -> Path:
+def _payload_path(root: Path, reference: dict, dependencies: list[Path] | None = None, *, relocate=None) -> Path:
     if not isinstance(reference, dict):
         raise ValueError("invalid journal payload reference")
     name, digest = reference.get("path"), reference.get("sha256")
     if isinstance(name, str) and Path(name).is_absolute():
         try:
-            name = str(Path(name).relative_to(root))
+            name = str(_path(name, root, relocate=relocate).relative_to(root))
         except ValueError as exc:
             raise ValueError("escaping journal payload reference") from exc
     match = _PAYLOAD.fullmatch(name) if isinstance(name, str) else None
@@ -210,8 +242,8 @@ def _payload_path(root: Path, reference: dict, dependencies: list[Path] | None =
 
 
 def _load_payload(root: Path, reference: dict,
-                  dependencies: list[Path] | None = None) -> tuple[dict, Path]:
-    path = _payload_path(root, reference, dependencies)
+                  dependencies: list[Path] | None = None, *, relocate=None) -> tuple[dict, Path]:
+    path = _payload_path(root, reference, dependencies, relocate=relocate)
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != reference["sha256"]:
         raise ValueError(f"journal payload checksum mismatch: {path}")
@@ -229,7 +261,7 @@ def _result_reference(root: Path, result_path: Path) -> dict:
     return {"path": relative, "sha256": match[1]}
 
 
-def _journal_result(root: Path, dependencies: list[Path] | None = None) -> tuple[dict, Path]:
+def _journal_result(root: Path, dependencies: list[Path] | None = None, *, relocate=None) -> tuple[dict, Path]:
     """Find the last saved result event without opening a live Journal."""
     segments = _consult(root / "segments", dependencies)
     if segments.is_symlink():
@@ -256,7 +288,7 @@ def _journal_result(root: Path, dependencies: list[Path] | None = None) -> tuple
                     raise ValueError(f"malformed journal result event: {path}")
                 selected = data["result"]
         if selected is not None:
-            return _load_payload(root, selected, dependencies)
+            return _load_payload(root, selected, dependencies, relocate=relocate)
     raise ValueError(f"no saved final result in journal: {root}")
 
 
@@ -368,19 +400,19 @@ def _validate_predicate_identity(predicate: str, evaluation: dict, summary: dict
 
 def _collect_selected(row: dict, summary: dict, result_root: Path, *,
                       report: bool = False, cases: bool = False,
-                      dependencies: list[Path] | None = None) -> None:
+                      dependencies: list[Path] | None = None, relocate=None) -> None:
     _apply_metadata(row, summary)
     evaluation = None
     source = None
     if row["mode"] == "no-llm":
         if summary.get("result_record") is not None:
-            path = _path(summary["result_record"], result_root)
-            summary, _ = _load_payload(result_root, _result_reference(result_root, path), dependencies)
+            path = _path(summary["result_record"], result_root, relocate=relocate)
+            summary, _ = _load_payload(result_root, _result_reference(result_root, path), dependencies, relocate=relocate)
             if summary.get("engine") != "taosc-llm-no-llm":
                 raise ValueError("result_record does not identify a no-LLM result")
             _apply_metadata(row, summary)
         if row["predicate"] is not None:
-            evaluation, source = _load_payload(result_root, summary.get("evaluation"), dependencies)
+            evaluation, source = _load_payload(result_root, summary.get("evaluation"), dependencies, relocate=relocate)
     elif row["mode"] == "llm":
         selected = summary.get("selected_round")
         if selected is not None:
@@ -503,7 +535,7 @@ def _collect_single(row: dict, record: dict, workdir: Path,
     row["evaluation_source"] = str(evaluation)
 
 
-def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) -> dict:
+def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, relocate=None) -> dict:
     row = dict.fromkeys(COLUMNS)
     row.update(subject=spec.subject, run=spec.directory.name,
                run_directory=str(spec.directory), mode="unknown", lifecycle="unknown",
@@ -523,7 +555,62 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
     root = spec.directory
     record_path = root / "run.json"
     try:
-        if record_path.is_file():
+        if (root / 'attempt.json').is_file() or (root / 'summary.json').is_file():
+            from binradar.gpe_collection import project_saved
+            saved_path = root / ('attempt.json' if (root / 'attempt.json').is_file() else 'summary.json')
+            saved = _read_json(saved_path, dependencies)
+            def read_metadata(path):
+                return _consult(path, dependencies).read_bytes()
+            evidence_rows = project_saved(saved, root, read_metadata, details=not report or cases)
+            row.update(mode='gpe', workflow='gpe-attempt', evidence_rows=evidence_rows,
+                       attempt_id=saved.get('attempt_id'), evaluation_source=str(saved_path),
+                       verified=False, verification_status='not_run', final_observed=False)
+            return row
+        if (root / 'manifest.json').is_file() and (root / 'state.json').is_file():
+            from binradar.gpe_collection import (
+                merge_saved_rows, project_saved, resolve_saved_path, verification_summary_expected,
+            )
+            manifest = _read_json(root / 'manifest.json', dependencies)
+            state = _read_json(root / 'state.json', dependencies)
+            evidence_rows = []
+            for subject, stages in state.get('subjects', {}).items():
+                consulted = set()
+                for stage, cell in stages.items():
+                    for key in ('attempt_receipt', 'verification_summary'):
+                        if key == 'verification_summary' and not verification_summary_expected(cell):
+                            continue
+                        value = cell.get(key)
+                        if not value:
+                            continue
+                        path = resolve_saved_path(value, root, relocate=relocate)
+                        checksum = cell.get(key + '_sha256')
+                        identity = (path, checksum)
+                        if identity in consulted:
+                            continue
+                        consulted.add(identity)
+                        try:
+                            raw = _consult(path, dependencies).read_bytes()
+                            if checksum is not None and hashlib.sha256(raw).hexdigest() != checksum:
+                                raise ValueError('campaign pinned metadata checksum mismatch')
+                            saved = _decode(raw, path)
+                            if saved.get('attempt_id') != cell.get('attempt_id'):
+                                raise ValueError('campaign attempt identity mismatch')
+                            def read_metadata(target):
+                                return _consult(target, dependencies).read_bytes()
+                            projected = project_saved(saved, path.parent, read_metadata, details=not report or cases)
+                            evidence_rows.extend({**item, 'subject': subject, 'campaign_id': root.name,
+                                                  'saved_file': item.get('saved_file', str(path))}
+                                                 for item in projected)
+                        except (OSError, ValueError, KeyError, TypeError) as exc:
+                            evidence_rows.append({'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
+                                                  'attempt_id': cell.get('attempt_id'), 'evidence_stage': stage,
+                                                  'collection_error': str(exc), 'verified': False})
+            if manifest.get('workflow') != 'gpe' and not evidence_rows:
+                raise ValueError('campaign has no pinned GPE attempts')
+            row.update(mode='gpe', workflow='gpe-campaign', evidence_rows=merge_saved_rows(evidence_rows))
+            return row
+        if record_path.is_file() and not any((root / name).is_file() for name in
+                ('gpe-final.json', 'paired-result.json', 'result.json', 'candidate.json')):
             record = _read_json(record_path)
             runner = record.get("engine") == "taosc-llm-run"
             row.update(mode=_mode(record), lifecycle=record.get("status", "unknown"),
@@ -531,13 +618,13 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
             _apply_metadata(row, record)
             selection = record.get("patch_selection")
             if isinstance(selection, dict) and selection.get("selection") == "single":
-                _collect_single(row, record, _path(record.get("selection_workdir"), root), dependencies)
+                _collect_single(row, record, _path(record.get("selection_workdir"), root, relocate=relocate), dependencies)
                 return row
             if runner:
                 if report and isinstance(selection, dict) and selection.get('selection') == 'erm':
                     for key in ('patch_format', 'patch_location', 'patch_destination'):
                         row[key] = selection.get(key)
-                result_root = _path(record["result_directory"], root) if record.get("result_directory") else root / "result"
+                result_root = _path(record["result_directory"], root, relocate=relocate) if record.get("result_directory") else root / "result"
                 summary = record.get("synthesis")
                 if summary is not None and not isinstance(summary, dict):
                     raise ValueError("runner synthesis summary must be an object")
@@ -551,9 +638,9 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
                 elif _consult(result_root / "run.json", dependencies).is_file():
                     summary = _compact(_read_json(result_root / "run.json", dependencies))
                 elif record.get("synthesis_result"):
-                    summary = _compact(_read_json(_path(record["synthesis_result"], root), dependencies))
+                    summary = _compact(_read_json(_path(record["synthesis_result"], root, relocate=relocate), dependencies))
                 elif _consult(result_root / "segments", dependencies).is_dir():
-                    summary, _ = _journal_result(result_root, dependencies)
+                    summary, _ = _journal_result(result_root, dependencies, relocate=relocate)
                 elif summary is None:
                     # Generation/dataset/warm stops and operational failures can have
                     # no synthesis at all. A completed synthesis requires its
@@ -585,7 +672,7 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
                     row["lifecycle"] = "running"
                 del record
         elif (root / "gpe-final.json").is_file() or (root / "paired-result.json").is_file():
-            from .collection_gpe import project_gpe
+            from binradar.gpe_collection import project_gpe
 
             row.update(mode="gpe", verified=False, verification_status="not_run",
                        binradar_verification="not_run", final_observed=False,
@@ -598,14 +685,14 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
             saved = _read_json(saved_path, dependencies)
             if saved.get("format") != expected:
                 raise ValueError(f"{saved_path.name} has an unrecognized saved GPE format")
-            row.update(project_gpe(saved))
+            row.update(project_gpe(saved, details=not report or cases))
             row.update(collect_metrics(None, candidate_present=row["candidate_role"] != "none",
                                        report=report))
             return row
         elif (root / "result.json").is_file() or (root / "candidate.json").is_file():
             # GPE has its own saved format and metrics, not a schema-3 predicate
             # or Single verification attempt. Never follow binary/archive paths.
-            from .collection_gpe import project_gpe
+            from binradar.gpe_collection import project_gpe
 
             row.update(mode="gpe", verified=False, verification_status="not_run",
                        binradar_verification="not_run", final_observed=False,
@@ -619,7 +706,7 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
                         else "gpe-synthesis-publication-v1")
             if saved.get("format") != expected:
                 raise ValueError(f"{saved_path.name} has an unrecognized saved GPE format")
-            row.update(project_gpe(saved))
+            row.update(project_gpe(saved, details=not report or cases))
             row.update(collect_metrics(None, candidate_present=row["candidate_role"] != "none",
                                        report=report))
             return row
@@ -630,7 +717,7 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
             _collect_single(row, selected, root, dependencies)
             return row
         elif _consult(root / "segments", dependencies).is_dir():
-            summary, _ = _journal_result(root, dependencies)
+            summary, _ = _journal_result(root, dependencies, relocate=relocate)
             result_root = root
             row.update(mode="no-llm", lifecycle="recorded")
         elif _consult(root / "result" / "run.json", dependencies).is_file():
@@ -648,7 +735,7 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
         if row["mode"] == "unknown":
             raise ValueError("unrecognized saved synthesis layout or mode")
         _collect_selected(row, summary, result_root, report=report, cases=cases,
-                          dependencies=dependencies)
+                          dependencies=dependencies, relocate=relocate)
     except Exception as error:
         row.update(collection_status="collection_error",
                    collection_error=f"{type(error).__name__}: {error}")
@@ -669,18 +756,20 @@ def collect_run(spec: RunSpec) -> dict:
     return _collect_run(spec)
 
 
-def collect_report(spec: RunSpec, *, cases: bool = False) -> dict:
+def collect_report(spec: RunSpec, *, cases: bool = False, relocate=None) -> dict:
     """Project saved evidence for Python consumers without changing collector output.
 
     Dependencies exclude this run's ``run.json`` and include consulted missing
     sources. Single artifacts retain their existing null predicate metrics.
-    GPE consults only JSON dependencies and retains opaque archived artifact
-    paths, separate summaries and null legacy metrics/case rows; no execution
-    modules are loaded.
+    ``relocate`` maps absolute saved locators before lookup and journal
+    containment checks; archived bytes and checksums are never rewritten.
+    GPE consults only JSON dependencies, retaining opaque artifact paths,
+    separate summaries and actual GPE case rows without populating legacy metrics;
+    no execution modules are loaded.
     Case rows contain saved diagnostic outcomes, including rejected candidates;
     unauthenticated branch comparisons are always unavailable.
     """
-    return _collect_run(spec, report=True, cases=cases)
+    return _collect_run(spec, report=True, cases=cases, relocate=relocate)
 
 
 def collect_all(specs: list[RunSpec], jobs: int = 1) -> list[dict]:
@@ -691,9 +780,30 @@ def collect_all(specs: list[RunSpec], jobs: int = 1) -> list[dict]:
     """
     workers = jobs if jobs else min(os.cpu_count() or 1, len(specs))
     if workers <= 1 or len(specs) <= 1:
-        return [collect_run(spec) for spec in specs]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(collect_run, specs, chunksize=1))
+        collected = [collect_run(spec) for spec in specs]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            collected = list(pool.map(collect_run, specs, chunksize=1))
+    rows = []
+    for row in collected:
+        children = row.get('evidence_rows')
+        if children is None and row.get('paired_arms'):
+            from binradar.gpe_collection import pairing_basis
+            matched, basis = pairing_basis(row)
+            children = [{**arm, 'arm': name, 'evidence_stage': 'synthesis',
+                         'matched': matched, 'pairing_basis': basis}
+                        for name, arm in row['paired_arms'].items()]
+        if children is None:
+            rows.append(row)
+        else:
+            for child in children:
+                expanded = {**row, **child, 'evidence_rows': None, 'paired_arms': None}
+                expanded['collection_status'] = 'collection_error' if expanded.get('collection_error') else 'collected'
+                rows.append(expanded)
+    if any(row.get('attempt_id') for row in rows):
+        from binradar.gpe_collection import merge_saved_rows
+        return merge_saved_rows(rows)
+    return rows
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -738,7 +848,7 @@ def write_output(stream: TextIO, output_format: str, rows: list[dict], *,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--exp", default="exp.list", help="experiment list; paths are relative to this file")
+    parser.add_argument("--exp", help="experiment list (default exp.list); explicit selection includes sibling GPE attempts")
     parser.add_argument("--workdir", default="workdir")
     parser.add_argument("--run-prefix", help="default post-patch-single for --mode single, taosc-llm-out otherwise")
     parser.add_argument("--runs", choices=("all", "latest"), default="latest",
@@ -772,8 +882,9 @@ def main(argv: list[str] | None = None) -> int:
                 seen.add(path.resolve())
                 specs.append(RunSpec(str(path), path))
         else:
-            specs = discover_runs(args.exp, workdir=args.workdir,
-                                  run_prefix=args.run_prefix, runs=args.runs, single_only=args.mode == "single")
+            specs = discover_runs(args.exp or "exp.list", workdir=args.workdir,
+                                  run_prefix=args.run_prefix, runs=args.runs, single_only=args.mode == "single",
+                                  include_gpe=args.exp is not None or args.mode == "gpe")
         rows = collect_all(specs, args.jobs)
         if args.mode != "all":
             # Unknown/missing evidence must not disappear under a mode filter.
@@ -781,7 +892,7 @@ def main(argv: list[str] | None = None) -> int:
         output = args.output
         if output is None:
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
-            output = str(Path(args.exp).absolute().parent / "logs" /
+            output = str(Path(args.exp or "exp.list").absolute().parent / "logs" /
                          f"taosc-llm-results-{timestamp}.{args.format}")
         if output == "-":
             write_output(sys.stdout, args.format, rows, include_subject_id=not args.no_subject_id,

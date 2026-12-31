@@ -88,7 +88,7 @@ This package supplies SDK imports, not npm CLI executable shims.")
     (or (member relative '("" "pyproject.toml" "README.md" "LICENSE" "uv.lock"
                            "src" "src/taosc_llm" "tests"
                            "src/taosc_llm/pi" "src/taosc_llm/prompts"
-                           "src/taosc_llm/no_llm"))
+                           "src/taosc_llm/no_llm" "src/taosc_llm/incremental"))
         (member relative '("src/taosc_llm/runtime.c"
                            "src/taosc_llm/pi/adapter.mjs"
                            "src/taosc_llm/prompts/system.txt"))
@@ -131,7 +131,9 @@ This package supplies SDK imports, not npm CLI executable shims.")
                                             "resources/patches"
                                             "resources/patches/brpatch.c"
                                             "resources/patches/brpatch-cached.c"
-                                            "resources/patches/br-observation.h"))
+                                            "resources/patches/br-observation.h"
+                                            "resources/patches/br_general_patch.c"
+                                            "resources/patches/br-lifetime.h"))
                                   (string-prefix? "binradar/" relative))))))))
     (arguments
      (substitute-keyword-arguments (package-arguments binradar)
@@ -172,9 +174,12 @@ This package supplies SDK imports, not npm CLI executable shims.")
                   (("^BRPATCH_CACHED_SOURCE = .*\n")
                    (string-append "BRPATCH_CACHED_SOURCE = Path(\"" #$output
                                   "/share/binradar/brpatch-cached.c\")\n"))
-                  (("^BR_OBSERVATION_SOURCE = .*\n")
-                   (string-append "BR_OBSERVATION_SOURCE = Path(\"" #$output
-                                  "/share/binradar/br-observation.h\")\n"))
+                  (("^(BR_OBSERVATION_SOURCE|BR_GENERAL_SOURCE|BR_LIFETIME_SOURCE) = .*\n" _ key)
+                   (simple-format #f "~a = Path(~s)\n" key
+                     (string-append #$output "/share/binradar/"
+                       (assoc-ref '(("BR_OBSERVATION_SOURCE" . "br-observation.h")
+                                    ("BR_GENERAL_SOURCE" . "br_general_patch.c")
+                                    ("BR_LIFETIME_SOURCE" . "br-lifetime.h")) key))))
                   (("_guix_e9_bin_dir\\(\\) / name")
                    (string-append "Path(\"" #$e9patch "/bin\") / name")))
                 (substitute* "binradar/binradar_setup.py"
@@ -189,7 +194,9 @@ This package supplies SDK imports, not npm CLI executable shims.")
                    (install-file file (string-append #$output "/share/binradar")))
                  '("resources/patches/brpatch.c"
                    "resources/patches/brpatch-cached.c"
-                   "resources/patches/br-observation.h"))))
+                   "resources/patches/br-observation.h"
+                   "resources/patches/br_general_patch.c"
+                   "resources/patches/br-lifetime.h"))))
             (add-after 'wrap 'wrap-selector-native-runtime
               (lambda _
                 (wrap-program (string-append #$output "/bin/binradar-select-patch")
@@ -264,7 +271,8 @@ This package supplies SDK imports, not npm CLI executable shims.")
                       `("TAOSC_LLM_PI_SDK_ROOT" =
                         (,(string-append #$output "/share/taosc-llm/pi-sdk")))))
                   '("taosc-llm" "taosc-llm-run" "taosc-llm-no-llm"
-                    "taosc-llm-setup" "taosc-llm-evaluate" "taosc-llm-fixture")))))))
+                    "taosc-llm-setup" "taosc-llm-evaluate" "taosc-llm-fixture"
+                    "taosc-llm-gpe")))))))
   (inputs (list analysis-node pi-sdk rea-runtime ghidra-runtime
                 `(,openjdk21 "jdk") gcc-toolchain binutils e9patch
                 coreutils grep sed bash-minimal))

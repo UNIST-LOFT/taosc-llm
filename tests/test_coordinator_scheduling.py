@@ -141,6 +141,7 @@ def controlled_coordinator(world, resident, monkeypatch, *, search=None):
                  clock=lambda: clock.now, wall_clock=lambda: 1000 + clock.now) as journal:
         coordinator.journal = journal
         coordinator.pool, coordinator.generation = world.pool, world.generation
+        coordinator.preparation = SimpleNamespace(source=world.root)
         coordinator.control = coordinator.output / 'control'
         coordinator.control.mkdir()
         coordinator.worker = SimpleNamespace(poll=lambda: None)
@@ -422,3 +423,103 @@ def test_long_configured_drain_cannot_extend_real_warm_subject_deadline(native_w
     assert result['coverage'] == 'partial' and result['candidate'] is None
     assert result['closure']['warm']['in_flight'] == 0
     assert result['verified'] is False
+
+
+@pytest.fixture
+def schedule_window(tmp_path, monkeypatch):
+    """Stop at the scheduling boundary, before any preparation or native work."""
+    clock = SimpleNamespace(now=0.)
+    source = tmp_path / 'source'
+    source.mkdir()
+    observed = []
+
+    class Scheduled(BaseException):
+        pass
+
+    def journal(*args, **kwargs):
+        return Journal(*args, clock=lambda: clock.now,
+                       wall_clock=lambda: 1000 + clock.now, **kwargs)
+
+    def stop(coordinator):
+        observed.append({'limits': coordinator.limits,
+            'requested': coordinator.journal.limits,
+            'reserve': coordinator.post_reconcile_reserve,
+            'deadlines': coordinator.journal.deadlines,
+            'reconcile': coordinator._reconcile_deadline(),
+            'drain': coordinator._drain_deadline()})
+        raise Scheduled
+
+    monkeypatch.setattr(module, 'Journal', journal)
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(Coordinator, '_restore_processes', stop)
+
+    def run(**kwargs):
+        with pytest.raises(Scheduled):
+            Coordinator(tmp_path / 'subject', source=source, **kwargs).run()
+        return observed[-1]
+
+    def paired_run(**kwargs):
+        from taosc_llm.incremental.paired import run_paired
+        with pytest.raises(Scheduled):
+            run_paired(tmp_path / 'paired', source=source, llm_mode='no-llm', **kwargs)
+        return observed[-1]
+
+    return SimpleNamespace(run=run, paired_run=paired_run, clock=clock)
+
+
+@pytest.mark.parametrize('remaining', [600., 60., .06])
+def test_runtime_window_keeps_real_collection_drain_and_cleanup(schedule_window, remaining):
+    snapshot = schedule_window.run(remaining_timeout=remaining)
+    limits = snapshot['limits']
+    assert limits.collect == pytest.approx(remaining * 7 / 8)
+    assert limits.search == pytest.approx(remaining * 23 / 24)
+    assert limits.drain == limits.cleanup == pytest.approx(remaining / 120)
+    assert snapshot['requested'] == Limits()
+    assert snapshot['deadlines']['end'] == remaining
+    assert snapshot['drain'] == pytest.approx(limits.collect + limits.drain)
+    assert snapshot['reconcile'] == pytest.approx(remaining - limits.cleanup)
+    schedule_window.clock.now = remaining / 2
+    resumed = schedule_window.run(remaining_timeout=7200)
+    assert resumed['limits'] == limits
+    assert resumed['deadlines'] == snapshot['deadlines']
+    assert resumed['reconcile'] == snapshot['reconcile']
+
+
+def test_allocated_runtime_window_keeps_existing_child_phase_offsets(schedule_window):
+    requested = Limits(end=600, collect=125, search=175, drain=5, cleanup=5)
+    snapshot = schedule_window.run(
+        limits=requested, remaining_timeout=500, allocated_schedule=True)
+    assert snapshot['limits'] == Limits(end=500, collect=125, search=175, drain=5, cleanup=5)
+    assert snapshot['deadlines'] == {'collect': 125, 'search': 175, 'end': 500}
+    schedule_window.clock.now = 100
+    resumed = schedule_window.run(
+        limits=requested, remaining_timeout=400, allocated_schedule=True)
+    assert resumed == snapshot
+
+
+def test_expired_runtime_window_keeps_every_work_deadline_closed(schedule_window):
+    snapshot = schedule_window.run(remaining_timeout=0)
+    assert snapshot['limits'] == Limits(end=0, collect=0, search=0, drain=0, cleanup=0)
+    assert snapshot['deadlines'] == {'collect': 0, 'search': 0, 'end': 0}
+    assert snapshot['drain'] == snapshot['reconcile'] == 0
+
+
+@pytest.mark.parametrize('seconds,expected', [(0., 575.), (1., 495.), (100., 450.)])
+def test_adaptive_reserve_uses_shortened_end_and_cleanup(
+        world, resident, monkeypatch, seconds, expected):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        # This fixture's requested end is ten seconds; use the real defaults to
+        # exercise a dispatcher window shorter than a two-hour request.
+        coordinator.journal.close()
+        requested = Limits()
+        with Journal(world.root / 'shortened', coordinator._identity(), requested,
+                     clock=lambda: clock.now, wall_clock=lambda: 1000 + clock.now) as journal:
+            coordinator.journal = journal
+            coordinator.limits = journal.tighten_remaining(600)
+            coordinator.status = {'reconciliation_cost': {'seconds_per_case': seconds,
+                'cached_counts': [{'system': 0, 'function': 0}]}}
+            coordinator._reserve_reconciliation({'system': 100, 'function': 0})
+            assert journal.deadline('search') == expected
+            assert journal.deadline('end') == 600
+            assert coordinator._reconcile_deadline() == 595
+

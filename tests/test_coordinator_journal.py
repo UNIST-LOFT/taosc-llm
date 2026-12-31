@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 from taosc_llm.incremental import journal as module
-from taosc_llm.incremental.journal import Journal, JournalError, Limits
+from taosc_llm.incremental.journal import Journal, JournalError, Limits, schedule_limits
 
 
 IDENTITY = {'generation_id': 'generation-a', 'subject': 'inert', 'policy': 1}
@@ -516,3 +516,105 @@ def test_missing_epoch_parent_is_recoverable_without_partial_transition(tmp_path
         assert journal.events() == before
         journal.transition_epoch('epoch-2', parent='epoch-1')
         assert journal.current_epoch == 'epoch-2'
+
+
+@pytest.mark.parametrize('end,collect,search,reserve', [
+    (600, 525, 575, 5), (7200, 6300, 6900, 60), (60, 52.5, 57.5, .5),
+])
+def test_scaled_schedule_leaves_collection_search_and_cleanup_time(end, collect, search, reserve):
+    limits = schedule_limits(end)
+    assert limits.collect == collect and limits.search == search
+    assert limits.drain == limits.cleanup == reserve
+    assert limits.search + limits.cleanup < limits.end
+
+
+@pytest.mark.parametrize('options', [
+    {'end': 0}, {'end': float('inf')}, {'end': 600, 'cleanup': 600},
+    {'end': 600, 'search': 599, 'cleanup': 5}, {'end': 600, 'collect': 580, 'search': 575},
+    {'end': 600, 'drain': 0}, {'end': 600, 'cleanup': 0},
+])
+def test_explicit_schedule_must_leave_real_cleanup(options):
+    with pytest.raises(ValueError):
+        schedule_limits(**options)
+
+
+def test_remaining_budget_tightens_without_changing_requested_schedule(tmp_path, clock):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        clock.advance(10)
+        journal.tighten_remaining(30)
+        assert journal.deadline('end') == 1040
+        assert journal.limits == LIMITS
+        assert journal.reserve('already-admitted', kind='search', evaluations=1, search_seconds=5)
+    clock.advance(10)
+    with clock.open(root) as resumed:
+        assert resumed.elapsed() == 20
+        resumed.tighten_remaining(80)
+        assert resumed.deadline('end') == 1040
+        assert resumed.remaining('end') == 20
+        assert resumed.limits == LIMITS
+        assert resumed.budget()['evaluations'] == 1
+        clock.advance(21)
+        assert resumed.remaining('end') == 0
+        assert not resumed.reserve('late-final', kind='reconcile')
+
+
+def test_expired_remaining_budget_never_admits_an_unrun_check(tmp_path, clock):
+    with clock.open(tmp_path / 'subject') as journal:
+        journal.tighten_remaining(0)
+        assert journal.remaining('end') == 0
+        assert not journal.reserve('late-search', kind='search')
+        assert not journal.reserve('late-final', kind='reconcile')
+        assert journal.budget()['evaluations'] == 0
+
+
+@pytest.mark.parametrize('remaining', [600., 60., .06])
+def test_dispatcher_window_scales_all_default_phases_and_survives_resume(tmp_path, clock, remaining):
+    root = tmp_path / 'short-window'
+    requested = Limits()
+    expected = schedule_limits(remaining)
+    with clock.open(root, limits=requested) as journal:
+        assert journal.tighten_remaining(remaining) == expected
+        assert journal.limits == requested
+        assert journal.remaining('collect') == expected.collect
+        assert journal.remaining('search') == expected.search
+        assert journal.deadline('end') == 1000 + remaining
+        assert not journal.reserve('oversized', kind='search', search_seconds=expected.search + 1)
+        assert journal.reserve('within-window', kind='search', search_seconds=expected.search)
+    clock.advance(remaining / 2)
+    with clock.open(root, limits=requested) as resumed:
+        assert resumed.tighten_remaining(7200) == expected
+        assert resumed.tighten_remaining(None) == expected
+        assert resumed.deadline('end') == 1000 + remaining
+        assert resumed.remaining('end') == pytest.approx(remaining / 2)
+        assert resumed.remaining('search') == pytest.approx(expected.search - remaining / 2)
+
+
+def test_shorter_window_treats_custom_phase_arguments_as_ceilings(tmp_path, clock):
+    requested = Limits(collect=100, search=200, drain=2, cleanup=1)
+    with clock.open(tmp_path / 'ceilings', limits=requested) as journal:
+        assert journal.tighten_remaining(600) == replace(requested, end=600)
+        assert journal.limits == requested
+
+
+def test_full_window_preserves_explicit_phase_configuration(tmp_path, clock):
+    with clock.open(tmp_path / 'full-window', limits=LIMITS) as journal:
+        assert journal.tighten_remaining(None) == LIMITS
+        assert journal.tighten_remaining(100) == LIMITS
+        assert journal.get('effective_limits') is None
+
+
+def test_allocated_child_tightens_absolute_offsets_without_reapplying_phase_gaps(tmp_path, clock):
+    requested = Limits(end=600, collect=125, search=175, drain=5, cleanup=5)
+    root = tmp_path / 'allocated-child'
+    with clock.open(root, limits=requested) as journal:
+        effective = journal.tighten_remaining(500, rescale=False)
+        assert effective == replace(requested, end=500)
+        assert journal.remaining('collect') == 125
+        assert journal.remaining('search') == 175
+    clock.advance(100)
+    with clock.open(root, limits=requested) as resumed:
+        assert resumed.tighten_remaining(400, rescale=False) == effective
+        assert resumed.remaining('collect') == 25
+        assert resumed.remaining('search') == 75
+        assert resumed.remaining('end') == 400

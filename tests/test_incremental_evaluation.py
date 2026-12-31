@@ -122,7 +122,7 @@ def qasan_cases(pool, tmp_path, monkeypatch):
         return (None if gap else SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=1),
                 f'[patch] [id {selection.id}] [br {branch}] [v 0]\n'.encode(), 'timeout' if gap else None)
 
-    monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args: SimpleNamespace(probe=probe))
+    monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args, execution_policy=None: SimpleNamespace(probe=probe, close=lambda: None))
     return SimpleNamespace(admit=admit_case, calls=calls, failures=failures)
 
 

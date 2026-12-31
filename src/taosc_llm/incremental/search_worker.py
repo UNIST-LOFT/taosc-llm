@@ -28,10 +28,16 @@ class CoordinatedSession(Session):
         self.request = request
         self.emit = emit
         self.stopped = stopped
+        self.evaluator.configure_policy(request.get('execution_policy'))
         self.evaluator.check_admission = self.boundary
         self.evaluator.replay_deadline = request['deadline']
         self.evaluator.retain_assessment = True
         self._model_cancelled = stopped
+        self._llm_slots = request.get('llm_slots')
+        slot_dir = request.get('llm_slot_dir')
+        self._llm_slot_dir = Path(slot_dir) if slot_dir is not None else None
+        if request.get('static_source') is not None:
+            self.static_source = Path(request['static_source'])
         reservation = self.archive.state('coordinator_reservation')
         pending = (None if reservation is None else {
             'epoch_id': reservation['epoch_id'], 'candidate': reservation['candidate']})
@@ -84,6 +90,9 @@ class CoordinatedSession(Session):
                         self.archive.record(report)
                         self._withdraw_veto(candidate)
                     self._settle_proposal(candidate)
+                    self._search_accounting['host_assessment_reuses'] = self._search_accounting.get('host_assessment_reuses', 0) + 1
+                    self._search_accounting['host_admissions'] = self.archive.state('coordinator_admissions', 0)
+                    self.archive.set_state('search_accounting', self._search_accounting)
                     if reservation is None:
                         self.archive.set_state('pending', None)
                     self.emit('evaluated', self, report)
@@ -153,6 +162,12 @@ class CoordinatedSession(Session):
 def operate(session, request, emit, stopped):
     session.configure(request, emit, stopped)
     session.advance(request['epoch_id'], recheck=False)
+    if request['kind'] == 'feedback':
+        result = dict(request['result'])
+        session._session_feedback_enabled = True
+        session.finish_feedback(result, deadline=request['deadline'])
+        session._refresh_search_policy(result)
+        return {key: result[key] for key in ('session_feedback', 'search_policy', 'provider_accounting')}
     if request['kind'] == 'reconcile':
         pending_candidate = session.archive.state('pending')
         if not session._pending:
@@ -195,6 +210,10 @@ def operate(session, request, emit, stopped):
             result.update(status='evaluated', reason='final-pool-reconciled', candidate=publish(session, selected))
         else:
             withdraw(session)
+        session._retain_selected_operation()
+        session._refresh_search_policy(result)
+        session.archive.set_state('reconciled_result', result)
+        _atomic(session.output / 'search.json', _json(result))
         return result
     options = dict(request['search'])
     if options.get('provider_env') is not None:
@@ -245,7 +264,9 @@ def main(argv=None):
             if session is None:
                 session = stack.enter_context(CoordinatedSession(pool, epoch_id=request['epoch_id'],
                     output=Path(binding['output']), cache_dir=Path(binding['cache']),
-                    shortlist_size=binding['shortlist_size']))
+                    shortlist_size=binding['shortlist_size'], execution_policy=binding.get('execution_policy')))
+                if binding.get('static_source') is not None:
+                    session.static_source = Path(binding['static_source'])
 
             def emit(state, current, report=None):
                 incumbent = current.incumbent
@@ -257,7 +278,9 @@ def main(argv=None):
                           'incumbent_qualification': None if incumbent is None else incumbent.qualification,
                           'pending': current.archive.state('pending'),
                           'recheck': current.archive.state('recheck'),
-                          'reconciliation_cost': current._reconciliation_cost(), 'verified': False}
+                          'reconciliation_cost': current._reconciliation_cost(),
+                          'provider_accounting': current.archive.state('provider_accounting', {}),
+                          'search_policy': current.archive.state('search_policy'), 'verified': False}
                 if report is not None:
                     current.archive.set_state('coordinator_last_evaluation', {
                         'id': report.evaluation_id, 'candidate': report.candidate.id,
@@ -290,6 +313,8 @@ def main(argv=None):
                         'epoch_id': session.epoch_id, 'report': checkpoint.to_dict(),
                         'verified': False, 'final_pool_winner': False}))
                 emit('complete', session)
+                if request['kind'] == 'feedback':
+                    _atomic(root / 'feedback.json', _json({'id': handled, **result}))
                 if request['kind'] == 'search':
                     result = {key: result[key] for key in ('status', 'epoch_id', 'reason', 'verified')}
                 _atomic(root / 'response.json', _json({'id': handled, 'result': result,

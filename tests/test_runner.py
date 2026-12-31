@@ -1064,6 +1064,7 @@ def observation_contract(tmp_path, monkeypatch, selected_contract):
         output = Path(values[values.index("--output-dir") + 1])
         source = output / "observation-plan.json"
         plan = {"schema_version": 1, "analysis_status": contract["planner_status"], "slots": [],
+                'collection': {'status': 'complete', 'cases': []},
                 "patch_location": selected["patch_location"], "artifact_orig_sha256": selected["concrete"]["original_sha256"],
                 "fault_reference": values[values.index("--fault-reference") + 1],
                 "concrete_source": {"minimizer_sha256": selected["concrete"]["minimizer_sha256"],
@@ -1104,6 +1105,35 @@ def test_generated_observation_forwarding_preserves_selected_oracle(
     assert record["patch_selection"]["target"]["fault_addr"] == 0x401020
     assert (work / "patch-selection.json").read_bytes() == before
     assert not (work / "observation-plan.json").exists() and "dataset" not in record
+
+
+def test_generated_successful_observation_receipt_keeps_source_kind(
+        tmp_path, monkeypatch, capsys, observation_contract):
+    from taosc_llm import runner
+
+    contract = observation_contract
+    contract['planner_status'] = 'no_additional_separating_slot'
+    stage = runner.Experiment.stage
+
+    def stop_at_build(experiment, name, *args, **kwargs):
+        if name == 'prepare-cached':
+            raise runner.StageFailure('captured admitted observation plan')
+        return stage(experiment, name, *args, **kwargs)
+
+    command = runner._python
+    monkeypatch.setattr(runner, '_python', lambda module, *values:
+        command(module, *values) if module == 'binradar.plan_observations' else [module])
+    monkeypatch.setattr(runner.Experiment, 'stage', stop_at_build)
+    output = tmp_path / 'generated-run'
+    assert main(['--workdir', str(contract['workdir']), '--plan-observations',
+                 '--stop-after', 'generation', '--output', str(output)]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record['error'] == 'captured admitted observation plan'
+    plan = record['observation_plan']
+    assert plan['source'] == 'generated'
+    assert plan['diagnostic_source'] == str(output / 'observation-analysis/observation-plan.json')
+    assert plan['path'] == str(output / 'observation-analysis/admitted-observation-plan.json')
+    assert plan['k0_fallback'] is False and plan['binding']['count'] == 0
 
 
 @pytest.mark.parametrize("subject_option", [None, "--subject", "--subject="])
@@ -1469,7 +1499,7 @@ def test_invalid_prepared_run_never_replans_rebuilds_or_starts_a_producer(
         (c["workdir"] / "patch-selection.json").write_text(json.dumps(c["selection"]))
     elif defect == "plan":
         # A valid K=0 plan with the same runtime binding is not the frozen plan.
-        with (prepared_run / "observation-analysis/observation-plan.json").open("a") as stream:
+        with (frozen / "observation-plan.json").open("a") as stream:
             stream.write("\n")
     elif defect == "symlink":
         path = frozen / "brpatches.sbsv"
@@ -1766,7 +1796,7 @@ def test_generated_diagnostics_never_activate_runtime(
         assert "diagnostic-only" in record["error"]
 
 
-@pytest.mark.parametrize("status", ["initialization-shadow-capacity", "window_overflow", "timeout", "patch-not-reached"])
+@pytest.mark.parametrize("status", ["initialization-shadow-capacity", "window_overflow", "native_reference_unavailable", "patch-not-reached"])
 def test_allow_k0_fallback_prepares_and_reuses_k0_runtime_preserving_status(
         tmp_path, capsys, paired_contract, cache_preparation, status):
     plan_dir, argv = cache_preparation
@@ -1776,11 +1806,16 @@ def test_allow_k0_fallback_prepares_and_reuses_k0_runtime_preserving_status(
     assert record["status"] == "finished" and record["exit_code"] == 0
     plan_info = record["observation_plan"]
     assert plan_info["analysis_status"] == status
+    assert plan_info["source"] == "generated"
+    assert plan_info["diagnostic_source"] == str(plan_dir / "observation-analysis/observation-plan.json")
+    assert plan_info["path"] == str(plan_dir / "observation-analysis/admitted-observation-plan.json")
     assert plan_info["k0_fallback"] is True
     assert plan_info["slots"] == 0
     assert plan_info["binding"] == {"schema_version": 1, "count": 0, "plan_crc32": 0, "plan_sha256": "0" * 64}
     saved = json.loads((plan_dir / "observation-analysis/observation-plan.json").read_text())
-    assert saved["analysis_status"] == status and saved["k0_fallback"] is True and saved["slots"] == []
+    assert saved['analysis_status'] == status and 'k0_fallback' not in saved and saved['slots'] == []
+    admitted = json.loads((plan_dir / 'observation-analysis/admitted-observation-plan.json').read_text())
+    assert admitted['analysis_status'] == status and admitted['k0_fallback'] is True and admitted['slots'] == []
     assert (plan_dir / "prepared/manifest.json").is_file()
 
     # Downstream --prepared-run consumer authenticates the k0_fallback preparation
@@ -1799,6 +1834,60 @@ def test_allow_k0_fallback_prepares_and_reuses_k0_runtime_preserving_status(
     assert consumed["replay_socket"] is None
     stage_names = [stage["name"] for stage in consumed["attempts"][-1]["stages"]]
     assert "binradar" not in stage_names and "ready" not in stage_names and "shutdown" not in stage_names
+
+
+@pytest.mark.parametrize('reason', ['timeout', 'process_error', 'collection_budget_exhausted'])
+def test_generated_k0_rejects_probe_failure_hidden_by_nonfatal_summary(
+        tmp_path, capsys, observation_contract, reason):
+    contract = observation_contract
+    selected = contract['selection']
+    contract['planner_status'] = 'native_reference_unavailable'
+    plan = {'schema_version': 1, 'analysis_status': 'native_reference_unavailable', 'slots': [],
+            'patch_location': selected['patch_location'],
+            'artifact_orig_sha256': selected['concrete']['original_sha256'],
+            'collection': {'status': 'native_reference_unavailable', 'cases': [],
+                           'representative_probe': {'status': 'unavailable', 'reason': reason}}}
+    contract['planner_payload'] = json.dumps(plan)
+    output = tmp_path / 'run'
+    assert main(['--workdir', str(contract['workdir']), '--stop-after', 'preparation',
+                 '--allow-k0-fallback', '--output', str(output)]) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record['status'] == 'failed' and 'diagnostic-only' in record['error']
+    assert record['observation_plan']['analysis_status'] == 'native_reference_unavailable'
+    assert 'k0_fallback' not in record['observation_plan']
+    assert json.loads((output / 'observation-analysis/observation-plan.json').read_bytes()) == plan
+    assert not (output / 'observation-analysis/admitted-observation-plan.json').exists()
+    assert not (output / 'prepared').exists()
+
+
+@pytest.mark.parametrize('unfinished', [None, 'representative-probe', 'excluded-attempt'])
+def test_generated_k0_normal_target_fault_preserves_execution_eligibility(tmp_path, unfinished):
+    from taosc_llm.generated_plan import admit_generated_plan
+
+    normal_fault = {'status': 'excluded', 'reason': 'normal_target_fault'}
+    collection = {'status': 'native_reference_unavailable',
+        'representative_probe': {'status': 'unavailable', 'reason': 'native_reference_unavailable'},
+        'cases': [{**normal_fault, 'attempts': [dict(normal_fault)]}]}
+    if unfinished == 'representative-probe':
+        collection['representative_probe'] = {'status': 'unavailable', 'reason': 'timeout'}
+    elif unfinished == 'excluded-attempt':
+        collection['cases'][0]['attempts'].append({'status': 'unavailable', 'reason': 'process_error'})
+    plan = {'schema_version': 1, 'analysis_status': 'native_reference_unavailable', 'slots': [],
+            'artifact_orig_sha256': 'a' * 64, 'patch_location': '0x401000', 'collection': collection}
+    source, output = tmp_path / 'diagnostic.json', tmp_path / 'admitted.json'
+    source.write_text(json.dumps(plan))
+    saved = source.read_bytes()
+    if unfinished is not None:
+        with pytest.raises(ValueError, match='diagnostic-only'):
+            admit_generated_plan(source, output, allow_k0=True, original_target=True)
+        assert not output.exists()
+    else:
+        with pytest.raises(ValueError, match='diagnostic-only'):
+            admit_generated_plan(source, output, allow_k0=True, original_target=False)
+        receipt = admit_generated_plan(source, output, allow_k0=True, original_target=True)
+        assert receipt['scope'] == 'SYSTEM' and receipt['k0_fallback'] is True
+        assert json.loads(output.read_bytes())['collection'] == collection
+    assert source.read_bytes() == saved
 
 
 def test_allow_k0_fallback_still_rejects_execution_error(tmp_path, capsys, observation_contract):

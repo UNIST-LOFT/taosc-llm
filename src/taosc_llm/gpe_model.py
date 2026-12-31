@@ -96,6 +96,10 @@ def tool_definitions():
     choice = lambda values: {'type': 'string', 'enum': list(values)}
     specs = (
         ('get_gpe_context', 'Frozen plan, grammar, counts and incumbent; no paths or execution.', {}, ()),
+        ('get_gpe_analysis', 'Read only host-frozen procedure instructions, references or decompilation. '
+         'No analysis launch or arbitrary path. Use the issued cursor with the same procedure/view/site.',
+         {'procedure_id': identifier, 'view': choice(('instructions', 'references', 'decompilation')),
+          'site': choice(('patch', 'destination')), 'cursor': cursor}, ('procedure_id', 'view')),
         ('list_gpe_cases', 'List at most 64 epoch cases. Continue with the issued cursor and unchanged filters.',
          {'domain': choice(('system', 'function')), 'scope': choice(('target', 'normal', 'other-crash')),
           'cursor': cursor}, ()),
@@ -239,7 +243,30 @@ class ToolSession:
         self.projection['frozen_plan']['signed_observations'] = str(self.generation.plan.signed_observations)
         for operand in self.projection['frozen_plan']['operands']:
             operand['value'] = str(operand['value'])
+        self.static = getattr(session, '_static_context', None)
+        self.projection['analysis'] = (self.static.inventory() if self.static is not None else {
+            'availability': 'unavailable', 'procedures': [], 'note': 'Host-frozen static analysis unavailable'})
+        self.projection['previous_proposals'] = list(getattr(session, '_model_feedback', ()))
+        poc_id = getattr(getattr(session, 'epoch', None), 'poc_case_id', None)
+        poc = self._cases.get(poc_id)
+        original = getattr(getattr(poc, 'entry', None), 'original', {})
+        self.projection['original_poc'] = {
+            'case_id': poc_id if poc is not None else None,
+            'classification': original.get('classification'),
+            'diagnostics': (self.static.diagnostic() if self.static is not None else {
+                'availability': 'unavailable', 'note': 'Frozen original diagnostic view unavailable'})}
+        self.projection['evidence_channels'] = {
+            'original': 'Authenticated original classification; never candidate activity',
+            'neutral': 'Frozen original-instruction execution on this artifact',
+            'offline': 'Counterfactual prediction; no host execution authority',
+            'host': 'Host-authorized candidate execution and authenticated cache reuse'}
         self._initial_issued = {}
+        delivered = {poc_id} if poc is not None else set()
+        for item in self.projection['previous_proposals']:
+            delivered.update(row['case_id'] for row in item.get('counterexamples', ())
+                             if row.get('case_id') in self._cases)
+        if delivered:
+            self._initial_issued['evidence'] = delivered
         incumbent = session.incumbent
         if incumbent is not None:
             result = self._retain(incumbent, self._initial_issued)
@@ -401,6 +428,23 @@ class ToolSession:
             if name == 'get_gpe_context':
                 result = {'context': self.projection}
                 issued = self._initial_issued
+            elif name == 'get_gpe_analysis':
+                if self.static is None:
+                    raise ToolError('not_available', 'host-frozen static analysis unavailable')
+                if arguments['procedure_id'] not in self.static.procedures:
+                    raise ToolError('out_of_scope', 'procedure was not admitted by the host')
+                query = ('analysis', arguments['procedure_id'], arguments['view'], arguments.get('site'))
+                offset = self._offset(query, arguments.get('cursor'))
+                result = self.static.view(query[1], query[2], site=query[3], offset=offset)
+                next_offset = result.pop('next_offset', None)
+                result.pop('evidence_id', None)
+                if next_offset is not None:
+                    token = 'p-' + secrets.token_hex(12)
+                    issued.setdefault('cursors', {})[token] = (query, next_offset)
+                    result['next_cursor'] = token
+                handle = 'a-' + secrets.token_hex(12)
+                result['evidence_id'] = handle
+                issued.setdefault('evidence', set()).add(handle)
             elif name == 'list_gpe_cases':
                 query = ('list', arguments.get('domain'), arguments.get('scope'))
                 offset = self._offset(query, arguments.get('cursor'))
@@ -488,28 +532,194 @@ class ModelOperationCancelled(ValueError):
     """The host cancelled this operation, without model abstention."""
 
 
+def _account(session, **increments):
+    stats = getattr(session, '_provider_stats', None)
+    if stats is None:
+        stats = session._provider_stats = {}
+    def merge(target, values):
+        for key, value in values.items():
+            if isinstance(value, dict):
+                merge(target.setdefault(key, {}), value)
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                target[key] = target.get(key, 0) + value
+    merge(stats, increments)
+    archive = getattr(session, 'archive', None)
+    if archive is not None:
+        archive.set_state('provider_accounting', stats)
+
+
+class _RetainedOperation:
+    """The original live Pi session waits slot-free for one frozen host decision."""
+
+    def __init__(self, cancelled):
+        from concurrent.futures import Future
+        self.cancelled = cancelled
+        self.proposal = Future()
+        self.decision = Future()
+        self.thread = None
+        self.statement = None
+        self.epoch_id = None
+        self.feedback = None
+
+    def finish(self, prompt=None, *, deadline=None):
+        started = time.monotonic()
+        if prompt is None:
+            self.cancelled.set()
+            deadline = time.monotonic() + 1.0
+        if not self.decision.done():
+            self.decision.set_result((prompt, deadline))
+        self.thread.join()  # adapter cancellation/exit is acknowledged before reuse
+        feedback = self.feedback or {'status': 'skipped', 'reason': 'original-session-unavailable'}
+        feedback.setdefault('elapsed_seconds', max(0., time.monotonic() - started))
+        return feedback
+
+
 def propose(session, provider_env: Path, directory: Path, *, deadline: float,
             cancelled=None) -> str | None:
-    """Run one fresh Pi operation; only an explicit abstention returns None.
+    """Run only host-authorized provider work under a cancellable worker lease."""
+    from contextlib import ExitStack
+    from .llm_slots import LlmSlots, default_slot_dir
 
-    ``directory`` is the caller's fresh private host operation directory. Host
-    deadlines/cancellation and invalid proposals have distinct exceptions.
-    No credential is passed through prompts, argv or tool results.
-    """
+    from threading import Event
+    stopped = Event()
+    epoch, revision = session.epoch_id, session.scope_revision
+
     def boundary():
-        if cancelled is not None and cancelled():
+        if (stopped.is_set() or session.epoch_id != epoch or session.scope_revision != revision
+                or (cancelled is not None and cancelled())):
             raise ModelOperationCancelled('model-operation-cancelled')
         if time.monotonic() >= deadline:
             raise ModelOperationDeadline('model-operation-deadline')
 
     boundary()
     provider = load_provider(provider_env)
+    session._provider_configuration = {key: getattr(provider, key) for key in (
+        'model', 'context_window', 'max_tokens', 'timeout_seconds', 'max_turns',
+        'max_tool_calls', 'reasoning_effort', 'openrouter_provider', 'openrouter_quantizations')
+        if hasattr(provider, key)}
+    boundary()
+    from .gpe_context import prepare
+    prepare(session, deadline=deadline, check=boundary)
     boundary()
     tools = ToolSession(session, max_tool_calls=provider.max_tool_calls)
+    retained = _RetainedOperation(stopped) if getattr(session, '_session_feedback_enabled', False) else None
+    accounted = False
+
+    def account_terminal(terminal):
+        nonlocal accounted
+        if not accounted:
+            _account(session, requests=terminal.get('request_count', 0),
+                     usage=terminal.get('usage') or {},
+                     model_turns=terminal.get('model_turns', 0),
+                     tool_calls=terminal.get('tool_calls', 0))
+            accounted = True
+    lease = ExitStack()
+    active = None
+    guard = None
+    slot_descriptor = None
+    provider_pid = None
+
+    def provider_started(pid):
+        nonlocal guard, provider_pid
+        if retained is None or not retained.proposal.done():
+            boundary()
+        provider_pid = pid
+        if slot_descriptor is not None:
+            from .llm_slot_guard import ProviderLeaseGuard
+            guard = ProviderLeaseGuard(pid, slot_descriptor)
+
+    tools.provider_started = provider_started
+
+    def admit(check, *, review=False):
+        nonlocal active, slot_descriptor
+        queued = time.monotonic()
+        capacity = getattr(session, '_llm_slots', None)
+        try:
+            try:
+                if capacity is not None:
+                    pool = LlmSlots(getattr(session, '_llm_slot_dir', None) or default_slot_dir(), capacity)
+                    slot_descriptor, _ = lease.enter_context(pool.acquire(check))
+                check()  # epoch/deadline may have changed while queued
+                if review and provider_pid is not None:
+                    provider_started(provider_pid)
+            finally:
+                _account(session, queue_wait_seconds=max(0., time.monotonic() - queued))
+            active = time.monotonic()
+            _account(session, **{'review_operations' if review else 'operations_started': 1})
+        except BaseException:
+            release()
+            raise
+
+    def release():
+        nonlocal active, guard, slot_descriptor
+        try:
+            if guard is not None:
+                current, guard = guard, None
+                current.release()
+        finally:
+            try:
+                if active is not None:
+                    started, active = active, None
+                    _account(session, active_provider_seconds=max(0., time.monotonic() - started),
+                             released_capacity=1 if getattr(session, '_llm_slots', None) is not None else 0)
+            finally:
+                try:
+                    lease.close()
+                finally:
+                    slot_descriptor = None
+
+    def validate(terminal):
+        if terminal['type'] != 'turn_complete':
+            code = terminal['error_code']
+            if code == 'host_evaluation_timeout' or (code == 'timeout' and time.monotonic() >= deadline):
+                raise ModelOperationDeadline('model-operation-deadline')
+            raise bridge.AdapterError('GPE Pi operation failed: ' + code)
+        boundary()
+        try:
+            statement = tools.validate_final(terminal['final_text'])
+        except (ValueError, RecursionError) as error:
+            tools._check()
+            raise InvalidProposal('invalid or ungrounded GPE proposal') from error
+        boundary()
+        return statement
+
+    async def completed(terminal):
+        # run_adapter validates remote_settled before this callback. Pi is now
+        # idle and cannot call the provider until the host sends host_outcome.
+        account_terminal(terminal)
+        release()
+        try:
+            statement = validate(terminal)
+        except BaseException as error:
+            retained.proposal.set_exception(error)
+            tools.close()
+            return bridge.FinalReview(None, deadline=time.monotonic() + 1.0)
+        retained.statement, retained.epoch_id = statement, epoch
+        tools.close()  # no old citations/tools survive the settled proposal
+        retained.proposal.set_result(statement)
+        prompt, review_deadline = await asyncio.wrap_future(retained.decision)
+        if prompt is None:
+            retained.feedback = {'status': 'skipped', 'reason': 'not-selected'}
+            return bridge.FinalReview(None, deadline=review_deadline)
+
+        def review_boundary():
+            if review_deadline is None or time.monotonic() >= review_deadline:
+                raise ModelOperationDeadline('review-deadline')
+            if stopped.is_set() or (cancelled is not None and cancelled()):
+                raise ModelOperationCancelled('review-cancelled')
+
+        try:
+            # A cancellable synchronous wait cannot outlive the lease owner.
+            admit(review_boundary, review=True)
+        except (ModelOperationDeadline, ModelOperationCancelled):
+            retained.feedback = {'status': 'skipped', 'reason': 'review-deadline-or-cancelled'}
+            return bridge.FinalReview(None, deadline=time.monotonic() + 1.0)
+        return bridge.FinalReview(prompt, deadline=review_deadline)
 
     async def adapter(command):
+        kwargs = {'on_complete': completed} if retained is not None else {}
         pending = asyncio.create_task(bridge.run_adapter(
-            tools, provider, command, secrets.token_hex(16), directory / 'operation.jsonl',
+            tools, provider, command, secrets.token_hex(16), directory / 'operation.jsonl', **kwargs,
             gpe_prompt=(tools.initial_prompt() + '\nHost client budgets: ' + json.dumps({
                 'max_tool_calls': provider.max_tool_calls, 'max_turns': provider.max_turns,
                 'context_window': provider.context_window, 'max_tokens': provider.max_tokens,
@@ -517,48 +727,102 @@ def propose(session, provider_env: Path, directory: Path, *, deadline: float,
                 + '. All work shares this absolute deadline. At 80% usage, finish with a checked '
                 'statement or abstain. Tools disappear on the final model turn or at the call limit.')))
         try:
-            if cancelled is None:
-                return await pending
             while True:
                 done, _ = await asyncio.wait((pending,), timeout=.1)
                 if done:
                     return pending.result()
-                boundary()
+                if retained is None or not retained.proposal.done():
+                    boundary()
+                elif retained.decision.done():
+                    prompt, review_deadline = retained.decision.result()
+                    if prompt is not None:
+                        if stopped.is_set() or (cancelled is not None and cancelled()):
+                            raise ModelOperationCancelled('review-cancelled')
+                        if review_deadline is not None and time.monotonic() >= review_deadline:
+                            raise ModelOperationDeadline('review-deadline')
         finally:
             if not pending.done():
                 pending.cancel()
                 try:
                     await pending
                 except asyncio.CancelledError:
-                    pass  # run_adapter drains/cancels its owned process first.
+                    pass  # run_adapter drains its process before releasing capacity
 
     async def operation():
         token = bridge._SYNTHESIS_DEADLINE.set(deadline)
         try:
             boundary()
             with bridge.pinned_adapter(bridge.adapter_command()) as command:
+                admit(boundary)
                 terminal = await adapter(command)
-            if terminal['type'] != 'turn_complete':
-                code = terminal['error_code']
-                if code == 'host_evaluation_timeout' or (code == 'timeout' and time.monotonic() >= deadline):
-                    raise ModelOperationDeadline('model-operation-deadline')
-                raise bridge.AdapterError('GPE Pi operation failed: ' + code)
-            boundary()
-            try:
-                statement = tools.validate_final(terminal['final_text'])
-            except (ValueError, RecursionError) as error:
-                tools._check()  # A changed host scope is not a malformed model turn.
-                raise InvalidProposal('invalid or ungrounded GPE proposal') from error
-            boundary()
-            return statement
+            account_terminal(terminal)
+            if retained is not None:
+                if not retained.proposal.done():
+                    retained.proposal.set_result(validate(terminal))
+                frame = terminal.get('session_feedback')
+                if frame is not None:
+                    if frame.get('request_count') is not None:
+                        _account(session, review_requests=frame['request_count'],
+                                 review_usage=frame.get('usage') or {},
+                                 review_model_turns=frame.get('model_turns', 0))
+                    retained.feedback = {'status': 'complete' if frame['type'] == 'feedback_complete' else 'failed',
+                        'reason': frame.get('error_code'), 'usage': frame.get('usage'),
+                        'request_count': frame.get('request_count'), 'model_turns': frame.get('model_turns'),
+                        'remote_settled': frame.get('remote_settled'), 'tool_calls': frame.get('tool_calls', 0)}
+                    if frame['type'] == 'feedback_complete':
+                        try:
+                            path = session.output / 'session-feedback.md'
+                            path.write_text(frame['final_text'])
+                            path.chmod(0o600)
+                        except OSError:
+                            retained.feedback.update(status='failed', reason='feedback-persistence-error')
+                return None
+            return validate(terminal)
+        except ModelOperationCancelled:
+            _account(session, cancellations=1)
+            raise
         except TimeoutError as error:
             if time.monotonic() >= deadline:
                 raise ModelOperationDeadline('model-operation-deadline') from error
             raise
         finally:
-            bridge._SYNTHESIS_DEADLINE.reset(token)
+            # Including failures/cancellation: bridge has drained and killed its
+            # descendant-owning process before this lease can be released.
+            try:
+                release()
+            finally:
+                try:
+                    tools.close()
+                finally:
+                    bridge._SYNTHESIS_DEADLINE.reset(token)
 
-    try:
+    if retained is None:
         return asyncio.run(operation())
-    finally:
-        tools.close()
+
+    def run():
+        try:
+            asyncio.run(operation())
+        except BaseException as error:
+            if not retained.proposal.done():
+                retained.proposal.set_exception(error)
+            else:
+                retained.feedback = {'status': 'failed', 'reason': (
+                    'cancelled' if isinstance(error, ModelOperationCancelled) else
+                    'timeout' if isinstance(error, ModelOperationDeadline) else 'original-session-unavailable')}
+        finally:
+            if not retained.proposal.done():
+                retained.proposal.set_exception(bridge.AdapterError('original session unavailable'))
+
+    from threading import Thread
+    retained.thread = Thread(target=run, name='gpe-original-session')
+    retained.thread.start()
+    try:
+        statement = retained.proposal.result()
+    except BaseException:
+        retained.finish()
+        raise
+    if statement is None:
+        retained.finish()
+    else:
+        session._retained_operations.append(retained)
+    return statement

@@ -1,8 +1,14 @@
 # taosc-llm
 
 Prepared-evidence ERM predicate synthesizer (`ERM generic` and `ERM CWE-805`)
-built on top of **BinRadar >= 0.5.4**. It supports three synthesis modes on the
-same cached runtime (BRCH v4 writes; v3 and v4 reads):
+built on top of **BinRadar >= 0.5.4** (matching local checkout for the shared
+saved-GPE collector `binradar.gpe_collection`; package versions remain unbumped
+until stabilization). The local Guix recipe includes the incremental CLI and
+GPE runtime sources; compatible native peers still need to be supplied and
+deployed separately.
+
+It supports three synthesis modes on the same cached runtime (BRCH v4 writes;
+v3 and v4 reads):
 
 - **`no-llm`** *(default)* — deterministic host-side search (no LLM, no REA/Ghidra required)
 - **`llm`** — iterative refinement via an isolated Pi SDK 1.4.0 session with 7 restricted read/evaluate tools

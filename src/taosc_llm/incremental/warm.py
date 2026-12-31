@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -59,12 +59,16 @@ class WarmRunner:
 
     def __init__(self, pool: EvidencePool, concrete_run: Path, *, workers=4,
                  timeout=60, memory_mb=6144, oracle=Oracle(), priority_ids=(), deadline=None,
-                 execution_deadline=None):
+                 execution_deadline=None, soft_deadline=None, execution_policy=None):
         if deadline is not None and not math.isfinite(deadline):
             raise ValueError('warm admission deadline must be finite')
         if execution_deadline is not None and not math.isfinite(execution_deadline):
             raise ValueError('warm execution deadline must be finite')
+        if soft_deadline is not None and not math.isfinite(soft_deadline):
+            raise ValueError('warm soft deadline must be finite')
         self.deadline = deadline
+        self.soft_deadline = soft_deadline
+        self.execution_policy = pool.evaluation_policy(execution_policy)
         self.execution_deadline = execution_deadline
         if type(workers) is not int or workers <= 0:
             raise ValueError('workers must be a positive integer')
@@ -78,8 +82,10 @@ class WarmRunner:
         self.oracle = system_oracle(pool.generation, oracle)
         self.priority_ids = tuple(priority_ids)
         self._local = threading.local()
+        self._evaluators = []
         self._futures = {}
         self._closed = False
+        self._cutoff_reason = None
         self._executor = None
         self._reader = None
         self._counts = dict(pool._connection.execute(
@@ -234,7 +240,9 @@ class WarmRunner:
         engine = getattr(self._local, 'evaluator', None)
         if engine is None:
             engine = self._local.evaluator = Evaluator(self.pool.generation, cache_bytes=0,
-                                                        execution_deadline=lambda: self.execution_deadline)
+                execution_deadline=lambda: self.execution_deadline,
+                **({'execution_policy': self.execution_policy} if self.execution_policy is not None else {}))
+            self._evaluators.append(engine)
         actual = Selection(NEUTRAL, id=0)
         result = engine.evaluate(entry.case, actual)
         record = result.recording
@@ -312,8 +320,14 @@ class WarmRunner:
 
     def _expired(self):
         now = time.monotonic()
-        return (self.deadline is not None and now >= self.deadline
-                or self.execution_deadline is not None and now >= self.execution_deadline)
+        first, reason = None, None
+        for deadline, cause in ((self.deadline, 'hard-deadline'),
+                (self.soft_deadline, 'warm-soft-timeout'), (self.execution_deadline, 'hard-deadline')):
+            if deadline is not None and now >= deadline and (first is None or deadline < first):
+                first, reason = deadline, cause
+        if first is not None and self._cutoff_reason is None:
+            self._cutoff_reason = reason
+        return first is not None
 
     def _cutoff(self, unsubmitted=()):
         if self._counts.get('pending'):
@@ -372,8 +386,9 @@ class WarmRunner:
             if not self._futures and not follow:
                 break
             wake = next_poll if follow else None
-            if not cutoff and self.deadline is not None:
-                wake = min(wake, self.deadline) if wake is not None else self.deadline
+            for deadline in (self.deadline, self.soft_deadline):
+                if not cutoff and deadline is not None:
+                    wake = min(wake, deadline) if wake is not None else deadline
             delay = None if wake is None else max(0, wake - time.monotonic())
             if self._futures:
                 wait(tuple(self._futures), timeout=delay, return_when=FIRST_COMPLETED)
@@ -384,9 +399,9 @@ class WarmRunner:
                 self.ingest()
                 follow = not (self._legacy or self._reader.closed)
                 next_poll = time.monotonic() + 0.25
-        return self.summary()
+        return self.summary(details=True)
 
-    def summary(self) -> dict:
+    def summary(self, *, details=False) -> dict:
         counts = {state: count for state, count in self._counts.items() if count}
         boundary = self.pool.metadata('concrete_boundary')
         return {'states': counts, 'admitted': sum(counts.values()),
@@ -398,6 +413,11 @@ class WarmRunner:
                 'collection_successful': boundary is not None and boundary.get('terminal_reason')
                                         in ('done', 'wall-time-reached'),
                 'closure_reason': boundary.get('terminal_reason') if boundary else None,
+                'cutoff_reason': self._cutoff_reason,
+                **({'unstarted': [{'case_id': row[0], 'classification': json.loads(row[1])['classification']}
+                    for row in self.pool._connection.execute("SELECT case_id,original_json FROM cases "
+                        "WHERE domain='SYSTEM' AND state='unstarted-at-cutoff' ORDER BY position,case_id")]}
+                    if details else {}),
                 'verified': False}
 
     def close(self):
@@ -410,7 +430,13 @@ class WarmRunner:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._collect()
         finally:
-            self._closed = True
+            try:
+                with ExitStack() as resources:
+                    for engine in self._evaluators:
+                        resources.callback(engine.close)
+            finally:
+                self._evaluators.clear()
+                self._closed = True
 
 
 def _function_pair(pool, case, frame, group, reference, baseline_group, parser, directory):

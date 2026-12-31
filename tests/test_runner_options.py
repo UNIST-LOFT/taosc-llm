@@ -34,7 +34,7 @@ def test_prepared_run_uses_invocation_directory_without_replanning(tmp_path, mon
     args = parse_args(["--mode", mode, "--subject", "subject", "--prepared-run", "plan-run", *extra])
     assert args.prepared_run == tmp_path / "plan-run"
     assert not args.plan_observations
-    assert args.observation_plan == args.prepared_run / "observation-analysis/observation-plan.json"
+    assert args.observation_plan == args.prepared_run / "prepared/observation-plan.json"
     if mode != "llm":
         assert args.search_policy == "stratified-v2"
 

@@ -1675,3 +1675,610 @@ def test_saved_gpe_corrupt_commit_keeps_cache_dependency_and_never_falls_back(tm
     assert report['verified'] is False and report['case_rows'] == []
     assert report['dependencies'] == ((source,) if filename == 'result.json'
                                        else (root / 'result.json', source))
+
+
+def saved_attempt(root, statuses=None):
+    statuses = statuses or {'no-llm': 'evaluated', 'llm': 'evaluated'}
+    receipt = {'format': 'gpe-campaign-attempt-v1', 'attempt_id': root.name,
+               'mode': 'independent', 'source': None, 'execution_policy': {'case_timeout': 180},
+               'schedule': {'subject_timeout': 600}, 'arms': {}}
+    sources = {}
+    for name, status in statuses.items():
+        if status == 'missing':
+            receipt['arms'][name] = {'status': 'missing', 'reason': 'no saved result'}
+            continue
+        publication = saved_gpe_publication(gaps=True, excluded=True)
+        source = saved_gpe_subject(publication if status != 'no_candidate' else None, status=status)
+        source['resource_usage'] = {'child_max_rss_kb': 32}
+        source['llm_slot_wait_seconds'] = 3.5
+        source['observation_plan'] = {'k0_fallback': True, 'reason': 'diagnostic-empty'}
+        path = save(root / name / 'result.json', source)
+        reference = {'path': f'{name}/result.json', 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+        receipt['arms'][name] = {'status': status, 'result': reference}
+        if status == 'evaluated':
+            receipt['arms'][name]['publication'] = {**reference,
+                'generation_id': publication['generation_id'], 'artifact_id': publication['artifact']['sha256'],
+                'descriptor_id': publication['descriptor'], 'scope_digest': publication['scope_digest'],
+                'epoch_id': publication['epoch_id'], 'context': publication['context'],
+                'candidate_id': publication['candidate']['id'], 'corpus_digest': None}
+        sources[name] = source
+    save(root / 'attempt.json', receipt)
+    return receipt, sources
+
+
+def saved_attempt_summary(root, receipt, sources):
+    import os
+
+    output = root / 'verification/verify-1'
+    snapshot = json.loads(json.dumps(receipt))
+    for arm in snapshot['arms'].values():
+        for key in ('result', 'publication'):
+            if key in arm:
+                arm[key]['path'] = os.path.relpath(root / arm[key]['path'], output)
+    if snapshot.get('paired_result'):
+        snapshot['paired_result']['path'] = os.path.relpath(root / snapshot['paired_result']['path'], output)
+
+    def pin(path):
+        return {'path': os.path.relpath(path, output),
+                'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+
+    summary = {'format': 'gpe-verification-summary-v1', 'attempt_id': receipt['attempt_id'],
+               'verification_attempt_id': output.name, 'mode': receipt['mode'],
+               'source': pin(save(output / 'source-attempt.json', snapshot)), 'arms': {}}
+    for name, info in receipt['arms'].items():
+        if not info.get('publication'):
+            summary['arms'][name] = {'status': 'unavailable', 'verdict': 'unavailable',
+                                     'verified': False, 'coverage': 'unavailable',
+                                     'reason': 'no reconciled published candidate'}
+            continue
+        pub = sources[name]['candidate']
+        candidate = pub['candidate']
+        final = {'format': 'gpe-verification-v1', 'schema_version': 1,
+                 'verdict': 'not_rejected', 'verified': True, 'final_observed': True,
+                 'coverage': 'partial', 'source_publication': {
+                     **{key: pub[key] for key in ('generation_id', 'context', 'epoch_id', 'scope_digest')},
+                     'candidate_id': candidate['id'], 'statement': candidate['statement'],
+                     'origin': candidate['origin'], 'descriptor': pub['descriptor'],
+                     'artifact_path': '/missing/not-opened', 'artifact_sha256': pub['artifact']['sha256'],
+                     'sha256': info['publication']['sha256']},
+                 'concrete': {'engine': 'qasan', 'status': 'not_rejected', 'coverage': 'partial'},
+                 'mutation': {'status': 'unavailable', 'coverage': 'unavailable'}}
+        reference = pin(save(output / name / 'gpe-final.json', final))
+        summary['arms'][name] = {'status': 'completed', 'verdict': 'not_rejected',
+                                 'verified': True, 'coverage': 'partial', 'verification': reference}
+    save(output / 'summary.json', summary)
+    return output, summary
+
+
+def saved_collector_campaign(root, attempt_root, receipt, *, summary_root=None, skipped=False):
+    import os
+
+    pin = os.path.relpath(attempt_root / 'attempt.json', root)
+    cells = {stage: {'status': 'ok', 'attempt_id': receipt['attempt_id'], 'attempt_receipt': pin}
+             for stage in ('gpe-no-llm', 'gpe-llm')}
+    if summary_root is not None or skipped:
+        summary_root = summary_root or attempt_root / 'verification/never-started'
+        cells['gpe-verify'] = {'status': 'skipped' if skipped else 'ok',
+                              'attempt_id': receipt['attempt_id'],
+                              'verification_summary': os.path.relpath(summary_root / 'summary.json', root)}
+    save(root / 'manifest.json', {'workflow': 'gpe'})
+    save(root / 'state.json', {'status': 'completed', 'subjects': {'pkg/subject': cells}})
+
+
+@pytest.mark.parametrize('status,publication', [('failed', False), ('interrupted', False),
+    ('error', True), ('cancelled', True), ('evaluated', False)])
+def test_failed_or_withdrawn_receipt_never_resurrects_selected_arm(tmp_path, status, publication):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root)
+    pair = {'format': 'gpe-paired-result-v1', 'schema_version': 1, 'status': 'evaluated',
+            'matched': True, 'generation_id': 'g' * 64, 'final_epoch': 'epoch-1',
+            'scope_digest': 's' * 64, 'resident_id': 'resident-1', 'arms': sources,
+            'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+    path = save(root / 'paired-result.json', pair)
+    receipt['paired_result'] = {'path': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    receipt['mode'] = 'paired'
+    receipt['arms']['llm']['status'] = status
+    if not publication:
+        del receipt['arms']['llm']['publication']
+    save(root / 'attempt.json', receipt)
+    no_llm, llm = collect_all([RunSpec('subject', root)])
+    assert no_llm['candidate_role'] == 'selected' and no_llm['publication_status'] == 'published'
+    assert llm['candidate_role'] == 'checkpoint' and llm['checkpoint_candidate_id']
+    assert llm['candidate_id'] is llm['publication_status'] is llm['artifact_sha256'] is None
+    assert llm['saved_metadata'] == sources['llm'] and llm['verified'] is False
+    assert all(row['matched'] is False and row['pairing_key'] is None for row in (no_llm, llm))
+
+
+@pytest.mark.parametrize('mode,expected', [('all', ['gpe', 'llm']), ('llm', ['llm']), ('gpe', ['gpe'])])
+def test_attempt_inventory_keeps_numbered_runs_and_mode_filters(tmp_path, mode, expected):
+    attempts = tmp_path / 'pkg/subject/work-gpe/attempts'
+    saved_attempt(attempts / 'attempt-A', {'no-llm': 'no_candidate'})
+    saved_attempt(attempts / 'attempt-B', {'no-llm': 'no_candidate'})
+    output = tmp_path / 'pkg/subject/work/out'
+    provider(output / 'taosc-llm-out-1')
+    provider(output / 'taosc-llm-out-10')
+    inventory = tmp_path / 'exp.list'
+    inventory.write_text('pkg/subject\n')
+    assert [spec.directory.name for spec in discover_runs(inventory, workdir='work', runs='all', include_gpe=True)] == [
+        'attempt-A', 'attempt-B', 'taosc-llm-out-1', 'taosc-llm-out-10']
+    destination = tmp_path / 'collected.json'
+    assert main(['--exp', str(inventory), '--workdir', 'work', '--mode', mode, '--format', 'json',
+                 '--output', str(destination)]) == 0
+    rows = json.loads(destination.read_text())['rows']
+    assert [row['mode'] for row in rows] == expected
+    assert all(row['run'] in ('attempt-B', 'taosc-llm-out-10') for row in rows)
+
+
+@pytest.mark.parametrize('slots,fallback', [(0, True), (3, False)])
+def test_actual_plan_admission_and_resource_slot_wait_are_exported(tmp_path, slots, fallback):
+    root = tmp_path / 'saved'
+    source = saved_gpe_subject(saved_gpe_publication())
+    source['plan_admission'] = {'analysis_status': 'window_overflow' if fallback else 'ok',
+        'slots': slots, 'k0_fallback': fallback, 'source': '/saved/diagnostic.json',
+        'reason': 'window_overflow' if fallback else None}
+    source['resource_usage'] = {'llm_slot_wait_seconds': 7.25}
+    save(root / 'result.json', source)
+    row = collect(root)
+    assert row['plan_admission'] == source['plan_admission']
+    assert row['fallback'] is row['observation_fallback'] is fallback
+    assert row['observation_slots'] == slots and row['llm_slot_wait_seconds'] == 7.25
+    stream = io.StringIO()
+    write_output(stream, 'json', [row])
+    assert json.loads(stream.getvalue())['rows'][0]['plan_admission'] == source['plan_admission']
+
+
+@pytest.mark.parametrize('campaign', [False, True])
+def test_relative_saved_directory_rebases_nested_references_once(tmp_path, monkeypatch, campaign):
+    attempt = tmp_path / 'attempt-A'
+    receipt, _ = saved_attempt(attempt, {'no-llm': 'evaluated'})
+    root = attempt
+    if campaign:
+        root = tmp_path / 'campaign'
+        saved_collector_campaign(root, attempt, receipt)
+    monkeypatch.chdir(tmp_path)
+    row, = collect_all([RunSpec('subject', Path(root.name))])
+    assert row['candidate_role'] == 'selected' and row['collection_error'] is None
+
+
+def test_paired_slot_wait_is_not_copied_to_each_arm(tmp_path):
+    root = tmp_path / 'paired'
+    arms = {name: saved_gpe_subject(saved_gpe_publication()) for name in ('no-llm', 'llm')}
+    arms['no-llm']['resource_usage'] = {'llm_slot_wait_seconds': 0}
+    arms['llm']['resource_usage'] = {'llm_slot_wait_seconds': 7.25}
+    save(root / 'paired-result.json', {'format': 'gpe-paired-result-v1', 'schema_version': 1,
+        'status': 'evaluated', 'matched': True, 'generation_id': 'g' * 64, 'final_epoch': 'epoch-1',
+        'scope_digest': 's' * 64, 'arms': arms, 'llm_slot_wait_seconds': 7.25,
+        'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'})
+    rows = collect_all([RunSpec('subject', root)])
+    assert {row['arm']: row['llm_slot_wait_seconds'] for row in rows} == {'no-llm': 0, 'llm': 7.25}
+    assert sum(row['llm_slot_wait_seconds'] for row in rows) == 7.25
+
+
+@pytest.mark.parametrize('embedded', [False, True])
+def test_attempt_common_fields_preserve_synthesis_and_final_policy_and_source(tmp_path, embedded):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root, {'no-llm': 'evaluated'})
+    source = sources['no-llm']
+    source.update(execution_policy={'case_timeout': 12}, source='synthesis-source')
+    path = save(root / 'no-llm/result.json', source)
+    for key in ('result', 'publication'):
+        receipt['arms']['no-llm'][key]['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    output, summary = saved_attempt_summary(root, receipt, sources)
+    summary['execution_policy'] = {'case_timeout': 99}
+    reference = summary['arms']['no-llm']['verification']
+    path = output / reference['path']
+    final = json.loads(path.read_bytes())
+    final.update(execution_policy={'case_timeout': 3}, source='independent-final')
+    save(path, final)
+    reference['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    path = save(output / 'summary.json', summary)
+    if embedded:
+        receipt['verification_summary'] = {'path': str(path.relative_to(root)),
+            'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+        save(root / 'attempt.json', receipt)
+    synthesis, final = collect_all([RunSpec('subject', root if embedded else output)])
+    assert synthesis['execution_policy'] == {'case_timeout': 12}
+    assert synthesis['source'] == 'synthesis-source'
+    assert final['execution_policy'] == {'case_timeout': 3}
+    assert final['source'] == 'independent-final'
+    assert final['verified'] is True and final['collection_error'] is None
+
+
+@pytest.mark.parametrize('verification,error', [
+    ({'verified': True}, True), ({'status': 'completed'}, True),
+    ({'status': 'error', 'reason': 'FINAL deadline exhausted'}, True),
+    ({'status': 'unavailable', 'reason': 'FINAL deadline exhausted'}, False),
+])
+def test_unpinned_final_uses_verification_payload_not_synthesis_status(tmp_path, verification, error):
+    root = tmp_path / 'attempt-A'
+    receipt, _ = saved_attempt(root, {'no-llm': 'evaluated'})
+    receipt['arms']['no-llm']['verification'] = verification
+    receipt['arms']['no-llm']['reason'] = 'synthesis completed'
+    save(root / 'attempt.json', receipt)
+    synthesis, final = collect_all([RunSpec('subject', root)])
+    assert synthesis['candidate_role'] == 'selected'
+    assert final['verified'] is False and final['final_observed'] is False
+    assert final['matched'] is False and final['pairing_key'] is None
+    assert bool(final['collection_error']) is error
+    if verification.get('reason'):
+        assert final['termination'] == verification['reason']
+        assert final['synthesis_status'] == verification['status']
+
+
+@pytest.mark.parametrize('claim', [{'verified': False}, {'status': 'failed'}, {'verdict': 'rejected'}])
+def test_campaign_nested_final_claims_must_agree_with_pinned_verification(tmp_path, claim):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root, {'no-llm': 'evaluated'})
+    output, summary = saved_attempt_summary(root, receipt, sources)
+    reference = summary['arms']['no-llm']['verification']
+    path = output / reference['path']
+    receipt['arms']['no-llm']['verification'] = {**reference,
+        'path': str(path.relative_to(root)), **claim}
+    save(root / 'attempt.json', receipt)
+    synthesis, final = collect_all([RunSpec('subject', root)])
+    assert synthesis['candidate_role'] == 'selected'
+    assert final['verified'] is False and final['collection_error']
+
+
+def test_embedded_paired_final_gap_cannot_inherit_matched_claim(tmp_path):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root)
+    pair = {'format': 'gpe-paired-result-v1', 'schema_version': 1, 'status': 'evaluated',
+        'matched': True, 'generation_id': 'g' * 64, 'final_epoch': 'epoch-1',
+        'scope_digest': 's' * 64, 'resident_id': 'resident', 'arms': sources,
+        'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+    path = save(root / 'paired-result.json', pair)
+    receipt['mode'] = 'paired'
+    receipt['paired_result'] = {'path': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    output, summary = saved_attempt_summary(root, receipt, sources)
+    summary['arms']['llm'] = {'status': 'unavailable', 'verified': False, 'verdict': 'unavailable',
+                             'reason': 'FINAL allowance exhausted'}
+    path = save(output / 'summary.json', summary)
+    receipt['verification_summary'] = {'path': str(path.relative_to(root)),
+                                       'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    save(root / 'attempt.json', receipt)
+    rows = collect_all([RunSpec('subject', root)])
+    synthesis = next(row for row in rows if row['arm'] == 'llm' and row['evidence_stage'] == 'synthesis')
+    final = next(row for row in rows if row['arm'] == 'llm' and row['evidence_stage'] == 'final')
+    assert synthesis['matched'] is True
+    assert final['verified'] is False and final['matched'] is False and final['pairing_key'] is None
+    assert final['termination'] == 'FINAL allowance exhausted'
+
+
+@pytest.mark.parametrize('wait', [None, 0, 7.25])
+def test_paired_provider_accounting_exports_only_each_arms_recorded_wait(tmp_path, wait):
+    root = tmp_path / 'paired'
+    arms = {name: saved_gpe_subject(saved_gpe_publication()) for name in ('no-llm', 'llm')}
+    if wait is not None:
+        arms['llm']['provider_accounting'] = {'queue_wait_seconds': wait, 'requests': 0}
+    pair = {'format': 'gpe-paired-result-v1', 'schema_version': 1,
+        'status': 'evaluated', 'matched': True, 'generation_id': 'g' * 64, 'final_epoch': 'epoch-1',
+        'scope_digest': 's' * 64, 'arms': arms,
+        'provider_accounting': {'queue_wait_seconds': 123, 'requests': 1},
+        'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+    save(root / 'paired-result.json', pair)
+    no_llm, llm = collect_all([RunSpec('subject', root)])
+    assert no_llm['llm_slot_wait_seconds'] is None and no_llm['provider_accounting'] is None
+    assert llm['llm_slot_wait_seconds'] == wait
+    assert llm['provider_accounting'] == arms['llm'].get('provider_accounting')
+    stream = io.StringIO()
+    write_output(stream, 'json', [no_llm, llm])
+    exported = json.loads(stream.getvalue())['rows']
+    assert exported[0]['provider_accounting'] is None
+    assert exported[1]['provider_accounting'] == arms['llm'].get('provider_accounting')
+
+
+def test_no_candidate_final_summary_keeps_unavailable_evidence_without_error(tmp_path):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root, {'no-llm': 'no_candidate'})
+    summary_root, _ = saved_attempt_summary(root, receipt, sources)
+    synth, final = collect_all([RunSpec('subject', summary_root)])
+    assert synth['synthesis_status'] == 'no_candidate' and synth['candidate_role'] == 'none'
+    assert final['verified'] is False and final['final_observed'] is False
+    assert final['candidate_id'] is None and final['collection_error'] is None
+
+
+@pytest.mark.parametrize('no_candidate', [False, True])
+def test_skipped_final_ignores_stale_planned_summary_and_keeps_synthesis(tmp_path, no_candidate):
+    root = tmp_path / 'logs/experiment-taosc-llm/campaign'
+    attempt = tmp_path / 'pkg/subject/work-gpe/attempts/attempt-A'
+    receipt, _ = saved_attempt(attempt, {'no-llm': 'no_candidate' if no_candidate else 'evaluated'})
+    saved_collector_campaign(root, attempt, receipt, skipped=True)
+    rows = collect_all([RunSpec('campaign', root)])
+    row, = rows
+    assert row['collection_error'] is None and row['evidence_stage'] == 'synthesis'
+    assert row['candidate_role'] == ('none' if no_candidate else 'selected')
+    report = collect_report(RunSpec('campaign', root))
+    assert all(path.name != 'summary.json' for path in report['dependencies'])
+
+
+def test_campaign_receipt_and_summary_have_one_projection_per_arm_stage(tmp_path):
+    root = tmp_path / 'logs/experiment-taosc-llm/campaign'
+    attempt = tmp_path / 'pkg/subject/work-gpe/attempts/attempt-A'
+    receipt, sources = saved_attempt(attempt)
+    summary_root, _ = saved_attempt_summary(attempt, receipt, sources)
+    saved_collector_campaign(root, attempt, receipt, summary_root=summary_root)
+    rows = collect_all([RunSpec('campaign', root)])
+    assert {(row['arm'], row['evidence_stage']) for row in rows} == {
+        (arm, stage) for arm in ('no-llm', 'llm') for stage in ('synthesis', 'final')}
+    assert len(rows) == 4 and all(row['collection_error'] is None for row in rows)
+    assert all(row['verified'] is True for row in rows if row['evidence_stage'] == 'final')
+
+
+@pytest.mark.parametrize('embedded', [False, True])
+def test_new_receipt_withdrawal_overrides_older_verification_snapshot(tmp_path, embedded):
+    root = tmp_path / 'logs/experiment-taosc-llm/campaign'
+    attempt = tmp_path / 'pkg/subject/work-gpe/attempts/attempt-A'
+    receipt, sources = saved_attempt(attempt)
+    summary_root, _ = saved_attempt_summary(attempt, receipt, sources)
+    receipt['arms']['llm']['status'] = 'interrupted'
+    del receipt['arms']['llm']['publication']
+    if embedded:
+        path = summary_root / 'summary.json'
+        receipt['verification_summary'] = {'path': str(path.relative_to(attempt)),
+                                           'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+    save(attempt / 'attempt.json', receipt)
+    saved_collector_campaign(root, attempt, receipt, summary_root=summary_root)
+    rows = collect_all([RunSpec('campaign', root)])
+    llm = next(row for row in rows if row['arm'] == 'llm' and row['evidence_stage'] == 'final')
+    assert llm['verified'] is False and llm['final_observed'] is False and llm['collection_error']
+    peer = next(row for row in rows if row['arm'] == 'no-llm' and row['evidence_stage'] == 'synthesis')
+    assert peer['candidate_role'] == 'selected' and peer['collection_error'] is None
+
+
+@pytest.mark.parametrize('change', ['aggregate', 'summary-status', 'summary-verified',
+                                     'summary-verdict', 'missing-pin', 'forged-publication'])
+def test_contradictory_final_is_not_credited(tmp_path, change):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root, {'no-llm': 'evaluated'})
+    summary_root, summary = saved_attempt_summary(root, receipt, sources)
+    arm = summary['arms']['no-llm']
+    if change in ('aggregate', 'forged-publication'):
+        path = summary_root / arm['verification']['path']
+        final = json.loads(path.read_bytes())
+        if change == 'aggregate':
+            final['mutation']['status'] = 'rejected'
+        else:
+            arm['publication'] = {'sha256': 'f' * 64}
+            final['source_publication']['sha256'] = 'f' * 64
+        save(path, final)
+        arm['verification']['sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    elif change == 'missing-pin':
+        del arm['verification']
+    elif change == 'summary-status':
+        arm['status'] = 'unavailable'
+    elif change == 'summary-verified':
+        arm['verified'] = False
+    else:
+        arm['verdict'] = 'unavailable'
+    save(summary_root / 'summary.json', summary)
+    rows = collect_all([RunSpec('subject', summary_root)])
+    synth, final = rows
+    assert synth['candidate_role'] == 'selected' and synth['collection_error'] is None
+    assert final['verified'] is False and final['final_observed'] is False and final['collection_error']
+
+
+def test_moved_campaign_and_nested_receipt_paths_resolve_without_rewriting(tmp_path):
+    import os
+    import shutil
+
+    root = tmp_path / 'logs/experiment-taosc-llm/campaign'
+    attempt = tmp_path / 'pkg/subject/work-gpe/attempts/attempt-A'
+    receipt, _ = saved_attempt(attempt, {'no-llm': 'evaluated'})
+    # Older receipts may live in the campaign itself, not the subject tree.
+    for key in ('result', 'publication'):
+        receipt['arms']['no-llm'][key]['path'] = os.path.relpath(
+            attempt / receipt['arms']['no-llm'][key]['path'], root)
+    save(root / 'receipt.json', receipt)
+    save(root / 'manifest.json', {'workflow': 'gpe'})
+    save(root / 'state.json', {'subjects': {'pkg/subject': {'gpe-no-llm': {
+        'status': 'ok', 'attempt_id': receipt['attempt_id'], 'attempt_receipt': 'receipt.json'}}}})
+    old = tmp_path / 'logs/old/experiment-taosc-llm/campaign'
+    old.parent.mkdir(parents=True)
+    root.rename(old)
+    original = (old / 'receipt.json').read_bytes()
+    archived = tmp_path / 'relocated/data'
+    shutil.copytree(tmp_path / 'logs', archived / 'logs')
+    shutil.copytree(tmp_path / 'pkg', archived / 'pkg')
+    shutil.rmtree(tmp_path / 'pkg')
+    row, = collect_all([RunSpec('campaign', archived / 'logs/old/experiment-taosc-llm/campaign')])
+    assert row['candidate_role'] == 'selected' and row['collection_error'] is None
+    assert (archived / 'logs/old/experiment-taosc-llm/campaign/receipt.json').read_bytes() == original
+
+
+@pytest.mark.parametrize('absolute_locator', [False, True])
+@pytest.mark.parametrize('moved_to_old', [False, True])
+def test_preserved_gpe_campaign_resolves_each_archive_locator_once(tmp_path, absolute_locator, moved_to_old):
+    import shutil
+
+    source = tmp_path / 'source'
+    campaign = source / 'logs/experiment-taosc-llm/campaign'
+    attempt = source / 'pkg/subject/work-gpe/attempts/attempt-A'
+    receipt, sources = saved_attempt(attempt, {'no-llm': 'evaluated'})
+    summary_root, _ = saved_attempt_summary(attempt, receipt, sources)
+    saved_collector_campaign(campaign, attempt, receipt, summary_root=summary_root)
+    if absolute_locator:
+        state = json.loads((campaign / 'state.json').read_bytes())
+        for cell in state['subjects']['pkg/subject'].values():
+            for key in ('attempt_receipt', 'verification_summary'):
+                if key in cell:
+                    cell[key] = str((campaign / cell[key]).resolve())
+        save(campaign / 'state.json', state)
+    if moved_to_old:
+        moved = source / 'logs/old/experiment-taosc-llm/campaign'
+        moved.parent.mkdir(parents=True)
+        campaign.rename(moved)
+        campaign = moved
+    archive = tmp_path / 'archive'
+    shutil.copytree(source, archive)
+    archived_campaign = archive / campaign.relative_to(source)
+    shutil.rmtree(source)
+    before = {path: path.read_bytes() for path in archive.rglob('*') if path.is_file()}
+    relocated = []
+    def relocate(path):
+        assert path.is_relative_to(source), f'already destination-relative locator: {path}'
+        relocated.append(path)
+        return archive / path.relative_to(source)
+    report = collect_report(RunSpec('campaign', archived_campaign), relocate=relocate, cases=True)
+    synthesis, final = report['evidence_rows']
+    assert synthesis['candidate_role'] == 'selected' and final['verified'] is True
+    assert synthesis.get('collection_error') is None and final.get('collection_error') is None
+    assert all(path.is_relative_to(archive) for path in report['dependencies'])
+    assert bool(relocated) is absolute_locator
+    assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize('legacy_exists', [False, True])
+def test_default_workdir_discovery_does_not_import_sibling_gpe_attempts(tmp_path, monkeypatch, legacy_exists):
+    monkeypatch.chdir(tmp_path)
+    work = tmp_path / 'pkg/subject/work'
+    if legacy_exists:
+        provider(work / 'out/taosc-llm-out-1')
+    saved_attempt(tmp_path / 'pkg/subject/work-gpe/attempts/attempt-A', {'no-llm': 'no_candidate'})
+    inventory = tmp_path / 'exp.list'
+    inventory.write_text('pkg/subject\n')
+    specs = discover_runs(inventory, workdir='work')
+    assert all(spec.directory.name != 'attempt-A' for spec in specs)
+    if not legacy_exists:
+        assert specs[0].problem == 'missing_workdir'
+    output = tmp_path / 'legacy.json'
+    assert main(['--workdir', 'work', '--runs', 'all', '--format', 'json', '--output', str(output)]) == (
+        0 if legacy_exists else 1)
+    rows = json.loads(output.read_text())['rows']
+    assert all(row['mode'] != 'gpe' for row in rows)
+    for selection in (['--exp', str(inventory)], ['--mode', 'gpe']):
+        assert main([*selection, '--workdir', 'work', '--runs', 'all', '--format', 'json',
+                     '--output', str(output)]) == 0
+        assert any(row['arm'] == 'no-llm' for row in json.loads(output.read_text())['rows'])
+
+
+@pytest.mark.parametrize('output_format,delimiter', [('json', None), ('csv', ','), ('tsv', '\t')])
+def test_gpe_attempt_full_exports_preserve_named_arm_sources_and_saved_fields(tmp_path, output_format, delimiter):
+    root = tmp_path / 'attempt-A'
+    receipt, sources = saved_attempt(root, {'no-llm': 'evaluated', 'llm': 'partial'})
+    rows = collect_all([RunSpec('subject', root)])
+    assert [row['arm'] for row in rows] == ['no-llm', 'llm']
+    assert rows[0]['candidate_role'] == 'selected' and rows[1]['candidate_role'] == 'checkpoint'
+    assert all(row['predicate'] is row['branch_comparable'] is row['target_baselines'] is None for row in rows)
+    stream = io.StringIO()
+    write_output(stream, output_format, rows)
+    exported = (json.loads(stream.getvalue())['rows'] if output_format == 'json'
+                else list(csv.DictReader(io.StringIO(stream.getvalue()), delimiter=delimiter)))
+    for raw, row in zip(exported, rows):
+        source = raw['saved_metadata'] if output_format == 'json' else json.loads(raw['saved_metadata'])
+        assert source == sources[row['arm']]
+        assert raw['attempt_id'] == receipt['attempt_id']
+        assert raw['evidence_stage'] == 'synthesis'
+        for key in ('gpe_summary', 'gpe_checkpoint_summary', 'gpe_case_rows', 'resource_usage',
+                    'llm_slot_wait_seconds', 'observation_plan', 'execution_policy', 'schedule'):
+            value = raw[key] if output_format == 'json' else (
+                json.loads(raw[key]) if isinstance(row[key], (dict, list)) else raw[key])
+            assert value == row[key] or str(value) == str(row[key]) or value == '' and row[key] is None
+    assert rows[1]['gpe_case_rows'][2]['outcome'] is None
+
+
+@pytest.mark.parametrize('status', ['missing', 'no_candidate', 'infrastructure_error', 'partial'])
+def test_gpe_attempt_gaps_keep_own_arm_without_other_arm_candidate(tmp_path, status):
+    root = tmp_path / 'attempt-A'
+    saved_attempt(root, {'no-llm': 'evaluated', 'llm': status})
+    no_llm, llm = collect_all([RunSpec('subject', root)])
+    assert no_llm['candidate_role'] == 'selected' and no_llm['candidate_id']
+    assert llm['candidate_id'] is None and llm['verified'] is False
+    assert llm['arm'] == 'llm' and llm['matched'] is False
+    if status in ('partial', 'infrastructure_error'):
+        assert llm['candidate_role'] == 'checkpoint' and llm['checkpoint_candidate_id']
+    else:
+        assert llm['candidate_role'] == 'none'
+
+
+def test_gpe_attempt_exp_workdir_discovery_preserves_fresh_retry_and_no_sibling(tmp_path):
+    output = tmp_path / 'pkg/subject/work-gpe/attempts'
+    saved_attempt(output / 'attempt-A')
+    saved_attempt(output / 'attempt-B', {'no-llm': 'no_candidate'})
+    exp = tmp_path / 'exp.list'
+    exp.write_text('pkg/subject\n')
+    specs = discover_runs(exp, workdir='work', runs='all', include_gpe=True)
+    assert [spec.directory.name for spec in specs] == ['attempt-A', 'attempt-B']
+    latest = collect_all(discover_runs(exp, workdir='work', runs='latest', include_gpe=True))
+    assert len(latest) == 1 and latest[0]['arm'] == 'no-llm'
+    assert latest[0]['synthesis_status'] == 'no_candidate' and latest[0]['candidate_id'] is None
+
+
+def test_gpe_receipt_hash_mismatch_keeps_missing_dependency_and_other_arm(tmp_path):
+    root = tmp_path / 'attempt-A'
+    receipt, _ = saved_attempt(root)
+    source = root / 'llm/result.json'
+    source.write_text('{}')
+    no_llm, llm = collect_all([RunSpec('subject', root)])
+    assert no_llm['candidate_role'] == 'selected'
+    assert llm['verified'] is False and 'checksum mismatch' in llm['collection_error']
+    source.unlink()
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert source in report['dependencies']
+    assert report['evidence_rows'][1]['candidate_role'] == 'none'
+
+
+def test_gpe_original_neutral_details_preserve_identity_and_no_legacy_metrics(tmp_path):
+    publication = saved_gpe_publication()
+    row = publication['report']['rows'][0]
+    publication['case_details'] = {'format': 'gpe-case-details-v1', 'rows': [
+        {**{key: row[key] for key in ('id', 'domain', 'scope', 'case_identity', 'evidence_id')},
+         'original': {'classification': 'target_crash'},
+         'neutral': {'alignment': 'exact-qasan-fault', 'outcome': 'target'}}]}
+    root = tmp_path / 'saved'
+    save(root / 'candidate.json', publication)
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert report['gpe_case_rows'][0]['original']['classification'] == 'target_crash'
+    assert report['gpe_case_rows'][0]['neutral']['outcome'] == 'target'
+    assert report['gpe_case_rows'][0]['outcome'] == 'normal'
+    assert report['case_rows'] == [] and report['branch_comparable'] is None
+    summary = collect_report(RunSpec('subject', root), cases=False)
+    assert summary['gpe_case_details'] is None and summary['gpe_case_details_available'] is True
+    assert 'original' not in summary['gpe_case_rows'][0]
+    assert summary['gpe_case_rows'][0]['outcome'] == 'normal'
+    publication['case_details']['rows'][0]['evidence_id'] = 'another-observation'
+    save(root / 'candidate.json', publication)
+    invalid = collect_report(RunSpec('subject', root), cases=True)
+    assert invalid['collection_error'] and invalid['verified'] is False
+
+
+@pytest.mark.parametrize('mode', ['llm', 'no-llm'])
+def test_preserved_staged_reports_relocate_absolute_locators_before_containment_checks(tmp_path, mode):
+    import shutil
+    source = tmp_path / 'source'
+    root = source / 'runner'
+    if mode == 'llm':
+        provider(root)
+    else:
+        journal = root / 'result'
+        evaluation_reference = store(journal, evaluation())
+        evaluation_reference['path'] = str(journal / evaluation_reference['path'])
+        result_reference = store(journal, {'engine': 'taosc-llm-no-llm', 'predicate': 'rax < 0',
+            'evaluation': evaluation_reference, 'publication_status': 'matched', 'verified': False,
+            'binradar_verification': 'not_run'})
+        save(root / 'run.json', {'engine': 'taosc-llm-run', 'mode': 'no-llm', 'status': 'finished',
+            'exit_code': 0, 'result_directory': str(journal), 'verified': False,
+            'binradar_verification': 'not_run', 'synthesis': {'predicate': 'rax < 0',
+                'result_record': str(journal / result_reference['path']), 'verified': False}})
+    archive = tmp_path / 'preserved'
+    shutil.copytree(source, archive)
+    before = {path.relative_to(archive): path.read_bytes() for path in archive.rglob('*') if path.is_file()}
+    shutil.rmtree(source)
+    def relocate(path):
+        return archive / path.relative_to(source)
+    report = collect_report(RunSpec('subject', archive / 'runner'), cases=True, relocate=relocate)
+    assert report['collection_error'] is None and report['target_fixed'] == 1
+    assert report['case_rows'][0]['case_id'] == 'system:0'
+    assert all(path.is_relative_to(archive) for path in report['dependencies'])
+    assert {path.relative_to(archive): path.read_bytes() for path in archive.rglob('*') if path.is_file()} == before
+
+
+def test_gpe_terminal_metadata_cannot_dispatch_an_incidental_legacy_runner(tmp_path):
+    root = tmp_path / 'saved'
+    save(root / 'candidate.json', saved_gpe_publication())
+    save(root / 'run.json', {'engine': 'taosc-llm-run', 'mode': 'single',
+        'selection_workdir': '/unavailable/must-not-read', 'patch_selection': {'selection': 'single'}})
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert report['collection_error'] is None and report['mode'] == 'gpe'
+    assert report['candidate_role'] == 'selected'
+    assert all(path.is_relative_to(root) for path in report['dependencies'])

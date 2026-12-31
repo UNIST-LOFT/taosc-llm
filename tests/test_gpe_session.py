@@ -200,7 +200,7 @@ def test_fixed_qasan_trial_uses_decisions_but_manual_proposal_keeps_full_capture
         return (SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=1),
                 f'[patch] [id {selection.id}] [br 1] [v 0]\n'.encode(), None)
 
-    monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args: SimpleNamespace(probe=probe))
+    monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args, execution_policy=None: SimpleNamespace(probe=probe, close=lambda: None))
     session = world.session()
     selected, report, _ = fixed_trials([session], 'synthetic')
     assert selected is session and report.qualification['accepted']

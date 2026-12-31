@@ -88,6 +88,7 @@ class FinalReview:
     """The host verdict is frozen, even if review preparation yielded no prompt."""
 
     prompt: str | None
+    deadline: float | None = None
 
 
 def _synthesis_prompt(context: SynthesisContext, provider: ProviderConfig, *,
@@ -350,6 +351,8 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 # Never forward provider/SDK stderr into logs or terminal.
                 stderr=asyncio.subprocess.DEVNULL, pass_fds=(read_fd,),
                 start_new_session=True, limit=MAX_FRAME + 1)
+            if gpe_prompt is not None and getattr(context, 'provider_started', None) is not None:
+                context.provider_started(process.pid)
             os.close(read_fd)
             read_fd = -1
             with os.fdopen(write_fd, "wb") as pipe:
@@ -387,12 +390,17 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                     effort = provider.reasoning_effort if prompt is not None else None
                     if effort not in (None, 'minimal'):
                         effort = 'low'
+                    review_remaining = (provider.timeout_seconds if review is None or review.deadline is None
+                                        else min(provider.timeout_seconds, review.deadline - time.monotonic()))
+                    if prompt is not None and review_remaining <= 0:
+                        raise TimeoutError('review deadline reached before admission')
                     await send({**envelope, "type": "host_outcome", "request_id": feedback_id,
                                 "review_prompt": prompt, "review_reasoning_effort": effort,
                                 "review_max_tokens": review_max_tokens(provider) if prompt is not None else None})
                     assert process.stdout is not None
                     frame = receive(await asyncio.wait_for(process.stdout.readline(),
-                                                           provider.timeout_seconds + _SETTLEMENT_SECONDS))
+                        max(.001, review_remaining) if review is not None
+                            and review.deadline is not None else provider.timeout_seconds + _SETTLEMENT_SECONDS))
                     record("adapter", frame)
                     common = {*envelope, "type", "request_id", "remote_settled", "request_count",
                               "model_turns", "tool_calls", "usage"}
@@ -428,7 +436,7 @@ async def run_adapter(context: SynthesisContext, provider: ProviderConfig,
                 except (OSError, ValueError, TimeoutError, AdapterError, asyncio.CancelledError) as error:
                     if review is None:
                         raise
-                    if process.returncode is None:
+                    if process.returncode is None and prompt is not None:
                         try:
                             await asyncio.wait_for(cancel_and_drain(), 15)
                         except (OSError, ValueError, TimeoutError, AdapterError, asyncio.CancelledError):

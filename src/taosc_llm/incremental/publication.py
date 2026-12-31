@@ -84,6 +84,9 @@ def _generation(session) -> dict:
     context = _digest([SEMANTICS, generation.generation_id, manifest['files'][artifact.name],
                        encode_binding(binding).hex(), encode_plan(generation.plan).hex(),
                        manifest['policy'], tuple(identity['invocation'])])
+    if manifest.get('execution_policy') or session.pool.execution_policy is not None:
+        from binradar.gpe_policy import execution_identity
+        context = _digest([context, execution_identity(session.evaluator._evaluator.execution_policy)])
     if context != session.pool.context:
         raise ValueError('publication execution context mismatch')
     source_manifest = artifact.parent / 'generation.json'
@@ -92,7 +95,25 @@ def _generation(session) -> dict:
     return {'path': str(source_manifest), 'sha256': cached_sha256(source_manifest)}
 
 
-def _record(session, report: Report, *, origins=None) -> tuple[dict, bytes, dict]:
+def _case_details(session, report):
+    rows = []
+    for row in report.rows:
+        entry = session._cases[row.id].entry
+        detail = {'id': row.id, 'domain': row.domain, 'scope': row.scope,
+                  'case_identity': row.case_identity, 'evidence_id': row.evidence_id,
+                  'original': {key: entry.original[key] for key in ('classification', 'fault', 'oracle', 'attempt')
+                               if key in entry.original},
+                  'neutral': {key: entry.neutral[key] for key in
+                              ('alignment', 'outcome', 'branch_count', 'cross_engine_fault_identity')
+                              if key in (entry.neutral or {})}}
+        for name in ('original', 'neutral'):
+            if len(_json(detail[name])) > 8192:
+                detail[name] = {'availability': 'unavailable', 'reason': 'saved-detail-limit'}
+        rows.append(detail)
+    return {'format': 'gpe-case-details-v1', 'rows': rows}
+
+
+def _record(session, report: Report, *, origins=None, include_details=True) -> tuple[dict, bytes, dict]:
     epoch = session.pool.epoch(session.epoch_id)
     if (report.generation_id != session.generation.generation_id
             or report.context != session.pool.context
@@ -179,6 +200,8 @@ def _record(session, report: Report, *, origins=None) -> tuple[dict, bytes, dict
         'report': report.to_dict(), 'summary': report.summary(),
         'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run',
     }
+    if include_details:
+        record['case_details'] = _case_details(session, report)
     # Paired arms write to different search directories but consume one producer.
     concrete_run = session.pool.metadata('concrete_run')
     if concrete_run is not None:
@@ -191,7 +214,8 @@ def _validate(session, record: dict, *, committed=None) -> None:
             or record.get('format') != _FORMAT or record.get('verified') is not False):
         raise ValueError('incompatible GPE publication')
     report = Report.from_dict(record['report'])
-    expected, _, selector = _record(session, report, origins=record['origins'])
+    expected, _, selector = _record(session, report, origins=record['origins'],
+                                    include_details='case_details' in record)
     if committed is None:
         committed = json.loads((session.output / 'candidate.json').read_bytes())
     if (record != expected

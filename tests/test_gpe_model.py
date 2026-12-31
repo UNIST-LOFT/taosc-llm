@@ -588,7 +588,7 @@ globalThis.fetch = async (input, init) => {
   if (String(input) !== 'https://example.invalid/v1/chat/completions') throw Error('unexpected URL');
   if (body.model !== 'offline-gpe-model') throw Error('wrong model');
   const names = body.tools.map(t => t.function.name).sort();
-  deepStrictEqual(names, ['evaluate_gpe','get_gpe_case','get_gpe_context','get_gpe_result','list_gpe_cases']);
+  deepStrictEqual(names, ['evaluate_gpe','get_gpe_analysis','get_gpe_case','get_gpe_context','get_gpe_result','list_gpe_cases']);
   const texts = body.messages.flatMap(m => typeof m.content === 'string' ? [m.content] :
     (m.content ?? []).map(p => p.text ?? ''));
   const initial = JSON.parse(texts.find(t => t.startsWith('{"context_id":')).split('\nHost client budgets:')[0]);

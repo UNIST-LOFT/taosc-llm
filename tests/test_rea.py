@@ -47,3 +47,34 @@ finally:
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
     assert session.process.returncode == 0
+
+
+@pytest.mark.parametrize('cancelled', [False, True])
+def test_receive_shares_absolute_budget_and_polls_cancellation(tmp_path, monkeypatch, cancelled):
+    from types import SimpleNamespace
+    from taosc_llm import _rea
+    from taosc_llm.gpe_model import ModelOperationCancelled
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(_rea.time, 'monotonic', lambda: clock.now)
+
+    def check():
+        if cancelled and clock.now >= .1:
+            raise ModelOperationCancelled('epoch changed')
+
+    with_selector = ReaSession('unused', tmp_path / 'inert', 'a' * 64, {}, tmp_path,
+                               timeout=30, query_timeout=30, deadline=.25, check=check)
+    with_selector._selector.close()
+    waits = []
+
+    def select_wait(seconds):
+        waits.append(seconds)
+        clock.now += seconds
+        return []
+
+    with_selector._selector = SimpleNamespace(select=select_wait)
+    with_selector.process = SimpleNamespace(stdout=object())
+    expected = ModelOperationCancelled if cancelled else TimeoutError
+    with pytest.raises(expected):
+        with_selector._receive(1, 60)
+    assert clock.now == (.1 if cancelled else .25)
+    assert max(waits) <= .1

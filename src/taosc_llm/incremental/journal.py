@@ -47,10 +47,26 @@ class Limits:
     def __post_init__(self):
         for name in ('end', 'collect', 'search', 'drain', 'cleanup'):
             object.__setattr__(self, name, _nonnegative(getattr(self, name), name))
-        if not 0 <= self.collect <= self.search < self.end:
+        if not (0 <= self.collect <= self.search < self.end
+                or self.end == self.collect == self.search == self.drain == self.cleanup == 0):
             raise ValueError('deadlines require T_collect <= T_search < T_end')
         if type(self.max_evaluations) is not int or self.max_evaluations < 0:
             raise ValueError('max_evaluations must be a nonnegative integer')
+
+
+def schedule_limits(end=7200, *, collect=None, search=None, drain=None, cleanup=None,
+                    max_evaluations=512):
+    """Derive phase offsets inside, rather than in addition to, the subject clock."""
+    end = _nonnegative(end, 'subject timeout')
+    limits = Limits(end=end,
+        collect=end - min(900., end / 8) if collect is None else collect,
+        search=end - min(300., end / 24) if search is None else search,
+        drain=min(60., end / 120) if drain is None else drain,
+        cleanup=min(60., end / 120) if cleanup is None else cleanup,
+        max_evaluations=max_evaluations)
+    if limits.drain <= 0 or limits.cleanup <= 0 or limits.search > end - limits.cleanup:
+        raise ValueError('schedule must leave positive drain and cleanup inside subject timeout')
+    return limits
 
 
 def _host_binding():
@@ -260,11 +276,47 @@ class Journal:
     def remaining(self, boundary='end'):
         return max(0.0, self._boundary(boundary) - self.elapsed())
 
+    def tighten_remaining(self, remaining, *, rescale=True):
+        """Return runtime limits without changing the requested resume configuration.
+
+        Phase arguments are ceilings, not fixed amounts to subtract from a shorter
+        dispatcher window. Persist absolute offsets so resume cannot refund time.
+        """
+        saved = self.get('effective_limits')
+        if self.completed:
+            return self.limits if saved is None else Limits(**saved)
+        end = self.get('hard_end', self.limits.end)
+        if remaining is not None:
+            remaining = _nonnegative(remaining, 'remaining timeout')
+            end = min(end, self.elapsed() + remaining)
+        if end == self.limits.end and saved is None:
+            return self.limits
+        if rescale and end:
+            ceilings = asdict(schedule_limits(end))
+        else:
+            # A destination child already received the parent's remaining phase
+            # offsets. Tighten its hard end without subtracting those gaps again.
+            cleanup = min(self.limits.cleanup, end)
+            search = max(0., end - cleanup)
+            if end and search == end:
+                search = math.nextafter(end, 0.)
+            ceilings = {'collect': search, 'search': search,
+                        'drain': end, 'cleanup': cleanup}
+        effective = {'end': end, 'max_evaluations': self.limits.max_evaluations}
+        for name in ('collect', 'search', 'drain', 'cleanup'):
+            effective[name] = min(getattr(self.limits, name), ceilings[name],
+                                  getattr(self.limits, name) if saved is None else saved[name])
+        if saved != effective or end != self.get('hard_end', self.limits.end):
+            self.checkpoint({'hard_end': end, 'effective_limits': effective}, event='window-tightened')
+        return Limits(**effective)
+
     def _boundary(self, boundary):
         if boundary not in ('collect', 'search', 'end'):
             raise ValueError('unknown subject deadline boundary')
-        return min(getattr(self.limits, boundary),
-                   self.get('reconciliation_reserve', {}).get(boundary, getattr(self.limits, boundary)))
+        effective = self.get('effective_limits')
+        limit = getattr(self.limits, boundary) if effective is None else effective[boundary]
+        return min(limit, self.get('hard_end', self.limits.end),
+                   self.get('reconciliation_reserve', {}).get(boundary, limit))
 
     def deadline(self, boundary='end'):
         point = self._timepoint()
@@ -303,7 +355,7 @@ class Journal:
         spent_seconds = self._metadata(seconds_key) or 0.0
         if (elapsed >= self._boundary(boundary)
                 or spent_evaluations + evaluations > self.limits.max_evaluations
-                or (kind != 'reconcile' and spent_seconds + search_seconds > self.limits.search)):
+                or (kind != 'reconcile' and spent_seconds + search_seconds > self._boundary('search'))):
             return False
         with self._transaction('work-reserved', {'work_id': work_id, 'kind': kind}, point=point) as elapsed:
             self._db.execute('INSERT INTO work VALUES (?,?,?,?,?,NULL,?,NULL)',

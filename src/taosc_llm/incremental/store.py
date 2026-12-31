@@ -16,6 +16,7 @@ import sqlite3
 from types import MappingProxyType
 from typing import Iterator
 
+from binradar.branch_runs import BranchRuns
 from binradar.binradar_capture import decompress_capture_bytes, encode_capture_bytes
 from binradar.gpe_evaluation import (
     SEMANTICS, NEUTRAL, BranchLog, Case, Evaluation, Evaluator, Oracle, Outcome, Recording, Selection,
@@ -87,7 +88,7 @@ def recording_to_data(recording: Recording, *, compressed_capture: bytes | None 
         'case_identity': recording.case_identity, 'oracle_identity': recording.oracle_identity,
         'actual': _selection_to_dict(recording.actual),
         'branch_log': None if log is None else {
-            'selection': _selection_to_dict(log.selection), 'branches': list(log.branches),
+            'selection': _selection_to_dict(log.selection), 'branches': ({'rle': log.branches.encode()} if isinstance(log.branches, BranchRuns) else list(log.branches)),
             'complete': log.complete, 'zero_hits': log.zero_hits},
         'completed': recording.completed,
         'outcome': None if recording.outcome is None else asdict(recording.outcome),
@@ -117,7 +118,8 @@ def recording_from_data(data: dict, capture: bytes | None) -> Recording:
         oracle_identity=data['oracle_identity'], actual=_selection_from_dict(data['actual']),
         capture=capture,
         branch_log=None if log is None else BranchLog(
-            _selection_from_dict(log['selection']), tuple(log['branches']),
+            _selection_from_dict(log['selection']),
+            (BranchRuns.decode(log['branches']['rle']) if isinstance(log['branches'], dict) else tuple(log['branches'])),
             log['complete'], log['zero_hits']),
         completed=data['completed'],
         outcome=None if data['outcome'] is None else Outcome(**data['outcome']),
@@ -169,7 +171,7 @@ def _epoch(payload: str) -> Epoch:
 class EvidencePool:
     def __init__(self, root: Path, generation: Generation, *, create=False,
                  overwrite=False, readonly=False, concrete_run: Path | None = None,
-                 threaded=False):
+                 threaded=False, execution_policy=None):
         if readonly and (create or overwrite):
             raise ValueError('read-only pool cannot create or overwrite')
         self.root = Path(root).resolve()
@@ -180,13 +182,16 @@ class EvidencePool:
         self._writer = None
         self._pinned: Epoch | None = None
         self._counts = self._empty_counts()
+        self._policy_checks = {}
         self._cutoff_count = 0
         self._protect(generation.artifact.parent.resolve())
         if concrete_run is not None:
             self._protect(Path(concrete_run).resolve())
-        # Pool admission is single-use, not a candidate comparison session.
-        self.evaluator = Evaluator(generation, cache_bytes=0)
-        self.context = self.evaluator.context
+        bound = generation.manifest.get('execution_policy')
+        if bound is not None and execution_policy is not None:
+            from binradar.gpe_policy import execution_identity
+            if bound != execution_identity(execution_policy):
+                raise ValueError('execution policy differs from frozen generation')
         try:
             if not readonly:
                 self._writer = _output_lock(self.root)
@@ -209,6 +214,8 @@ class EvidencePool:
                 new = True
             else:
                 new = False
+            if new:
+                self.evaluator = Evaluator(generation, cache_bytes=0, execution_policy=execution_policy)
             if readonly:
                 connection = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True,
                                              isolation_level=None, check_same_thread=not threaded)
@@ -220,13 +227,25 @@ class EvidencePool:
             self._connection = connection
             connection.row_factory = sqlite3.Row
             connection.execute('PRAGMA foreign_keys=ON')
+            saved = None if new else connection.execute(
+                'SELECT identity_json FROM pool_info WHERE id=1').fetchone()
+            previous = None if saved is None else json.loads(saved[0])
+            self.execution_policy = (execution_policy if new else
+                                     (previous or {}).get('execution_policy'))
+            # Historical pools keep their original unbound context. New callers
+            # can bind a receipt without changing any previously admitted cases.
+            if not new:
+                self.evaluator = Evaluator(generation, cache_bytes=0,
+                                           execution_policy=self.execution_policy)
+            self.context = self.evaluator.context
             identity = {'schema_version': _FORMAT, 'semantics': SEMANTICS,
                         'generation_id': self.generation_id, 'context': self.context,
                         'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1}
+            if self.execution_policy is not None:
+                identity['execution_policy'] = self.execution_policy
             if new:
                 self._initialize(identity)
-            saved = connection.execute('SELECT identity_json FROM pool_info WHERE id=1').fetchone()
-            if saved is None or json.loads(saved[0]) != identity:
+            elif previous != identity:
                 raise ValueError('incompatible evidence pool generation/context/semantics')
             # One metadata aggregate on open; ordinary updates maintain deltas.
             for domain, state, label, representative, number in connection.execute('''
@@ -235,9 +254,65 @@ class EvidencePool:
                 self._adjust_counts(domain, state, label, representative, number)
                 if state == 'unstarted-at-cutoff':
                     self._cutoff_count += number
+            self.evaluation_policy(execution_policy)
         except BaseException:
             self.close()
             raise
+
+    def evaluation_policy(self, policy=None):
+        """Use this pool's context convention, rejecting semantic overrides."""
+        if policy is not None:
+            from binradar.gpe_policy import execution_identity
+            requested = execution_identity(policy)
+            saved = execution_identity(self.evaluator.execution_policy)
+            compatible = requested == saved
+            if (not compatible and not self.readonly and self.execution_policy is None
+                    and not self.generation.manifest.get('execution_policy')
+                    and self._connection.execute('SELECT 1 FROM cases LIMIT 1').fetchone() is None
+                    and self._connection.execute('SELECT 1 FROM epochs LIMIT 1').fetchone() is None):
+                engine = Evaluator(self.generation, cache_bytes=0, execution_policy=policy)
+                identity = json.loads(self._connection.execute(
+                    'SELECT identity_json FROM pool_info WHERE id=1').fetchone()[0])
+                identity.update(context=engine.context, execution_policy=policy)
+                try:
+                    self._connection.execute('UPDATE pool_info SET identity_json=? WHERE id=1', (_json(identity),))
+                except BaseException:
+                    engine.close()
+                    raise
+                previous = self.evaluator
+                self.evaluator, self.execution_policy, self.context = engine, policy, engine.context
+                previous.close()
+                self._policy_checks.clear()
+                compatible = True
+            if (not compatible and self.execution_policy is None
+                    and not self.generation.manifest.get('execution_policy')
+                    and all(requested[key] == value for key, value in saved.items()
+                            if key not in ('case_timeout', 'memory_mb'))):
+                # Old contexts encoded these limits in each SYSTEM case, not
+                # in the evaluator context. Check each immutable case once;
+                # later live admissions inspect only appended rowids.
+                limits = requested['case_timeout'], requested['memory_mb']
+                count = self._counts['obligations']
+                checked = self._policy_checks.get(limits, (-1, 0, False, True))
+                if checked[0] != count:
+                    _, position, seen_system, matches = checked
+                    if matches:
+                        for rowid, domain, timeout, memory in self._connection.execute('''
+                                SELECT rowid,domain,json_extract(case_json,'$.timeout'),
+                                       json_extract(case_json,'$.memory_mb')
+                                FROM cases WHERE rowid>? ORDER BY rowid''', (position,)):
+                            position = rowid
+                            if domain == 'SYSTEM':
+                                seen_system = True
+                                if (timeout, memory) != limits:
+                                    matches = False
+                                    break
+                    checked = count, position, seen_system, matches
+                    self._policy_checks[limits] = checked
+                compatible = checked[2] and checked[3]
+            if not compatible:
+                raise ValueError('execution policy differs from frozen evidence; prepare and warm a compatible pool')
+        return policy if policy is not None and self.execution_policy is not None else self.execution_policy
 
     def _protect(self, path: Path) -> None:
         if self.root.is_relative_to(path) or path.is_relative_to(self.root):
@@ -351,12 +426,19 @@ class EvidencePool:
         self.close()
 
     def close(self) -> None:
-        if self._connection is not None:
-            self._connection.close()
-            self._connection = None
-        if self._writer is not None:
-            writer, self._writer = self._writer, None
-            writer.__exit__(None, None, None)
+        try:
+            evaluator = getattr(self, 'evaluator', None)
+            if evaluator is not None:
+                evaluator.close()
+        finally:
+            try:
+                if self._connection is not None:
+                    self._connection.close()
+                    self._connection = None
+            finally:
+                if self._writer is not None:
+                    writer, self._writer = self._writer, None
+                    writer.__exit__(None, None, None)
 
     def metadata(self, name: str) -> object | None:
         row = self._connection.execute('SELECT value_json FROM metadata WHERE name=?',

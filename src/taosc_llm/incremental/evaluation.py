@@ -211,7 +211,7 @@ class EpochEvaluator:
     authenticated neutral evidence. Fresh observations remain durable. Warm
     workers may finish concurrently; their results enter later epochs only.
     """
-    def __init__(self, pool: EvidencePool, cache_dir: Path, *, threaded=False):
+    def __init__(self, pool: EvidencePool, cache_dir: Path, *, threaded=False, execution_policy=None):
         self.pool = pool
         cache_dir = Path(cache_dir).resolve()
         protected = [pool.root, pool.generation.artifact.parent.resolve()]
@@ -220,8 +220,15 @@ class EpochEvaluator:
             protected.append(Path(concrete_run).resolve())
         if any(cache_dir.is_relative_to(path) or path.is_relative_to(cache_dir) for path in protected):
             raise ValueError('candidate cache overlaps an evidence or generation input tree')
-        self._evaluator = Evaluator(pool.generation)
-        self._cache = _Cache(cache_dir, threaded=threaded)
+        self._execution_policy = pool.evaluation_policy(execution_policy)
+        self._evaluator = Evaluator(pool.generation, execution_policy=self._execution_policy)
+        try:
+            if self._evaluator.context != pool.context:
+                raise ValueError('execution policy differs from frozen evidence; prepare and warm a compatible pool')
+            self._cache = _Cache(cache_dir, threaded=threaded)
+        except BaseException:
+            self._evaluator.close()
+            raise
         self._epoch_id = None
         self._entries = ()
         self._scope = None
@@ -234,6 +241,18 @@ class EpochEvaluator:
         # execution key: completing an assessment retires its transient gaps.
         self.assessment_id = None
         self.retain_assessment = False
+
+    def configure_policy(self, execution_policy):
+        execution_policy = self.pool.evaluation_policy(execution_policy)
+        if execution_policy == self._execution_policy:
+            return
+        engine = Evaluator(self.pool.generation, execution_policy=execution_policy)
+        if engine.context != self.pool.context:
+            engine.close()
+            raise ValueError('execution policy differs from frozen evidence; prepare and warm a compatible pool')
+        previous = self._evaluator
+        self._evaluator, self._execution_policy = engine, execution_policy
+        previous.close()
 
     def _assessment_binding(self, epoch_id, candidate, capture=True):
         epoch = self.pool.epoch(epoch_id)
@@ -342,7 +361,10 @@ class EpochEvaluator:
         self.close()
 
     def close(self):
-        self._cache.close()
+        try:
+            self._cache.close()
+        finally:
+            self._evaluator.close()
 
     @staticmethod
     def _capture_case(case, candidate, capture):
@@ -385,7 +407,8 @@ class EpochEvaluator:
     def evaluate(self, epoch_id: str, proposal: str | Selection, *, execute=True, cold=False,
                  capture=True) -> dict:
         epoch = self.pool.epoch(epoch_id)
-        engine = Evaluator(self.pool.generation, cache_bytes=0) if cold else self._evaluator
+        engine = (Evaluator(self.pool.generation, cache_bytes=0, execution_policy=self._execution_policy)
+                  if cold else self._evaluator)
         candidate = engine.selection(proposal) if isinstance(proposal, str) else proposal
         engine._program(candidate)
         if (candidate.statement is not None
@@ -612,7 +635,11 @@ class EpochEvaluator:
                 if (not metadata['completed'] or log is None or not log['complete']
                         or log['selection'] != metadata['actual']):
                     return missing
+                from binradar.branch_runs import BranchRuns
                 branches = log['branches']
+                if isinstance(branches, dict):
+                    branches = BranchRuns.decode(branches['rle'])
+                branch_count = len(branches)
             else:
                 from binradar.gpe_capture import read_capture, encode_binding
                 if resident['gpe_binding'] != encode_binding(self.pool.generation.binding).hex():
@@ -630,8 +657,9 @@ class EpochEvaluator:
                 complete = complete and capture.complete
                 if not complete and resident.get('reuse') == 'full-vector-equivalent':
                     return missing  # No candidate activity from a truncated alias.
-                branches = tuple(frame.branch for frame in capture.records)
-            result = {'hits': len(branches) if complete else None,
+                branch_count = len(capture.records)
+                branches = {frame.branch for frame in capture.records}
+            result = {'hits': branch_count if complete else None,
                       'fired': missing['fired'] or 1 in branches,
                       'trapped': missing['trapped'] or 2 in branches}
             self._cache.db.execute('INSERT OR IGNORE INTO activities VALUES (?,?)',

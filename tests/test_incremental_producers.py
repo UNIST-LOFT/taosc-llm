@@ -33,7 +33,7 @@ def source(tmp_path):
     (source / 'generate-concrete.env').write_text(
         'BINARY=example\nPOC_DIR=input/poc\nPOC_INPUT=input/poc/seed\nTEST_CMD=@@\nPATCH_LOC=0x1000\n')
     for name, value in [('example.orig', 'not an executable'), ('patch-location', '0x1000'),
-                        ('destinations', '0\n0x2000'), ('weakness', 'CWE-369')]:
+                        ('destinations', '0\n0x2000'), ('weakness', 'CWE-369'), ('stack-size', '0\n')]:
         (source / name).write_text(value)
     (source / 'out').mkdir()
     (source / 'out' / 'old-evidence').write_text('not a preparation input')
@@ -204,13 +204,12 @@ def test_generation_inputs_weakness_override_replaces_staged_providers(source, t
 
 
 @pytest.mark.parametrize(('contents', 'extent'), [
-    (None, 0), ('0\n', 0), ('1\n', 1), ('00032\n', 32),
+    ('0\n', 0), ('1\n', 1), ('00032\n', 32),
     (' 8192 \n', 8192), ('1048576\n', 1048576),
 ])
 def test_generation_inputs_retain_staged_stack_extent(source, tmp_path, contents, extent):
     from binradar.general_patch import compile_patch
-    if contents is not None:
-        (source / 'stack-size').write_text(contents)
+    (source / 'stack-size').write_text(contents)
     preparation = Preparation(source, tmp_path / 'subject')
     preparation.stage_source()
     plan = _resolved_generation_plan(preparation)
@@ -219,12 +218,8 @@ def test_generation_inputs_retain_staged_stack_extent(source, tmp_path, contents
         compile_patch(f'if (stack({extent - 1}, 1) == 0) goto error_handling;', plan)
     with pytest.raises(ValueError):
         compile_patch(f'if (stack({extent}, 1) == 0) goto error_handling;', plan)
-    if contents is None:
-        assert not (preparation.workdir / 'stack-size').exists()
-        assert not (source / 'stack-size').exists()
-    else:
-        assert (preparation.workdir / 'stack-size').read_text() == contents
-        assert (source / 'stack-size').read_text() == contents
+    assert (preparation.workdir / 'stack-size').read_text() == contents
+    assert (source / 'stack-size').read_text() == contents
 
 
 @pytest.mark.parametrize('contents', [
@@ -239,6 +234,130 @@ def test_generation_inputs_reject_invalid_staged_stack_extent(source, tmp_path, 
         preparation.generation_inputs()
     assert (source / 'stack-size').read_text() == contents
     assert (preparation.workdir / 'stack-size').read_text() == contents
+
+
+def test_missing_stack_extent_cannot_be_used_as_register_only_generation(source, tmp_path):
+    (source / 'stack-size').unlink()
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    with pytest.raises(ValueError, match='stack-size'):
+        preparation.generation_inputs()
+    assert not (preparation.workdir / 'stack-size').exists()
+
+
+def _stack_coordinator(source, tmp_path):
+    from taosc_llm.incremental.coordinator import Coordinator
+    from taosc_llm.incremental.journal import Limits
+    limits = Limits(end=30, collect=20, search=25, drain=.1, cleanup=.1)
+    coord = Coordinator(tmp_path / 'subject', source=source, system_only=True,
+                        limits=limits, case_timeout=3, poll_interval=.01)
+    coord.root = coord.output / 'runs' / 'stack'
+    coord.control = coord.root / 'control'
+    coord.preparation = Preparation(source, coord.root)
+    coord.preparation.stage_source()
+    return coord
+
+
+def _stack_helper(source, tmp_path, monkeypatch, body):
+    (source / 'stack-size').unlink()
+    (source / 'args').write_text('example @@\n')
+    (source / 'poc').write_text('seed\n')
+    (source / 'example.orig').chmod(0o700)
+    prefix = tmp_path / 'installed'
+    (prefix / 'bin').mkdir(parents=True)
+    (prefix / 'libexec/taosc').mkdir(parents=True)
+    guard = prefix / 'bin/taosc-guard'
+    guard.write_text('#!/bin/sh\nexit 99\n')
+    guard.chmod(0o700)
+    helpers = prefix / 'libexec/taosc/helpers'
+    helpers.write_text('measure_stack_size() {\nprintf "measure\\n" >> "$wd/measure-events"\n' + body + '\n}\n')
+    monkeypatch.setenv('TAOSC_GUARD', str(guard))
+    return helpers
+
+
+def test_owned_stack_measurement_is_once_frozen_and_used_by_every_action(source, tmp_path, monkeypatch):
+    from taosc_llm.incremental.journal import Journal
+    helpers = _stack_helper(source, tmp_path, monkeypatch, 'printf "8192\\n" > "$wd/stack-size"')
+    original = {path: path.read_bytes() for path in source.rglob('*') if path.is_file()}
+    coord = _stack_coordinator(source, tmp_path)
+    with Journal(coord.output, coord._identity(), coord.limits) as journal:
+        coord.journal = journal
+        try:
+            assert coord._prepare_stack()
+            assert journal.get('stack_preparation') == {'bytes': 8192, 'source': 'measured'}
+            assert coord._prepare_stack()
+            assert _resolved_generation_plan(coord.preparation).stack_size == 8192
+            for destination in (0, 0x2000):
+                command = coord.preparation.generation_argv(destination, **coord.preparation.generation_inputs())
+                assert command[command.index('--stack-size') + 1] == '8192'
+        finally:
+            coord._stop_all()
+    # Resume must use the already admitted count, not either changed source.
+    (source / 'stack-size').write_text('64\n')
+    helpers.write_text('measure_stack_size() { return 9; }\n')
+    resumed = _stack_coordinator(source, tmp_path)
+    with Journal(resumed.output, resumed._identity(), resumed.limits) as journal:
+        resumed.journal = journal
+        try:
+            resumed._restore_processes()
+            assert resumed._prepare_stack()
+            assert resumed.preparation.generation_inputs()['stack_size'] == 8192
+        finally:
+            resumed._stop_all()
+    assert (resumed.preparation.workdir / 'measure-events').read_text() == 'measure\n'
+    assert all(path.read_bytes() == data for path, data in original.items())
+
+
+@pytest.mark.parametrize('body', [
+    'return 9', 'return 0', 'printf "bad\\n" > "$wd/stack-size"',
+    'printf "32\\n" > "$wd/stack-size"; return 9',
+])
+def test_failed_owned_stack_measurement_never_admits_zero_or_partial_output(source, tmp_path, monkeypatch, body):
+    from taosc_llm.incremental.journal import Journal
+    _stack_helper(source, tmp_path, monkeypatch, body)
+    coord = _stack_coordinator(source, tmp_path)
+    with Journal(coord.output, coord._identity(), coord.limits) as journal:
+        coord.journal = journal
+        try:
+            assert not coord._prepare_stack()
+            assert coord.gaps['stack'].startswith('stage-exit:')
+            assert journal.get('stack_preparation') is None
+            assert not (coord.preparation.workdir / 'stack-size').exists()
+            assert not coord.preparation.generation.exists()
+        finally:
+            coord._stop_all()
+    assert not (source / 'stack-size').exists()
+
+
+@pytest.mark.parametrize('failure', ['failed', 'lost'])
+def test_uncommitted_stack_file_cannot_mask_failed_owned_stage(source, tmp_path, failure):
+    from taosc_llm.incremental.journal import Journal
+    coord = _stack_coordinator(source, tmp_path)
+    (coord.preparation.workdir / 'stack-size').write_text('8192\n')
+    coord.owned_names.add('stack')
+    if failure == 'failed':
+        coord.completed_processes['stack'] = 1
+    else:
+        coord.lost_producers.add('stack')
+    with Journal(coord.output, coord._identity(), coord.limits) as journal:
+        coord.journal = journal
+        assert not coord._prepare_stack()
+        assert coord.gaps['stack'] == 'incomplete-stack-preparation'
+        assert journal.get('stack_preparation') is None
+        assert (coord.preparation.workdir / 'stack-size').read_text() == '8192\n'
+
+
+def test_missing_stack_measurement_respects_expired_collection_budget(source, tmp_path, monkeypatch):
+    from taosc_llm.incremental.journal import Journal
+    (source / 'stack-size').unlink()
+    coord = _stack_coordinator(source, tmp_path)
+    with Journal(coord.output, coord._identity(), coord.limits) as journal:
+        coord.journal = journal
+        monkeypatch.setattr(journal, 'remaining', lambda phase: 0)
+        assert not coord._prepare_stack()
+        assert coord.gaps['stack'] == 'stage-deadline'
+        assert journal.get('processes', {}) == {}
+        assert not (coord.preparation.workdir / 'stack-size').exists()
 
 
 def test_generation_inputs_resume_uses_frozen_metadata_not_live_init(source, tmp_path):

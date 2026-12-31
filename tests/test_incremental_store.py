@@ -784,3 +784,19 @@ def test_failed_commit_rolls_back_and_leaves_pool_writable(pool, monkeypatch):
     pool.assert_valid()
     pool.set_metadata('transaction', 'recovered')
     assert pool.metadata('transaction') == 'recovered'
+
+
+def test_long_branch_runs_roundtrip_without_expansion(pool, tmp_path, monkeypatch):
+    from binradar.branch_runs import BranchRuns
+    entry = system_entry(pool, tmp_path, 'normal')
+    actual = pool.evaluator.selection('if (false) goto error_handling;', id=0)
+    log = BranchLog(actual, BranchRuns(((0, 10**9), (1, 1), (2, 1))), False)
+    record = pool.evaluator.recording(entry['case'], actual, capture=None, branch_log=log,
+                                      completed=False, outcome=None, gap='timeout')
+    monkeypatch.setattr(BranchRuns, '__iter__', lambda self: pytest.fail('expanded branch hits'))
+    metadata, payload = recording_to_data(record)
+    assert metadata['branch_log']['branches'] == {'rle': '0:1000000000,1:1,2:1'}
+    restored = recording_from_data(json.loads(json.dumps(metadata)), payload)
+    assert restored.fingerprint == record.fingerprint
+    assert len(restored.branch_log.branches) == 1000000002
+    assert 2 in restored.branch_log.branches and not restored.branch_log.complete

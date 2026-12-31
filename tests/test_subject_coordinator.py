@@ -179,8 +179,49 @@ def test_naturally_closed_producer_drains_backlog_before_final_seal(native_world
     assert result['status'] == 'evaluated', result
     assert result['closure']['warm']['states'] == {'usable': 5}
     assert result['closure']['warm']['in_flight'] == 0
+    assert result['closure']['warm']['cutoff_reason'] is None
+    assert result['warm']['cutoff_reason'] is None
     assert len(result['candidate']['report']['rows']) == 5
     assert result['budget']['evaluations'] >= 1
+
+
+@pytest.mark.parametrize('failure', ['owner-loss', 'partial'])
+def test_live_preparation_failure_after_first_evaluation_remains_coverage_gap(
+        native_world, tmp_path, monkeypatch, failure):
+    from types import SimpleNamespace
+    from binradar.gpe_policy import resolve_execution_policy
+    from taosc_llm.incremental.preparation import SharedPreparation
+    from test_incremental_policy import _shared_preparation
+    with live_original(native_world, tmp_path) as (generation, run, producer, send):
+        prepared = _shared_preparation(SimpleNamespace(root=tmp_path, run=run,
+            generation=load_generation(generation, run)), status='ready',
+            policy=resolve_execution_policy(None, options={'case_timeout': .5}, environ={}))
+        monkeypatch.setattr(SharedPreparation, 'generation', lambda *args, **kwargs: generation)
+        owner = Coordinator(tmp_path / 'shared-consumer', preparation=prepared.manifest,
+            destination=0, policy=POLICY, workers=1, normal_exit=17,
+            limits=Limits(end=4, collect=2, search=3, drain=.2, cleanup=.2, max_evaluations=8),
+            case_timeout=.5, slice_seconds=.5,
+            search={'mode': 'manual', 'statement': 'if (true) goto error_handling;'})
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            running = executor.submit(owner.run)
+            assert wait_for(lambda: state(owner.output, 'first_evaluation'))
+            value = prepared._state()
+            if failure == 'owner-loss':
+                value['owner'] = {'pid': 99999999}
+                key = 'concrete'
+            else:
+                value.update(status='partial', gaps={'owner': 'interrupted'},
+                             cleanup_gaps={'concrete': 'cleanup incomplete'})
+                key = 'preparation'
+            from taosc_llm.incremental.producers import _publish
+            _publish(prepared.manifest, value)
+            assert wait_for(lambda: owner.gaps.get(key))
+            result = running.result(timeout=6)
+        assert producer.poll() is None
+        assert result['coverage'] == 'partial'
+        assert key in result['closure']['gaps']
+        if failure == 'partial':
+            assert result['closure']['gaps']['preparation-cleanup:concrete'] == 'cleanup incomplete'
 
 
 def test_empty_deadline_is_no_candidate_not_empty_success(native_world, tmp_path):

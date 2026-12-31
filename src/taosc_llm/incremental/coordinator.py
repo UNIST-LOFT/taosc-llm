@@ -17,8 +17,7 @@ from binradar.gpe_evaluation import Oracle
 from binradar.gpe_generation import load_generation
 from binradar.gpe_replay import GPEReplayClient, ResidentInventory
 
-from ..llm_slots import LlmSlots, default_slot_dir
-from .journal import Journal, Limits
+from .journal import Journal, Limits, schedule_limits
 from .producers import OwnedProcess, Preparation, ProcessOwnershipError, stop_generation
 from .publication import _atomic, _json
 from .store import EvidencePool
@@ -66,19 +65,82 @@ class EpochPolicy:
 class Coordinator:
     def __init__(self, output, *, source=None, generation=None, concrete_run=None,
                  resident_run=None, system_only=False, limits=Limits(), policy=EpochPolicy(),
-                 workers=4, case_timeout=60, memory_mb=6144, normal_exit=0,
+                 workers=4, case_timeout=None, memory_mb=None, normal_exit=0,
                  search=None, slice_seconds=30, poll_interval=.1, shortlist_size=8,
-                 destination=None, observation_plan=None, planner_timeout=1800,
+                 destination=None, observation_plan=None, planner_timeout=None,
                  child_timeout=60, attempts=0, entrypoint=None, overwrite=False,
                  progress_file=None, llm_slots=None, llm_slot_dir=None,
                  post_reconcile_hook=None, post_reconcile_reserve=0.0,
-                 yield_unrepaired=False):
+                 yield_unrepaired=False, execution_policy=None, preparation=None,
+                 concrete_child_timeout=None, warm_timeout=None, mount_namespace=None,
+                 capture_max_bytes=None, lifetime_source=None, remaining_timeout=None,
+                 allow_k0_fallback=False, max_destinations=16, warm_remaining=None,
+                 paired_schedule=None, allocated_schedule=False):
+        from binradar.gpe_policy import resolve_execution_policy, validate_execution_policy
+        from .preparation import _journal_identity
+        self._saved_identity = None if overwrite else _journal_identity(output)
+        if execution_policy is None and not overwrite:
+            from .preparation import resume_policy
+            execution_policy = resume_policy(output, {'case_timeout': case_timeout,
+                'memory_mb': memory_mb, 'planner_timeout': planner_timeout, 'warm_timeout': warm_timeout,
+                'concrete_child_timeout': concrete_child_timeout, 'mount_namespace': mount_namespace,
+                'capture_max_bytes': capture_max_bytes, 'lifetime_source': lifetime_source})
+        self.shared_preparation = None
+        if preparation is not None:
+            from .preparation import SharedPreparation, _prepared_policy
+            self.shared_preparation = SharedPreparation(preparation)
+            shared = self.shared_preparation.load()
+            if any(value is not None for value in (source, generation, concrete_run, observation_plan)):
+                raise ValueError('preparation cannot be combined with source/generation/concrete/plan')
+            source = self.shared_preparation.path('workdir', shared)
+            concrete_run = self.shared_preparation.path('concrete_run', shared)
+            observation_plan = self.shared_preparation.path('plan', shared)
+            from binradar.gpe_policy import execution_identity
+            if (execution_policy is not None and
+                    execution_identity(execution_policy) != execution_identity(shared['execution_policy'])):
+                raise ValueError('prepared execution policy differs from requested policy')
+            if execution_policy is None:
+                options = {key: value for key, value in {
+                    'case_timeout': case_timeout, 'memory_mb': memory_mb, 'planner_timeout': planner_timeout,
+                    'warm_timeout': warm_timeout, 'concrete_child_timeout': concrete_child_timeout,
+                    'mount_namespace': mount_namespace, 'capture_max_bytes': capture_max_bytes,
+                    'lifetime_source': lifetime_source}.items() if value is not None}
+                execution_policy = _prepared_policy(shared['execution_policy'], options)
+            if shared.get('admission', {}).get('k0_fallback'):
+                if resident_run is not None:
+                    raise ValueError('K=0 fallback cannot borrow FUNCTION inventory')
+                system_only = True
+        self.execution_policy = (resolve_execution_policy(source, options={
+            'case_timeout': case_timeout, 'memory_mb': memory_mb, 'planner_timeout': planner_timeout,
+            'concrete_child_timeout': concrete_child_timeout, 'warm_timeout': warm_timeout,
+            'mount_namespace': mount_namespace, 'capture_max_bytes': capture_max_bytes,
+            'lifetime_source': lifetime_source}) if execution_policy is None else
+            validate_execution_policy(execution_policy))
+        effective = self.execution_policy['effective']
+        options = {'case_timeout': case_timeout, 'memory_mb': memory_mb,
+            'planner_timeout': planner_timeout, 'warm_timeout': warm_timeout,
+            'concrete_child_timeout': concrete_child_timeout, 'mount_namespace': mount_namespace,
+            'capture_max_bytes': capture_max_bytes, 'lifetime_source': lifetime_source}
+        if any(value is not None for value in options.values()):
+            supplied = resolve_execution_policy(None, options=options, environ={})
+            if any(effective[key] != supplied['effective'][key]
+                   for key, value in options.items() if value is not None):
+                raise ValueError('explicit execution policy contradicts consumer options')
+        case_timeout, memory_mb, planner_timeout = (effective[key] for key in
+            ('case_timeout', 'memory_mb', 'planner_timeout'))
+        self.warm_timeout = effective['warm_timeout']
+        self.concrete_child_timeout = effective['concrete_child_timeout']
+        self.remaining_timeout, self.warm_remaining = remaining_timeout, warm_remaining
+        self.allow_k0_fallback = allow_k0_fallback
+        if max_destinations != 'all' and (type(max_destinations) is not int or max_destinations < 1):
+            raise ValueError('max_destinations must be positive or all')
+        self.max_destinations = max_destinations
         self.output = Path(output).resolve()
         self.source = None if source is None else Path(source).resolve(strict=True)
         self.generation_path = None if generation is None else Path(generation).resolve(strict=True)
         self.concrete_run = None if concrete_run is None else Path(concrete_run).resolve(strict=True)
         self.resident_run = None if resident_run is None else Path(resident_run).resolve(strict=True)
-        if (self.generation_path is None) != (self.concrete_run is None):
+        if self.shared_preparation is None and (self.generation_path is None) != (self.concrete_run is None):
             raise ValueError('existing generation and concrete run must be supplied together')
         if self.generation_path is None and self.source is None:
             raise ValueError('a fresh subject requires an immutable init source')
@@ -116,9 +178,10 @@ class Coordinator:
             raise ValueError('post-reconcile reserve must leave time before subject cleanup')
         self.post_reconcile_hook = post_reconcile_hook
         self.post_reconcile_reserve = post_reconcile_reserve
+        self.paired_schedule = paired_schedule
+        self.allocated_schedule = allocated_schedule
         self.yield_unrepaired = yield_unrepaired
         self._last_progress_phase = None
-        self._llm_slot_stack = None
         self._llm_slot_wait = 0.0
         self._rusage_start = None
         self.processes = {}
@@ -164,44 +227,16 @@ class Coordinator:
         except OSError:
             pass
 
-    def _ensure_llm_slot(self) -> bool:
-        if self.search.get('mode') != 'llm' or self.llm_slots is None or self._llm_slot_stack is not None:
-            return True
-        pool = LlmSlots(self.llm_slot_dir or default_slot_dir(), self.llm_slots)
-        self._emit_progress('WAIT_LLM')
-        wait_start = time.monotonic()
-        deadline = self._reconcile_deadline()
-
-        def check():
-            if time.monotonic() >= deadline:
-                raise TimeoutError('subject deadline reached while waiting for LLM slot')
-
-        stack = ExitStack()
-        try:
-            stack.enter_context(pool.acquire(check))
-        except TimeoutError:
-            stack.close()
-            self._llm_slot_wait += max(0.0, time.monotonic() - wait_start)
-            return False
-        self._llm_slot_wait += max(0.0, time.monotonic() - wait_start)
-        self._llm_slot_stack = stack
-        self._emit_progress('LLM')
-        return True
-
-    def _release_llm_slot(self) -> None:
-        if self._llm_slot_stack is not None:
-            try:
-                self._llm_slot_stack.close()
-            finally:
-                self._llm_slot_stack = None
-
     def _identity(self):
-        return {'format': 'gpe-subject-v1',
+        identity = {'format': 'gpe-subject-v1',
                 'paths': {key: None if value is None else str(value) for key, value in (
                     ('source', self.source), ('generation', self.generation_path),
                     ('concrete_run', self.concrete_run), ('resident_run', self.resident_run),
                     ('observation_plan', self.observation_plan))},
                 'system_only': self.system_only, 'policy': asdict(self.policy),
+                'execution_policy': self.execution_policy,
+                'preparation': None if self.shared_preparation is None else str(self.shared_preparation.manifest),
+                'allow_k0_fallback': self.allow_k0_fallback, 'max_destinations': self.max_destinations,
                 'workers': self.workers, 'case_timeout': self.case_timeout,
                 'memory_mb': self.memory_mb, 'normal_exit': self.normal_exit,
                 'search': self.search, 'shortlist_size': self.shortlist_size,
@@ -210,6 +245,29 @@ class Coordinator:
                 'entrypoint': self.entrypoint, 'slice_seconds': self.slice_seconds,
                 **({'post_reconcile_reserve': self.post_reconcile_reserve}
                    if self.post_reconcile_reserve else {})}
+        defaults = {'mode': 'no-llm', 'statement': None, 'weakness': None,
+                    'provider_env': None, 'max_atoms': 1024, 'beam_width': 12, 'rounds': 4,
+                    'operation_timeout': 3600, 'fixed_first': True,
+                    'session_feedback': False, 'fixed_only': False}
+        def search_identity(search):
+            return {key: value for key, value in search.items()
+                    if key not in defaults or value != defaults[key]}
+        identity['search'] = search_identity(self.search)
+        saved = self._saved_identity
+        if saved is not None:
+            if search_identity(saved.get('search', {})) == identity['search']:
+                identity['search'] = saved.get('search', {})
+            for key, default in (('preparation', None), ('allow_k0_fallback', False),
+                                 ('max_destinations', 16)):
+                if key not in saved and identity[key] == default:
+                    identity.pop(key)
+            if 'execution_policy' not in saved:
+                from binradar.gpe_policy import resolve_execution_policy
+                historical = resolve_execution_policy(None, options={key: saved[key] for key in
+                    ('case_timeout', 'memory_mb', 'planner_timeout') if key in saved}, environ={})
+                if self.execution_policy['effective'] == historical['effective']:
+                    identity.pop('execution_policy')
+        return identity
 
     def _launch(self, name, argv):
         sequence = self.journal.get('process_sequence', 0) + 1
@@ -247,9 +305,9 @@ class Coordinator:
             except ProcessOwnershipError:
                 if OwnedProcess.writer_active(record):
                     raise ProcessOwnershipError(f'{name}: active writer cannot be safely reattached')
-                if name in ('concrete', 'resident'):
-                    # A dead owned writer is not necessarily lost evidence.
-                    # Decide after admitting its terminal or sealed inventory.
+                if name in ('concrete', 'resident', 'stack'):
+                    # Retain producer gaps and reject uncommitted stack output;
+                    # a missing owner receipt cannot authorize a fresh writer.
                     self.lost_producers.add(name)
                 continue
             if name == 'search':
@@ -399,10 +457,19 @@ class Coordinator:
                            trapped or result.verdict == 'rejected')
 
     def _destination_trial(self, generation, statement, sample, deadline):
-        from binradar.gpe_evaluation import Evaluator, NEUTRAL, Selection, system_oracle
+        from binradar.gpe_evaluation import Evaluator
+
+        engine = Evaluator(generation, cache_bytes=0, execution_deadline=deadline,
+                           execution_policy=self.execution_policy)
+        try:
+            return self._destination_trial_with_engine(engine, generation, statement, sample, deadline)
+        finally:
+            engine.close()
+
+    def _destination_trial_with_engine(self, engine, generation, statement, sample, deadline):
+        from binradar.gpe_evaluation import NEUTRAL, Selection, system_oracle
         from binradar.gpe_selection import Observation, decide
 
-        engine = Evaluator(generation, cache_bytes=0, execution_deadline=deadline)
         oracle = system_oracle(generation, Oracle('normal', self.normal_exit))
         selection = engine.selection(statement)
         observations = []
@@ -458,7 +525,32 @@ class Coordinator:
                 break
         return decide(observations)
 
+    def _destination_count(self, destinations):
+        return len(destinations) if self.max_destinations == 'all' else min(self.max_destinations, len(destinations))
+
+    def _prepare_actions(self, destinations):
+        saved = self.journal.get('prepared_actions')
+        if saved is not None and saved != destinations:
+            raise ValueError('frozen preparation action order changed')
+        if saved is None:
+            self.journal.set('prepared_actions', destinations)
+        return destinations
+
+    def _prepare_plan(self, plan):
+        from binradar.native_exec import cached_sha256
+        path = Path(plan).resolve(strict=True)
+        binding = {'path': str(path), 'sha256': cached_sha256(path)}
+        saved = self.journal.get('plan_binding')
+        if saved is not None and saved != binding:
+            raise ValueError('frozen observation plan changed on resume')
+        if saved is None:
+            self.journal.set('plan_binding', binding)
+        self.preparation.plan = path
+        return path
+
     def _prepare_destinations(self, plan, destinations, *, start_index=None):
+        destinations = self._prepare_actions(destinations)
+        plan = self._prepare_plan(plan)
         from binradar.general_patch import compile_patch
         from binradar.gpe_selection import (
             Decision, fixed_templates, pre_action_key, preferred_destination,
@@ -488,7 +580,7 @@ class Coordinator:
             state['until'] = None
         inputs = self.preparation.generation_inputs(self.search.get('weakness'))
         built, decisions = [], []
-        indices = range(min(16, len(destinations))) if start_index is None else (start_index,)
+        indices = range(self._destination_count(destinations)) if start_index is None else (start_index,)
         for index in indices:
             destination = destinations[index]
             trial = next((item for item in state['trials'] if item['index'] == index), None)
@@ -521,7 +613,17 @@ class Coordinator:
                 timeout = min(self.planner_timeout, .25 * remaining)
                 if state['until'] is not None:
                     timeout = min(timeout, state['until'] - self.journal.elapsed())
-                if not self._stage(stage, self.preparation.generation_argv(
+                if self.shared_preparation is not None:
+                    try:
+                        path = self.shared_preparation.generation(destination,
+                            weakness=self.search.get('weakness'), deadline=min(
+                                self.journal.deadline('collect'), time.monotonic() + max(0., timeout)))
+                        trial.update(path=str(path), status='built')
+                    except TimeoutError as error:
+                        trial.update(status='partial', reason=str(error))
+                    except (OSError, ValueError, RuntimeError) as error:
+                        trial.update(status='gap', reason=str(error))
+                elif not self._stage(stage, self.preparation.generation_argv(
                         destination=destination, observation_plan=plan, **inputs), timeout):
                     trial.update(status='gap', reason=self.gaps.pop(stage, 'destination-build-failed'))
                 else:
@@ -530,7 +632,7 @@ class Coordinator:
                     state['until'] = self.journal.elapsed() + min(60., .1 * self.journal.remaining('collect'),
                         max(0., self.limits.search - self.journal.budget()['search_seconds']))
                 self.journal.set('destination_trials', state)
-            if trial['status'] == 'gap':
+            if trial['status'] in ('gap', 'partial'):
                 continue
             try:
                 generation = load_generation(path, self.concrete_run)
@@ -604,6 +706,7 @@ class Coordinator:
                 break
         if not built:
             self.gaps['build'] = ('stage-deadline' if self.journal.remaining('collect') <= 0
+                                  or any(trial['status'] == 'partial' for trial in state['trials'])
                                   else 'no-usable-destination-generation')
             return False
         if start_index is not None:
@@ -615,7 +718,76 @@ class Coordinator:
         self.journal.set('destination_trials', state)
         return True
 
+    def _prepare_stack(self):
+        from binradar.taosc_adapter import read_stack_size
+        path = self.preparation.workdir / 'stack-size'
+        settled = self.journal.get('stages', {}).get('stack') == 'complete' or self.completed_processes.get('stack') == 0
+        measured = self._owns('stack') or settled
+        if not settled and (not path.exists() or measured):
+            if 'stack' in self.lost_producers or self.completed_processes.get('stack', 0) != 0:
+                self.gaps['stack'] = 'incomplete-stack-preparation'
+                return False
+            remaining = min(self.case_timeout, self.journal.remaining('collect'))
+            if remaining <= 0:
+                self.gaps['stack'] = 'stage-deadline'
+                return False
+            if not self._stage('stack', self.preparation.stack_argv(remaining), remaining):
+                return False
+            measured = True
+        receipt = {'bytes': read_stack_size(path), 'source': 'measured' if measured else 'init'}
+        saved = self.journal.get('stack_preparation')
+        if saved is not None and saved != receipt:
+            raise ValueError('frozen stack preparation changed')
+        self.journal.set('stack_preparation', receipt)
+        return True
+
     def _prepare(self):
+        saved_workdir = self.journal.get('workdir')
+        if saved_workdir is not None:
+            self.preparation.workdir = Path(saved_workdir).resolve(strict=True)
+        admission = self.journal.get('plan_admission')
+        if self.shared_preparation is not None:
+            shared = self.shared_preparation.load()
+            if 'stack_preparation' in shared:
+                stack = self.journal.get('stack_preparation')
+                if stack is not None and stack != shared['stack_preparation']:
+                    raise ValueError('frozen shared stack preparation changed')
+                self.journal.set('stack_preparation', shared['stack_preparation'])
+            shared_admission = shared.get('admission')
+            if admission is not None and shared_admission is not None and admission != shared_admission:
+                raise ValueError('frozen shared plan admission changed')
+            admission = shared_admission or admission
+            if admission is not None:
+                self.journal.set('plan_admission', admission)
+            self._refresh_preparation_gaps(shared)
+            self.preparation.workdir = self.shared_preparation.path('workdir', shared)
+            self.concrete_run = self.shared_preparation.path('concrete_run', shared)
+            self.preparation.concrete = self.concrete_run
+            self._prepare_plan(self.shared_preparation.path('plan', shared))
+        binding = self.journal.get('plan_binding')
+        if binding is not None:
+            self._prepare_plan(binding['path'])
+        elif admission is not None:
+            self._prepare_plan(admission['path'])
+        if admission is not None and admission.get('k0_fallback'):
+            if self.resident_run is not None:
+                raise ValueError('K=0 fallback cannot borrow FUNCTION inventory')
+            self.system_only = True
+        self.system_only = self.system_only or self.journal.get('effective_system_only', False)
+        if self.shared_preparation is not None and self.generation_path is None:
+            from binradar.patch_selection import _destinations
+            destinations = self._prepare_actions(_destinations(self.preparation.workdir / 'destinations'))
+            if self.destination is None and len(destinations) > 1 and self.search.get('mode') != 'manual':
+                if not self._prepare_destinations(self.preparation.plan, destinations):
+                    return False
+            else:
+                destination = destinations[0] if self.destination is None else self.destination
+                try:
+                    self.generation_path = self.shared_preparation.generation(destination,
+                        weakness=self.search.get('weakness'), deadline=self.journal.deadline('collect'))
+                except TimeoutError:
+                    self.gaps['build'] = 'stage-deadline'
+                    return False
         if self.generation_path is None:
             self.preparation.stage_source()
             if not self._stage('setup', self.preparation.setup_argv(),
@@ -627,7 +799,7 @@ class Coordinator:
                     self.gaps['concrete'] = 'collection-admission-deadline'
                     return False
                 self._launch('concrete', self.preparation.concrete_argv(
-                    self.journal.remaining('collect'), child_timeout=self.child_timeout))
+                    self.journal.remaining('collect'), child_timeout=self.concrete_child_timeout))
             from binradar.concrete_stream import WATERMARK
             while not (self.concrete_run / WATERMARK).is_file():
                 producer = self.processes.get('concrete')
@@ -636,7 +808,8 @@ class Coordinator:
                     self.gaps['concrete'] = 'missing-committed-producer-identity'
                     return False
                 time.sleep(self.poll_interval)
-            plan = self.observation_plan
+            plan = (self.preparation.plan if self.journal.get('plan_binding') is not None
+                    else self.observation_plan)
             if plan is None:
                 remaining = self.journal.remaining('collect')
                 if remaining <= 0:
@@ -648,13 +821,21 @@ class Coordinator:
                 if not self._stage('plan', self.preparation.plan_argv(
                         self.planner_timeout, subject_timeout=remaining, max_wait=remaining), remaining):
                     return False
-                plan = self.preparation.plan
+                from .preparation import admit_plan
+                receipt = admit_plan(self.preparation, allow_k0=self.allow_k0_fallback)
+                self.journal.set('plan_admission', receipt)
+                plan = Path(receipt['path'])
+                if receipt['k0_fallback']:
+                    self.system_only = True
+            plan = self._prepare_plan(plan)
+            if not self._prepare_stack():
+                return False
             remaining = self.journal.remaining('collect')
             if remaining <= 0:
                 self.gaps['build'] = 'stage-deadline'
                 return False
             from binradar.patch_selection import _destinations
-            destinations = _destinations(self.preparation.workdir / 'destinations')
+            destinations = self._prepare_actions(_destinations(self.preparation.workdir / 'destinations'))
             automatic = (self.destination is None and len(destinations) > 1
                          and self.search.get('mode') != 'manual')
             if automatic:
@@ -668,7 +849,27 @@ class Coordinator:
                         min(self.planner_timeout, .25 * remaining)):
                     return False
                 self.generation_path = self.preparation.generation
+        actions = self.journal.get('prepared_actions')
+        if actions is None:
+            actions = (self.journal.get('destination_trials') or {}).get('destinations')
+        if actions is not None:
+            from binradar.patch_selection import _destinations
+            self._prepare_actions(actions)
+            self._prepare_actions(_destinations(self.preparation.workdir / 'destinations'))
+        stack = self.journal.get('stack_preparation')
+        if stack is not None:
+            from binradar.taosc_adapter import read_stack_size
+            if read_stack_size(self.preparation.workdir / 'stack-size') != stack['bytes']:
+                raise ValueError('frozen stack preparation changed')
         self.generation = load_generation(self.generation_path, self.concrete_run)
+        from binradar.gpe_policy import execution_identity
+        binding = self.generation.manifest.get('execution_policy')
+        if binding is not None and binding != execution_identity(self.execution_policy):
+            raise ValueError('supplied generation execution policy differs from consumer policy')
+        if (self.execution_policy['effective']['lifetime_source'] == 'qasan'
+                and (self.generation.plan.freed_mask or self.generation.plan.ranges)
+                and self.generation.manifest['providers'].get('lifetime') != 'qasan-heap-freed-shadow-v1'):
+            raise ValueError('supplied generation contradicts requested qasan lifetime')
         saved = self.journal.get('generation_id')
         if saved is not None and saved != self.generation.generation_id:
             raise ValueError('coordinator generation changed on resume')
@@ -687,6 +888,8 @@ class Coordinator:
                         attempts=self.attempts, entrypoint=self.entrypoint,
                         generation=self.generation_path, concrete_run=self.concrete_run))
         self.journal.checkpoint({'generation_path': str(self.generation_path),
+                                'effective_system_only': self.system_only,
+                                'workdir': str(self.preparation.workdir) if self.preparation.workdir.is_dir() else None,
                                 'concrete_run': str(self.concrete_run),
                                 'resident_run': None if self.resident_run is None else str(self.resident_run)},
                                 event='generation-bound')
@@ -707,12 +910,14 @@ class Coordinator:
         prepared = self.journal.get('destination_trials')
         state = self.journal.get('destination_search')
         planning = self.journal.get('stage_outputs', {}).get('plan', str(self.preparation.plan.parent))
-        plan = self.observation_plan or Path(planning) / 'observation-plan.json'
+        plan = Path(self.journal.get('plan_binding', {}).get('path') or
+                    self.journal.get('plan_admission', {}).get('path') or
+                    self.observation_plan or Path(planning) / 'observation-plan.json')
         if state is None:
             selected = next(trial['index'] for trial in prepared['trials']
                             if trial['path'] == prepared['selected'])
             # Freeze order, not speculative artifacts or equal time slices.
-            order = list(range(min(16, len(prepared['destinations']))))
+            order = list(range(self._destination_count(prepared['destinations'])))
             order.remove(selected)
             state = {'order': [selected, *order],
                      'limited': len(order) + 1 < len(prepared['destinations']),
@@ -766,7 +971,7 @@ class Coordinator:
                          'generation_id': generation_trial['generation_id'],
                          'output': str(self.root / 'destination-search' / str(index)),
                          'limits': asdict(limits), 'allocated_elapsed': self.journal.elapsed(),
-                         'result': None}
+                         'post_reconcile_reserve': self.post_reconcile_reserve, 'result': None}
                 state['trials'].append(trial)
                 self.journal.set('destination_search', state)
             generation_trial = prepared_by_index[index]
@@ -799,6 +1004,7 @@ class Coordinator:
                 if self._destination_succeeded(result) or paired_repaired:
                     state['selected'] = index
                     self.journal.set('destination_search', state)
+                return state['selected'] == index
 
             child = Coordinator(trial['output'], source=self.preparation.workdir,
                 generation=generation_trial['path'], concrete_run=self.concrete_run,
@@ -809,7 +1015,10 @@ class Coordinator:
                 shortlist_size=self.shortlist_size, child_timeout=self.child_timeout,
                 attempts=self.attempts, entrypoint=self.entrypoint, progress_file=self.progress_file,
                 llm_slots=self.llm_slots, llm_slot_dir=self.llm_slot_dir, post_reconcile_hook=choose,
-                post_reconcile_reserve=self.post_reconcile_reserve,
+                post_reconcile_reserve=trial.get('post_reconcile_reserve', self.post_reconcile_reserve),
+                execution_policy=self.execution_policy, max_destinations=self.max_destinations,
+                remaining_timeout=self.journal.remaining('end'), allocated_schedule=True,
+                warm_remaining=self._warm_remaining(),
                 yield_unrepaired=any(other != index
                     and not any(item['index'] == other and item.get('result') is not None
                                 for item in state['trials'])
@@ -820,6 +1029,8 @@ class Coordinator:
                 return result
             trial['result'] = {key: result[key] for key in (
                 'status', 'reason', 'budget', 'reconciled', 'resource_usage')}
+            trial['result'].update({key: result[key] for key in (
+                'search_policy', 'provider_accounting', 'session_feedback') if key in result})
             trial['result']['repaired'] = self._destination_succeeded(result)
             if result.get('candidate') is not None and not trial['result']['repaired']:
                 publication = result['candidate']
@@ -831,6 +1042,13 @@ class Coordinator:
             self.journal.set('destination_search', state)
             if state['selected'] is not None:
                 break
+        tried = {trial['index'] for trial in state['trials']}
+        state['not_tried'] = [{'index': index, 'destination': destination,
+            'reason': ('action-cap' if index >= self._destination_count(prepared['destinations']) else
+                       'earlier-action-recovered' if state['selected'] is not None else
+                       'build-gap' if prepared_by_index.get(index, {}).get('status') == 'gap' else
+                       'subject-budget-exhausted')}
+            for index, destination in enumerate(prepared['destinations']) if index not in tried]
         self.journal.set('destination_search', state)
         completed = [trial for trial in state['trials'] if trial.get('result') is not None]
         if not completed:
@@ -917,15 +1135,15 @@ class Coordinator:
         delta = sum(max(0, counts[domain] - cached[domain])
                     for cached in estimate['cached_counts'] for domain in ('system', 'function'))
         seconds = estimate['seconds_per_case'] * delta
-        end = self.limits.end - self.post_reconcile_reserve
-        baseline = end - self.limits.search
+        end = self.journal._boundary('end') - self.post_reconcile_reserve
+        current_search = self.journal._boundary('search')
+        baseline = max(self.limits.cleanup, end - current_search)
         maximum = max(baseline, min(1800., .25 * end))
         reserve = min(maximum, max(baseline, self.limits.cleanup + seconds))
-        search = end - reserve
-        previous = self.journal.get('reconciliation_reserve', {})
-        if search >= previous.get('search', self.limits.search):
+        search = max(0., end - reserve)
+        if search >= current_search:
             return
-        collect = min(self.limits.collect, max(0., search - self.limits.drain))
+        collect = min(self.journal._boundary('collect'), max(0., search - self.limits.drain))
         self.journal.set('reconciliation_reserve', {
             'search': search, 'collect': collect, 'uncached_cases': delta,
             'seconds_per_case': estimate['seconds_per_case'], 'estimated_seconds': seconds})
@@ -986,7 +1204,7 @@ class Coordinator:
             return False
         reason = self.journal.get('search_state', {}).get('reason')
         if reason not in ('exhausted', 'abstained', 'cumulative evaluation limit reached',
-                           'observed-epoch-optimum'):
+                           'observed-epoch-optimum', 'fixed-only-diagnostic'):
             return False
         qualification = self.status.get('incumbent_qualification')
         if self.status.get('incumbent') is not None:
@@ -1007,6 +1225,35 @@ class Coordinator:
     def _drain_deadline(self):
         collection = self.cutoff_at if self.collection_cutoff else self.journal.deadline('collect')
         return min(collection + self.limits.drain, self._reconcile_deadline())
+
+    def _warm_deadline(self):
+        if self.warm_timeout == 0:
+            return None
+        if self.shared_preparation is not None:
+            clock = self.journal.get('warm_clock')
+            if clock is None:
+                legacy = self.shared_preparation.root / 'warm-clock.json'
+                if (self._saved_identity is not None and self.journal.get('warm_started') is not None
+                        and legacy.is_file()):
+                    clock = str(legacy)
+                else:
+                    clock = os.environ.get('BINRADAR_EXPERIMENT_WARM_CLOCK')
+                    if clock is None:
+                        clock = str(self.root / 'warm-clock.json')
+                if not Path(clock).is_absolute():
+                    raise ValueError('attempt warm clock must be an absolute path')
+                self.journal.set('warm_clock', clock)
+            return self.shared_preparation.warm_deadline(self.warm_timeout, clock=clock)
+        until = self.journal.get('warm_soft_until')
+        if until is None:
+            remaining = self.warm_timeout if self.warm_remaining is None else self.warm_remaining
+            until = self.journal.elapsed() + remaining
+            self.journal.set('warm_soft_until', until)
+        return time.monotonic() + until - self.journal.elapsed()
+
+    def _warm_remaining(self):
+        deadline = self._warm_deadline()
+        return None if deadline is None else max(0., deadline - time.monotonic())
 
     def _pump_warm(self):
         now = time.monotonic()
@@ -1164,14 +1411,12 @@ class Coordinator:
         _atomic(self.control / 'binding.json', _json({'generation': str(self.generation_path),
             'concrete_run': str(self.concrete_run), 'pool': str(self.pool.root),
             'output': str(self.root / 'search'), 'cache': str(self.root / 'cache'),
-            'shortlist_size': self.shortlist_size}))
+            'shortlist_size': self.shortlist_size, 'execution_policy': self.execution_policy,
+            'static_source': str(self.preparation.source)}))
         self.worker = self._launch('search', [sys.executable, '-m',
             'taosc_llm.incremental.search_worker', '--control', str(self.control)])
 
     def _request(self, kind):
-        if kind == 'search' and not self._ensure_llm_slot():
-            self._pause(True, reason='llm-slot-deadline')
-            return False
         now = time.monotonic()
         window = (self.search.get('operation_timeout', 3600) if self.search.get('mode') == 'llm'
                   else self.slice_seconds)
@@ -1204,6 +1449,11 @@ class Coordinator:
         maximum = remaining - (reserve if kind == 'search' else 0)
         self.request = {'id': identity, 'kind': kind, 'epoch_id': self.journal.current_epoch,
                         'started': now, 'deadline': end, 'max_evaluations': maximum, 'search': self.search}
+        self.request.update(llm_slots=self.llm_slots,
+            llm_slot_dir=None if self.llm_slot_dir is None else str(self.llm_slot_dir),
+            static_source=str(self.preparation.source))
+        self.request['search'] = {**self.search, 'llm_slots': self.llm_slots,
+            'llm_slot_dir': None if self.llm_slot_dir is None else str(self.llm_slot_dir)}
         self.response = None
         self.cancel_sent = False
         (self.control / 'response.json').unlink(missing_ok=True)
@@ -1261,7 +1511,24 @@ class Coordinator:
             return process.poll() is None
         return not self._owns('concrete') and not (self.pool.metadata('concrete_boundary') or {}).get('terminal_reason')
 
+    def _refresh_preparation_gaps(self, shared=None):
+        if self.shared_preparation is None:
+            return
+        shared = self.shared_preparation._state() if shared is None else shared
+        if shared['status'] == 'partial':
+            self.gaps['preparation'] = 'shared-preparation-partial'
+            for prefix, gaps in (('preparation:', shared.get('gaps', {})),
+                                 ('preparation-cleanup:', shared.get('cleanup_gaps', {}))):
+                for name, reason in gaps.items():
+                    self.gaps[prefix + name] = reason
+        if self.shared_preparation.owner_lost(shared):
+            self.gaps['concrete'] = 'shared-original-owner-lost'
+        elif (shared['status'] == 'closed' or shared.get('boundary', {}).get('terminal_reason')):
+            if self.gaps.get('concrete') == 'shared-original-owner-lost':
+                self.gaps.pop('concrete')
+
     def _record_concrete_gap(self, summary):
+        self._refresh_preparation_gaps()
         reason = summary['closure_reason']
         requested = self.journal.get('concrete_stop_requested', False)
         if reason == 'failed' or reason == 'cancelled' and not requested:
@@ -1284,7 +1551,8 @@ class Coordinator:
         if not self.collection_cutoff:
             self.collection_cutoff = True
             self.cutoff_at = time.monotonic()
-            self.warm.deadline = self.cutoff_at
+            if self.journal.remaining('collect') <= 0 or self.journal.get('action_stop_reason'):
+                self.warm.deadline = self.cutoff_at
             self.warm.execution_deadline = self._drain_deadline()
             changes = {'collection_cutoff': True, 'cutoff_elapsed': self.journal.elapsed()}
             concrete = self.processes.get('concrete')
@@ -1334,7 +1602,7 @@ class Coordinator:
         return True
 
     def _close_warm(self, *, abort=False):
-        if self.warm is None:
+        if self.warm is None or self.warm._closed:
             return
         if abort:
             now = time.monotonic()
@@ -1389,7 +1657,7 @@ class Coordinator:
         # A final owned prefix is an obligation, including unstarted warm work.
         self.warm.pump(ingest=not self.external_cutoff)
         self._close_warm()
-        summary = self.warm.summary()
+        summary = self.warm.summary(details=True)
         self._record_concrete_gap(summary)
         if concrete is not None and not summary['collection_closed']:
             self.gaps.setdefault('concrete', 'producer-closed-without-terminal')
@@ -1417,18 +1685,28 @@ class Coordinator:
     def _finish(self, result, *, action_result=None):
         # Settle the sole publisher before recording a terminal outcome. A timed
         # out worker must not publish after the host has declared a partial run.
-        self._close_warm(abort=True)
+        self._refresh_preparation_gaps()
+        closure = self.journal.get('closure')
+        if closure is not None:
+            self.journal.set('closure', {**closure, 'gaps': dict(self.gaps)})
+        self._close_warm(abort=not result.get('reconciled'))
         if self.function_batches is not None:
             self.function_batches.close()
             self.function_batches = None
-        # Stop search worker before running any paired post-reconcile hook so
-        # the shared resident remains alive for a matched second arm.
-        self._stop_process('search', cooperative=True, required=True)
+        # An idle, acknowledged publisher may retain the original Pi session.
+        # An unfinished publisher must settle before a durable result is read.
+        if self.request is not None or not result.get('reconciled'):
+            self._stop_process('search', cooperative=True, required=True)
+            saved = self.root / 'search' / 'search.json'
+            if saved.is_file():
+                reconciled = json.loads(saved.read_bytes())
+                if (reconciled.get('reconciled') is True
+                        and reconciled.get('epoch_id') == self.journal.get('final_epoch')):
+                    result = reconciled
+        selected_for_feedback = self.post_reconcile_hook is None
         if (self.post_reconcile_hook is not None and self.pool is not None
                 and result.get('reconciled') is True):
-            self.post_reconcile_hook(self, result)
-        self._stop_all()
-        self._release_llm_slot()
+            selected_for_feedback = self.post_reconcile_hook(self, result) is True
         if not result.get('reconciled') or result.get('candidate') is None:
             for name in ('candidate.json', 'selector.json', 'candidate.brgm'):
                 (self.root / 'search' / name).unlink(missing_ok=True)
@@ -1440,19 +1718,37 @@ class Coordinator:
         # The archive charges before execution; polled progress can lag a killed
         # admission. Read this one durable counter, not the report corpus.
         archive = self.root / 'search' / 'archive.sqlite3'
+        provider_accounting = {}
+        search_policy = result.get('search_policy')
         if archive.is_file():
             import sqlite3
             from contextlib import closing
             with closing(sqlite3.connect(f'{archive.as_uri()}?mode=ro', uri=True)) as db:
-                row = db.execute("SELECT value FROM metadata WHERE key='search:coordinator_admissions'").fetchone()
-            budget['evaluations'] += 0 if row is None else json.loads(row[0])
+                saved = {key: json.loads(value) for key, value in db.execute(
+                    "SELECT key,value FROM metadata WHERE key IN "
+                    "('search:coordinator_admissions','search:provider_accounting','search:search_policy')")}
+            budget['evaluations'] += saved.get('search:coordinator_admissions', 0)
+            provider_accounting = saved.get('search:provider_accounting', {})
+            search_policy = saved.get('search:search_policy', search_policy)
+
+        def add_accounting(target, source):
+            for key, value in source.items():
+                if isinstance(value, dict):
+                    add_accounting(target.setdefault(key, {}), value)
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    target[key] = target.get(key, 0) + value
+
         destination_search = self.journal.get('destination_search')
         for trial in (destination_search or {}).get('trials', ()):
             if trial.get('result') is not None:
                 for key in ('evaluations', 'search_seconds', 'reconcile_seconds'):
                     budget[key] += trial['result']['budget'].get(key, 0)
+                add_accounting(provider_accounting, trial['result'].get('provider_accounting', {}))
+        self._refresh_preparation_gaps()
         closure = (action_result['closure'] if action_result is not None
                    else self.journal.get('closure', {}))
+        if self.gaps:
+            closure = {**closure, 'gaps': {**closure.get('gaps', {}), **self.gaps}}
         ru_end = resource.getrusage(resource.RUSAGE_CHILDREN)
         ru_start = self._rusage_start
         resource_usage = {
@@ -1460,10 +1756,7 @@ class Coordinator:
             'child_user_seconds': max(0.0, ru_end.ru_utime - (ru_start.ru_utime if ru_start else 0.0)),
             'child_system_seconds': max(0.0, ru_end.ru_stime - (ru_start.ru_stime if ru_start else 0.0)),
             'child_max_rss_kb': ru_end.ru_maxrss,
-            'llm_slot_wait_seconds': self._llm_slot_wait + sum(
-                trial['result']['resource_usage']['llm_slot_wait_seconds']
-                for trial in (destination_search or {}).get('trials', ())
-                if trial.get('result') is not None),
+            'llm_slot_wait_seconds': provider_accounting.get('queue_wait_seconds', 0.0),
         }
         record = {**result, 'format': 'gpe-subject-result-v1',
                   'generation_id': None if self.generation is None else self.generation.generation_id,
@@ -1474,6 +1767,13 @@ class Coordinator:
                   'closure': closure,
                   'archive': action_result['archive'] if action_result is not None else self.status,
                   'budget': budget, 'concrete_run': str(self.concrete_run),
+                  'execution_policy': self.execution_policy,
+                  'schedule': {'requested': asdict(self.limits), 'deadlines': self.journal.deadlines,
+                               'hard_end': self.journal.get('hard_end', self.limits.end)},
+                  'plan_admission': self.journal.get('plan_admission'),
+                  'stack_preparation': self.journal.get('stack_preparation'),
+                  'preparation': None if self.shared_preparation is None else str(self.shared_preparation.manifest),
+                  'warm': None if self.warm is None else self.warm.summary(),
                   'reconciliation_reserve': (action_result.get('reconciliation_reserve')
                       if action_result is not None else self.journal.get('reconciliation_reserve')),
                   'destination_trials': self.journal.get('destination_trials'),
@@ -1481,6 +1781,7 @@ class Coordinator:
                   'cleanup_gaps': {**(action_result.get('cleanup_gaps', {}) if action_result else {}),
                                    **self.cleanup_gaps},
                   'resource_usage': resource_usage,
+                  'search_policy': search_policy, 'provider_accounting': provider_accounting,
                   'elapsed_seconds': self.journal.elapsed(), 'verified': False,
                   'verification': 'not_run', 'binradar_verification': 'not_run'}
         candidate = record.get('candidate')
@@ -1490,8 +1791,77 @@ class Coordinator:
                               or record.get('status') in ('partial', 'infrastructure_error')
                               or candidate is not None and candidate['coverage'] == 'partial'
                               else 'complete' if candidate is not None else 'unavailable')
+        feedback_enabled = self.search.get('session_feedback', False)
+        if feedback_enabled and 'session_feedback' not in record:
+            record['session_feedback'] = {'status': 'skipped', 'reason': 'original-session-unavailable'}
+        # The verdict is durable before any optional provider request or wait.
+        feedback_run_id = self.journal.get('feedback_run_id') or uuid.uuid4().hex
+        self.journal.set('feedback_run_id', feedback_run_id)
         self.result = self.journal.complete(record)
         _atomic(self.output / 'result.json', _json(self.result))
+        if (feedback_enabled and selected_for_feedback and action_result is None
+                and result.get('reconciled') is True and result.get('candidate') is not None
+                and self.worker is not None and self.worker.poll() is None):
+            deadline = min(self.journal.deadline('end') - self.limits.cleanup,
+                           time.monotonic() + self.search.get('operation_timeout', 3600))
+            if time.monotonic() < deadline:
+                identity = 'feedback:' + uuid.uuid4().hex
+                request = {'id': identity, 'kind': 'feedback', 'epoch_id': result['epoch_id'],
+                           'started': time.monotonic(), 'deadline': deadline, 'result': result,
+                           'max_evaluations': 0, 'execution_policy': self.execution_policy,
+                           'llm_slots': self.llm_slots,
+                           'llm_slot_dir': None if self.llm_slot_dir is None else str(self.llm_slot_dir)}
+                try:
+                    _atomic(self.control / 'request.json', _json(request))
+                    feedback_path = self.control / 'feedback.json'
+                    while self.worker.poll() is None and time.monotonic() < deadline:
+                        if feedback_path.is_file():
+                            value = json.loads(feedback_path.read_bytes())
+                            if value['id'] == identity:
+                                self.result.update({key: value[key] for key in (
+                                    'session_feedback', 'search_policy', 'provider_accounting')})
+                                self.result['resource_usage']['llm_slot_wait_seconds'] = value[
+                                    'provider_accounting'].get('queue_wait_seconds', 0.0)
+                                break
+                        time.sleep(min(.05, max(0., deadline - time.monotonic())))
+                    else:
+                        self.result['session_feedback'] = {'status': 'skipped', 'reason': 'review-deadline-or-unavailable'}
+                except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                    self.result['session_feedback'] = {'status': 'failed', 'reason': (
+                        'cancelled' if isinstance(error, KeyboardInterrupt) else 'feedback-transport-error')}
+        try:
+            self._stop_all()
+        except TimeoutError:
+            pass  # Cleanup gaps are diagnostic; the completed verdict is frozen.
+        self.result['cleanup_gaps'].update(self.cleanup_gaps)
+        self.result['elapsed_seconds'] = self.journal.elapsed()
+        if feedback_enabled and action_result is None and archive.is_file():
+            try:
+                with closing(sqlite3.connect(f'{archive.as_uri()}?mode=ro', uri=True)) as db:
+                    saved = {key: json.loads(value) for key, value in db.execute(
+                        "SELECT key,value FROM metadata WHERE key IN "
+                        "('search:provider_accounting','search:search_policy','search:session_feedback')")}
+                for key in ('provider_accounting', 'search_policy', 'session_feedback'):
+                    if 'search:' + key in saved:
+                        self.result[key] = saved['search:' + key]
+                if self.result.get('search_policy'):
+                    self.result['search_policy']['provider'] = self.result['provider_accounting']
+                self.result['resource_usage']['llm_slot_wait_seconds'] = self.result[
+                    'provider_accounting'].get('queue_wait_seconds', 0.0)
+            except (OSError, ValueError, sqlite3.Error):
+                self.result['session_feedback'] = {'status': 'failed', 'reason': 'feedback-persistence-error'}
+        binding = {'run_id': feedback_run_id, 'generation_id': self.result.get('generation_id'),
+                   'final_epoch': self.result.get('final_epoch'),
+                   'candidate_id': ((self.result.get('candidate') or {}).get('candidate') or {}).get('id')}
+        try:
+            _atomic(self.output / 'post-result.json', _json({'binding': binding,
+                'diagnostics': {key: self.result[key] for key in (
+                    'session_feedback', 'search_policy', 'provider_accounting', 'resource_usage',
+                    'cleanup_gaps', 'elapsed_seconds') if key in self.result}}))
+            _atomic(self.output / 'result.json', _json(self.result))
+        except OSError:
+            if feedback_enabled:
+                self.result['session_feedback'] = {'status': 'failed', 'reason': 'feedback-persistence-error'}
         self._emit_progress('DONE', status=self.result['status'], run_directory=str(self.output))
         return self.result
 
@@ -1502,17 +1872,52 @@ class Coordinator:
                                             self.resident_run, self.observation_plan) if path is not None)
         with Journal(self.output, self._identity(), self.limits, overwrite=self.overwrite,
                      protected_paths=protected) as self.journal:
+            self.limits = self.journal.tighten_remaining(
+                self.remaining_timeout, rescale=not self.allocated_schedule)
+            if (not self.journal.completed and self.paired_schedule is not None
+                    and self.limits.end < self.journal.limits.end):
+                # Root paired limits already encode the full-window reservation.
+                # Rebuild from the original ceilings, not those scaled offsets.
+                requested = self.paired_schedule['requested_limits']
+                usable = max(0., self.limits.end - self.limits.cleanup)
+                reserve = self.paired_schedule['post_reconcile_reserve']
+                if reserve:
+                    reserve = self.paired_schedule['llm_timeout']
+                    if self.paired_schedule['llm_slots']:
+                        reserve += min(300., .1 * usable)
+                self.post_reconcile_reserve = min(reserve, usable / 2)
+                factor = (usable - self.post_reconcile_reserve) / usable if usable else 1.
+                defaults = schedule_limits(self.limits.end) if self.limits.end else self.limits
+                effective = asdict(self.limits)
+                for name in ('collect', 'search'):
+                    effective[name] = min(effective[name], requested[name] * factor,
+                                          getattr(defaults, name) * factor)
+                self.limits = Limits(**effective)
+                self.journal.checkpoint({'effective_limits': effective}, event='paired-window-tightened')
             if self.journal.completed:
                 # Recover the JSON projection if the process stopped after the
                 # SQLite terminal commit but before its atomic file publication.
                 result = self.journal.final_result
+                diagnostics = self.output / 'post-result.json'
+                if diagnostics.is_file():
+                    saved = json.loads(diagnostics.read_bytes())
+                    binding = {'run_id': self.journal.get('feedback_run_id'),
+                               'generation_id': result.get('generation_id'),
+                               'final_epoch': result.get('final_epoch'),
+                               'candidate_id': ((result.get('candidate') or {}).get('candidate') or {}).get('id')}
+                    if binding['run_id'] is not None and saved.get('binding') == binding:
+                        result.update(saved['diagnostics'])
                 _atomic(self.output / 'result.json', _json(result))
                 return result
             self.root = self.output / self.journal.get('layout', 'runs/' + uuid.uuid4().hex)
             self.journal.set('layout', str(self.root.relative_to(self.output)))
             self.root.mkdir(parents=True, exist_ok=True)
             self.control = self.root / 'control'
-            self.preparation = Preparation(self.source or self.generation_path, self.root)
+            self.preparation = Preparation(self.source or self.generation_path, self.root,
+                                           execution_policy=self.execution_policy)
+            policy_file = self.root / 'execution-policy.json'
+            if not policy_file.exists():
+                _atomic(policy_file, _json(self.execution_policy))
             with ExitStack() as owned:
                 try:
                     self._restore_processes()
@@ -1536,7 +1941,7 @@ class Coordinator:
                     if self.journal.get('destination_trials') is not None:
                         return self._coordinate_destinations()
                     self.pool = owned.enter_context(EvidencePool(self.root / 'pool', self.generation,
-                        concrete_run=self.concrete_run, create=True))
+                        concrete_run=self.concrete_run, create=True, execution_policy=self.execution_policy))
                     self._restore_epochs()
                     self._restore_search_state()
                     reconciled = self.journal.get('reconcile_result')
@@ -1550,7 +1955,8 @@ class Coordinator:
                     self.warm = owned.enter_context(WarmRunner(self.pool, self.concrete_run,
                         workers=self.workers, timeout=self.case_timeout, memory_mb=self.memory_mb,
                         oracle=Oracle('normal', self.normal_exit), deadline=self.journal.deadline('collect'),
-                        execution_deadline=self._drain_deadline()))
+                        execution_deadline=self._drain_deadline(),
+                        soft_deadline=self._warm_deadline(), execution_policy=self.execution_policy))
                     if self.collection_cutoff:
                         self.warm.deadline = time.monotonic()
                     self.pinned_resident = self.journal.get('resident_inventory')
@@ -1563,6 +1969,7 @@ class Coordinator:
                         self._record_concrete_gap(summary)
                     final_requested = False
                     while time.monotonic() < self._reconcile_deadline():
+                        self._refresh_preparation_gaps()
                         self._search_progress()
                         if not self.collection_cutoff and (self.journal.get('action_stop_reason')
                                 or self._yield_unrepaired_action()):
@@ -1652,11 +2059,12 @@ class Coordinator:
                     # Only attached owned processes are present; borrowed
                     # producers are never signalled, including on error.
                     self._stop_all()
-                    self._release_llm_slot()
 
 
-def add_arguments(commands):
-    parser = commands.add_parser('coordinate', help='run concurrent subject evidence producers and GPE search')
+def add_arguments(commands, name='coordinate'):
+    parser = commands.add_parser(name, help='run concurrent subject evidence producers and GPE search')
+    from .preparation import add_policy_arguments
+    add_policy_arguments(parser)
     parser.add_argument('--source', type=Path, help='immutable taosc-init workdir for fresh producers')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--generation', type=Path, help='reuse this frozen generation with --concrete-run')
@@ -1666,11 +2074,11 @@ def add_arguments(commands):
     parser.add_argument('--subject-timeout', type=float, default=7200)
     parser.add_argument('--collect-until', type=float)
     parser.add_argument('--search-until', type=float)
-    parser.add_argument('--drain-timeout', type=float, default=60)
-    parser.add_argument('--cleanup-reserve', type=float, default=60)
+    parser.add_argument('--drain-timeout', type=float)
+    parser.add_argument('--cleanup-reserve', type=float)
     parser.add_argument('--workers', type=int, default=4)
-    parser.add_argument('--case-timeout', type=float, default=60)
-    parser.add_argument('--memory-mb', type=int, default=6144)
+    parser.add_argument('--case-timeout', type=float)
+    parser.add_argument('--memory-mb', type=int)
     parser.add_argument('--normal-exit', type=int, default=0)
     parser.add_argument('--first-cases', type=int, default=32)
     parser.add_argument('--first-wait', type=float, default=120)
@@ -1691,7 +2099,7 @@ def add_arguments(commands):
     parser.add_argument('--provider-env', type=Path)
     parser.add_argument('--destination', type=lambda value: int(value, 16))
     parser.add_argument('--observation-plan', type=Path)
-    parser.add_argument('--planner-timeout', type=float, default=1800)
+    parser.add_argument('--planner-timeout', type=float)
     parser.add_argument('--child-timeout', type=int, default=60)
     parser.add_argument('--attempts', type=int, default=0)
     parser.add_argument('--entrypoint', type=lambda value: int(value, 16))
@@ -1701,11 +2109,12 @@ def add_arguments(commands):
     parser.add_argument('--overwrite', action='store_true')
 
 
-def run_arguments(args):
-    end = args.subject_timeout
-    limits = Limits(end=end, collect=end - 900 if args.collect_until is None else args.collect_until,
-                    search=end - 300 if args.search_until is None else args.search_until,
-                    drain=args.drain_timeout, cleanup=args.cleanup_reserve,
+def run_arguments(args, *, prepare_only=False):
+    from .preparation import argument_policy, run_preparation
+    if args.session_feedback and args.mode != 'llm':
+        raise ValueError('--session-feedback requires LLM mode')
+    limits = schedule_limits(args.subject_timeout, collect=args.collect_until,
+                    search=args.search_until, drain=args.drain_timeout, cleanup=args.cleanup_reserve,
                     max_evaluations=args.max_evaluations)
     policy = EpochPolicy(first_cases=args.first_cases, first_wait=args.first_wait,
                          drained_wait=args.drained_wait, growth_cases=args.epoch_cases,
@@ -1715,7 +2124,11 @@ def run_arguments(args):
     search['provider_env'] = None if args.provider_env is None else str(args.provider_env.resolve())
     if args.llm_operation_timeout != 3600:
         search['operation_timeout'] = args.llm_operation_timeout
-    return Coordinator(args.output, source=args.source, generation=args.generation,
+    if args.session_feedback:
+        search['session_feedback'] = True
+    if args.fixed_only:
+        search['fixed_only'] = True
+    coord = Coordinator(args.output, source=args.source, generation=args.generation,
         concrete_run=args.concrete_run, resident_run=args.resident_run, system_only=args.system_only,
         limits=limits, policy=policy, workers=args.workers, case_timeout=args.case_timeout,
         memory_mb=args.memory_mb, normal_exit=args.normal_exit, search=search,
@@ -1724,4 +2137,7 @@ def run_arguments(args):
         planner_timeout=args.planner_timeout, child_timeout=args.child_timeout,
         attempts=args.attempts, entrypoint=args.entrypoint, overwrite=args.overwrite,
         progress_file=args.progress_file, llm_slots=args.llm_slots,
-        llm_slot_dir=args.llm_slot_dir).run()
+        llm_slot_dir=args.llm_slot_dir, execution_policy=argument_policy(args),
+        preparation=args.preparation, remaining_timeout=args.remaining_timeout,
+        allow_k0_fallback=args.allow_k0_fallback, max_destinations=args.max_destinations)
+    return run_preparation(coord) if prepare_only else coord.run()

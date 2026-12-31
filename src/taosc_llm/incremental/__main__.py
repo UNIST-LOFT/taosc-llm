@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import ExitStack
 import json
 import math
+import os
 from pathlib import Path
 import signal
 import sqlite3
@@ -32,6 +33,8 @@ def _search_arguments(parser, *, manual=True):
     parser.add_argument('--beam-width', type=int, default=12)
     parser.add_argument('--rounds', type=int, default=4)
     parser.add_argument('--provider-env', type=Path)
+    parser.add_argument('--session-feedback', action='store_true')
+    parser.add_argument('--fixed-only', action='store_true')
     parser.add_argument('--overwrite', action='store_true')
 
 
@@ -44,8 +47,8 @@ def _parser():
     commands = parser.add_subparsers(dest='command', required=True)
     warm = commands.add_parser('warm', parents=[common], help='consume committed original cases')
     warm.add_argument('--workers', type=int, default=4)
-    warm.add_argument('--case-timeout', type=float, default=60)
-    warm.add_argument('--memory-mb', type=int, default=6144)
+    warm.add_argument('--case-timeout', type=float)
+    warm.add_argument('--memory-mb', type=int)
     warm.add_argument('--normal-exit', type=int, default=0,
                       help='explicit native candidate exit oracle; not a repair verdict')
     warm.add_argument('--budget', type=float, help='stop new warm admission after this many seconds')
@@ -77,6 +80,7 @@ def _parser():
     commands.add_parser('verify', parents=[common], help='explicit full stored evidence audit')
     from .coordinator import add_arguments
     add_arguments(commands)
+    add_arguments(commands, 'prepare')
     from .paired import add_paired_arguments
     add_paired_arguments(commands)
     return parser
@@ -87,8 +91,11 @@ def _warm(pool, args):
         raise ValueError('warm budget must be finite positive seconds')
     deadline = None if args.budget is None else time.monotonic() + args.budget
     pool.resume_pending()
-    with WarmRunner(pool, args.concrete_run, workers=args.workers, timeout=args.case_timeout,
-                    memory_mb=args.memory_mb, oracle=Oracle('normal', args.normal_exit),
+    effective = pool.evaluator.execution_policy['effective']
+    timeout = effective['case_timeout'] if args.case_timeout is None else args.case_timeout
+    memory_mb = effective['memory_mb'] if args.memory_mb is None else args.memory_mb
+    with WarmRunner(pool, args.concrete_run, workers=args.workers, timeout=timeout,
+                    memory_mb=memory_mb, oracle=Oracle('normal', args.normal_exit),
                     deadline=deadline) as runner:
         try:
             result = runner.drain(follow=args.follow)
@@ -102,7 +109,7 @@ def _warm(pool, args):
 
 def _search_options(args):
     return {name: getattr(args, name) for name in ('mode', 'weakness', 'statement', 'max_evaluations',
-            'timeout', 'max_atoms', 'beam_width', 'rounds', 'provider_env')}
+            'timeout', 'max_atoms', 'beam_width', 'rounds', 'provider_env', 'session_feedback', 'fixed_only')}
 
 
 def _select(args):
@@ -210,9 +217,20 @@ def _select(args):
 
 
 def _operate(args):
-    if args.command == 'coordinate':
+    if args.command in ('coordinate', 'coordinate-paired', 'prepare'):
+        bound = os.environ.pop('BINRADAR_EXPERIMENT_COORDINATOR_DEADLINE', None)
+        if bound is not None:
+            end = float(bound)
+            if not math.isfinite(end):
+                raise ValueError('campaign deadline must be finite')
+            left = max(0.0, end - time.monotonic())
+            args.remaining_timeout = left if args.remaining_timeout is None else min(args.remaining_timeout, left)
+    if getattr(args, 'session_feedback', False) and (getattr(args, 'mode', 'llm') != 'llm'
+            or getattr(args, 'fixed_only', False)):
+        raise ValueError('--session-feedback requires LLM synthesis, not fixed-only diagnostics')
+    if args.command in ('coordinate', 'prepare'):
         from .coordinator import run_arguments
-        return run_arguments(args)
+        return run_arguments(args, prepare_only=args.command == 'prepare')
     if args.command == 'coordinate-paired':
         from .paired import run_paired_arguments
         return run_paired_arguments(args)
@@ -262,7 +280,8 @@ def main(argv=None):
         if result.get('interrupted'):
             raise SystemExit(130)
         if (args.command == 'verify' and not result['ok'] or
-                args.command in ('coordinate', 'coordinate-paired') and result['status'] == 'infrastructure_error'):
+                args.command == 'prepare' and result['status'] == 'partial' or
+                args.command in ('coordinate', 'coordinate-paired', 'prepare') and result['status'] == 'infrastructure_error'):
             raise SystemExit(1)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))

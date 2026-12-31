@@ -160,7 +160,8 @@ def _resolve(payload: dict, digest: str, address: int, provider: str) -> tuple[i
 
 def prepare_analysis(root: Path, binary: Path, addresses: dict[str, int], *,
                      rea: str | None, provider: str, timeout: int = 900,
-                     query_timeout: int = 120, artifact_hash: str | None = None) -> list[dict]:
+                     query_timeout: int = 120, artifact_hash: str | None = None,
+                     deadline: float | None = None, check=None) -> list[dict]:
     if provider not in ("ghidra", "none"):
         raise ValueError("static preparation supports ghidra or explicit none")
     if any(type(value) is not int or not 1 <= value <= 2147483 for value in (timeout, query_timeout)):
@@ -251,10 +252,14 @@ def prepare_analysis(root: Path, binary: Path, addresses: dict[str, int], *,
         failure = ("static analysis disabled by host policy" if provider == "none"
                    else "REA executable unavailable")
         if executable:
-            session = ReaSession(executable, binary, artifact_hash, environment, cache, timeout, query_timeout)
+            limits = {} if deadline is None and check is None else {'deadline': deadline, 'check': check}
+            session = ReaSession(executable, binary, artifact_hash, environment, cache, timeout, query_timeout,
+                                 **limits)
             try:
                 session.__enter__()
             except (OSError, EOFError, ValueError) as exc:
+                if check is not None:
+                    check()
                 failure = f"REA static initialization unavailable: {exc}"
             else:
                 try:

@@ -111,6 +111,7 @@ def live_actions(native_world, tmp_path, monkeypatch):
                 subject.concrete_run = run
                 subject.preparation.workdir.mkdir(parents=True)
                 (subject.preparation.workdir / 'destinations').write_text('0\n1\n')
+                (subject.preparation.workdir / 'stack-size').write_text('0\n')
                 assert subject._prepare_destinations(plan, [0, 1])
             return prepare(subject)
 
@@ -314,7 +315,8 @@ def test_resume_action_stop_intent_reconciles_without_proposals_and_keeps_unwarm
         with Journal(output, coordinator._identity(), LIMITS) as journal:
             journal.checkpoint({'layout': 'runs/saved-yield', 'generation_path': str(directory),
                 'concrete_run': str(run), 'resident_run': None, 'warm_started': journal.elapsed()})
-            with EvidencePool(root / 'pool', generation, concrete_run=run, create=True) as pool:
+            with EvidencePool(root / 'pool', generation, concrete_run=run, create=True,
+                              execution_policy=coordinator.execution_policy) as pool:
                 with WarmRunner(pool, run, workers=1, timeout=.5, oracle=Oracle('normal', 17)) as runner:
                     runner.drain()
                 epoch = pool.seal()

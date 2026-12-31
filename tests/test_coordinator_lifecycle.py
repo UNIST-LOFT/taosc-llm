@@ -53,6 +53,7 @@ def automatic_destinations(worlds, tmp_path, monkeypatch, *, normals=False, maxi
     coordinator.preparation = Preparation(source, coordinator.root)
     coordinator.preparation.workdir.mkdir(parents=True)
     (coordinator.preparation.workdir / 'destinations').write_text('0\n1\n2\n')
+    (coordinator.preparation.workdir / 'stack-size').write_text('0\n')
     plan = tmp_path / 'frozen-plan.json'
     plan.write_text('{}')
     coordinator.observation_plan = plan
@@ -81,6 +82,17 @@ def automatic_destinations(worlds, tmp_path, monkeypatch, *, normals=False, maxi
                'sha256': hashlib.sha256(spec['path'].read_bytes()).hexdigest(),
                'scope': 'target' if spec['target'] else 'normal', 'fault': 0x1234}
               for index, spec in enumerate(actions[0].specs.values())]
+    # The preflight consumer has an explicit frozen policy even for historical
+    # no-policy artifacts; register that exact case identity at the native seam.
+    from binradar.gpe_evaluation import Evaluator, system_oracle
+    for world in actions:
+        engine = Evaluator(world.generation, execution_policy=coordinator.execution_policy)
+        for spec in list(world.specs.values()):
+            case = engine.system_case(spec['path'], timeout=coordinator.case_timeout,
+                memory_mb=coordinator.memory_mb,
+                oracle=system_oracle(world.generation, Oracle('normal', coordinator.normal_exit)))
+            world.specs[case.identity] = spec
+        engine.close()
     samples = []
     def take_sample(generation):
         samples.append(generation.generation_id)
@@ -385,13 +397,16 @@ def test_qasan_preflight_keeps_full_neutral_and_independent_decision_checks(
             return (None if gap else SimpleNamespace(exit_info='crash' if neutral else 'ok',
                 concrete_fault_addr=0x1234 if neutral else None, patch_hit_cnt=hits), text, gap)
 
-        monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args: SimpleNamespace(probe=probe))
+        closed = []
+        monkeypatch.setattr('binradar.gpe_qasan.GpeQasan',
+            lambda *args, execution_policy=None: SimpleNamespace(probe=probe, close=lambda: closed.append(True)))
         coordinator = setup.coordinator
         coordinator.journal.set('destination_trials', {})
         sample = coordinator._destination_sample(world.generation)
         decision = coordinator._destination_trial(world.generation,
             'if (rax == 1) goto error_handling;', sample, time.monotonic() + 10)
         assert captures == [True, False]
+        assert closed == [True]
         assert decision.accepted == (actual == 'fire')
         assert decision.stop_guard == (actual == 'nonfire')
         if actual == 'fire':
@@ -768,7 +783,8 @@ def subject_checkpoint(native_world, tmp_path, *, closed=True, final=False, phas
         journal.checkpoint({'layout': 'runs/checkpoint', 'generation_path': str(directory),
             'concrete_run': str(run), 'resident_run': None, 'warm_started': journal.elapsed()})
         generation = load_generation(directory, run)
-        with EvidencePool(root / 'pool', generation, concrete_run=run, create=True) as pool:
+        with EvidencePool(root / 'pool', generation, concrete_run=run, create=True,
+                          execution_policy=coordinator.execution_policy) as pool:
             with warm.WarmRunner(pool, run, workers=1, timeout=.5, oracle=Oracle('normal', 0)) as runner:
                 runner.drain()
                 summary = runner.summary()
@@ -1074,3 +1090,37 @@ def test_stop_all_drains_other_processes_even_when_search_times_out_past_end(wor
         assert [name for name, _, _ in calls] == ['search', 'concrete', 'resident']
         assert all(deadline == pytest.approx(13.) and not cooperative for _, deadline, cooperative in calls)
         assert coordinator.processes['concrete'].stopped and coordinator.processes['resident'].stopped
+
+
+def test_lazy_k0_actions_keep_admitted_plan_instead_of_raw_planner_output(worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        admitted = tmp_path / 'admitted-observation-plan.json'
+        admitted.write_text('{"k0_fallback": true}')
+        coordinator.journal.set('plan_admission', {'path': str(admitted),
+            'k0_fallback': True, 'scope': 'SYSTEM'})
+        coordinator.search['fixed_first'] = False
+        plans = []
+        def stage(name, argv, timeout):
+            if '--observation-plan' in argv:
+                plans.append(Path(argv[argv.index('--observation-plan') + 1]))
+            return setup.stage(name, argv, timeout)
+        monkeypatch.setattr(coordinator, '_stage', stage)
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1]
+        assert plans == [admitted, admitted]
+        assert result['destination_search']['selected'] == 1
+        assert coordinator.journal.get('plan_binding')['path'] == str(admitted)
+
+
+def test_historical_selected_action_keeps_frozen_order_on_resume(worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        assert coordinator._prepare()
+        coordinator.journal.set('prepared_actions', None)
+        (coordinator.preparation.workdir / 'destinations').write_text('1\n0\n2\n')
+        with pytest.raises(ValueError, match='action order changed'):
+            coordinator._prepare()
