@@ -77,6 +77,8 @@ def _parser():
     commands.add_parser('verify', parents=[common], help='explicit full stored evidence audit')
     from .coordinator import add_arguments
     add_arguments(commands)
+    from .paired import add_paired_arguments
+    add_paired_arguments(commands)
     return parser
 
 
@@ -211,6 +213,9 @@ def _operate(args):
     if args.command == 'coordinate':
         from .coordinator import run_arguments
         return run_arguments(args)
+    if args.command == 'coordinate-paired':
+        from .paired import run_paired_arguments
+        return run_paired_arguments(args)
     if args.command == 'select':
         return _select(args)
     generation = load_generation(args.generation, args.concrete_run)
@@ -257,7 +262,7 @@ def main(argv=None):
         if result.get('interrupted'):
             raise SystemExit(130)
         if (args.command == 'verify' and not result['ok'] or
-                args.command == 'coordinate' and result['status'] == 'infrastructure_error'):
+                args.command in ('coordinate', 'coordinate-paired') and result['status'] == 'infrastructure_error'):
             raise SystemExit(1)
     except (OSError, ValueError, sqlite3.Error) as error:
         parser.error(str(error))

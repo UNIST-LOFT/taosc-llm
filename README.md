@@ -28,16 +28,21 @@ captures and mismatched stop flags are unavailable.
 
 ## Incremental GPE evidence (opt-in)
 
-A matching development checkout also provides `python -m taosc_llm.incremental`
-for committed-case warming, retained FUNCTION import, immutable epoch sealing
-and delta evaluation. See [the evidence-pool guide](../../docs/incremental-evidence.md)
-for commands, ownership and native-oracle limits. `synthesize` and `select` add
+A matching development checkout also provides `taosc-llm-gpe`
+(`python -m taosc_llm.incremental`) for committed-case warming, retained
+FUNCTION import, immutable epoch sealing and delta evaluation. See
+[the evidence-pool guide](../../docs/incremental-evidence.md) for commands,
+ownership and native-oracle limits. `synthesize` and `select` add
 [fixed-first GPE search](../../docs/gpe-synthesis.md) and exact selector publication
-on these epochs. `coordinate` adds the [concurrent subject workflow](../../docs/coordinator.md):
-private producers, concrete-first epochs, cumulative resume budgets and final-pool
-reconciliation, always `verified=false`. This does not change the ordinary
-schema-3 runner, synthesis grammar or publication path, and is not a
-package/channel release claim.
+on these epochs. `coordinate` and `coordinate-paired` add the
+[concurrent subject workflow](../../docs/coordinator.md): private producers,
+concrete-first epochs, shared-epoch paired arms, LLM slot gating, cumulative
+resume budgets and final-pool reconciliation, always `verified=false`.
+Independent verification belongs to BinRadar (`binradar-verify-gpe`, emitting
+`gpe-verification-v1`). `taosc-llm-collect-results` projects GPE subject,
+paired, publication, and independent verification JSON without loading execution
+modules. This does not switch the default staged workflow or claim a
+package/channel release.
 
 ## Setup
 
@@ -602,7 +607,8 @@ SESSION=/absolute/path/to/run/trials/1/turn-1.pi.jsonl
 
 For the web dashboard, `taosc_llm.collect_results.collect_report(spec, cases=False)`
 adds `target_normal` counts, saved ERM location/format, source dependencies and
-optional lightweight `case_rows` to the Python result. CLI fields are unchanged.
+optional lightweight `case_rows` to the Python result. Legacy score meanings remain
+unchanged; saved GPE metadata uses the separate reporting fields below.
 For all, system or function cases, **Target removed** divides `target_fixed` by
 observed target baselines (`target_baselines - target_unobserved`, excluding
 unobserved/unknown outcomes from the denominator). **Target →
@@ -622,6 +628,43 @@ keeps the proposal spelling and validates available descriptor/family identities
 it never rewrites the evaluation bytes or checksum. Confirmed trap diagnostics
 remain non-candidates, including when a later rejection invalidates an incumbent
 before a provider failure or cancellation.
+
+#### Saved GPE metadata (read-only)
+
+The same collector accepts a coordinator directory containing
+`gpe-subject-result-v1` `result.json`, or a standalone
+`gpe-synthesis-publication-v1` `candidate.json`. Use `--run-directory DIR`
+(alias `--run-dir`), or existing `--exp` / `--workdir` / `--run-prefix` numeric
+run discovery, with optional `--mode gpe`. This only reads saved JSON: it does
+not start or resume a campaign, load an evaluator, authenticate binaries, scan
+a corpus, call a model or run native verification. Archived artifact paths and
+hashes are reported without requiring the original files.
+
+GPE rows retain `mode=gpe`, separate `workflow` / `format`, generation, context,
+epoch, scope, candidate statement/ID, descriptor and origin identities. Full
+output adds `gpe_summary`, budget, closure warm/gaps/exclusions, cleanup gaps and
+elapsed time; structured table cells contain JSON. The saved GPE summary keeps
+its own semantics: `repairs` requires a target-scoped normal outcome with known
+hits and a firing, nontrapping selector; other crashes are not repairs.
+`comparable` counts the GPE report's nonnull regression observations, not legacy
+ERM branch-vector comparisons. Legacy predicate/target-baseline/branch metrics
+stay unavailable rather than inventing compatible denominators or case rows.
+
+An evaluated, reconciled subject must match its completed final epoch before its
+embedded publication appears as `candidate_role=selected`. Partial or
+unreconciled subjects retain an embedded old publication only as
+`checkpoint_candidate_id`, `checkpoint_statement`, `checkpoint_epoch_id` and
+`gpe_checkpoint_summary`, never as a selected winner. `result.json` takes
+precedence over a stale standalone `candidate.json`. `no_candidate` is a valid
+completed quality outcome; `infrastructure_error` remains a failed lifecycle.
+Malformed identities, contradictory summaries, missing coverage and verification
+claims become per-run collection errors without erasing other rows.
+
+Current GPE formats remain **`verified=false`**, with independent
+`verification_status=not_run`, `binradar_verification=not_run` and
+`final_observed=false`. Even complete coverage or final-pool reconciliation is
+saved synthesis metadata, **never BinRadar FINAL or independent verification**.
+These reporting additions do not change campaign gates, defaults or execution.
 
 Example:
 
@@ -647,10 +690,14 @@ uv run --project utils/taosc-llm taosc-llm-collect-results \
 # Collect specific saved directories directly (runner dirs, standalone outputs, or X-patch workdirs)
 uv run --project utils/taosc-llm taosc-llm-collect-results \
   --run-dir PATH_A --run-dir PATH_B --format json --output -
+
+# Read already-saved GPE result.json / candidate.json metadata only
+uv run --project utils/taosc-llm taosc-llm-collect-results \
+  --run-directory SAVED_GPE_DIRECTORY --mode gpe --format json --output -
 ```
 
 - For `just post-patch paired`, use `--run-prefix post-patch-paired-no-llm --mode no-llm` and `--run-prefix post-patch-paired-llm --mode llm`. Match the same pair, not unrelated latest successes.
-- `--mode` accepts `all`, `no-llm`, `llm`, `manual`, or `single`. Single discovery defaults to prefix `post-patch-single`; pass the original `--run-prefix` to report other verification runners. Full output separates `verification_kind`, `mutation_coverage`, `mutation_reason`, `mutation_iteration`, committed/observed counts and normal branch differences from selector observations and `final_observed`. Compact output includes the BinRadar verdict, mutation coverage and reason.
+- `--mode` accepts `all`, `no-llm`, `llm`, `manual`, `single`, or read-only saved `gpe`. Single discovery defaults to prefix `post-patch-single`; pass the original `--run-prefix` to report other verification runners. Full output separates `verification_kind`, `mutation_coverage`, `mutation_reason`, `mutation_iteration`, committed/observed counts and normal branch differences from selector observations and `final_observed`. Compact output includes the BinRadar verdict, mutation coverage and reason.
 - `--runs latest` (default) picks the highest numeric run (including failed runs); `--runs all` emits every run. Use `-n` to omit the subject column for side-by-side spreadsheet diffs.
 - Compact output includes `observation_fallback`, the original `observation_analysis_status`, and literal `target_status`. `target_absent` means only that no target crash was observed in the known candidate outcomes: it is neither a repair/success verdict nor a failure because other crashes remain. Lifecycle, publication, unknown outcomes, other crashes and recorded verification remain separate fields in full output.
 - Full log/JSON/CSV/TSV output also includes `observation_slots`, `observation_plan_source`, `observation_plan_reason`, `binradar_skipped_reason`, `checkpoint_predicate`, and `checkpoint_status`, copied from saved runner/synthesis metadata only. `checkpoint_predicate`/`checkpoint_status` surface an unpublished best evaluated checkpoint (for example after a first-round budget or provider failure) without promoting it into `predicate`, `publication_status`, or `final_admission`. `observation_fallback=true` records `observation_plan.k0_fallback=true` or the historical skip reason `observation-k0-fallback`; ordinary `no_additional_separating_slot` K=0 plans are not fallback. Explicit false or an ordinary admitted analysis status yields false; missing legacy evidence stays null (blank in CSV/TSV), not false. A selected Single's `not_applicable` / `selected-single` metadata is separate from fallback and does not invent observed target metrics.

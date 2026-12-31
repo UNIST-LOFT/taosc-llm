@@ -17,6 +17,7 @@ taosc-llm-no-llm = "taosc_llm.no_llm.cli:main"
 taosc-llm-setup = "taosc_llm.cli:setup_main"
 taosc-llm-evaluate = "taosc_llm.cli:evaluate_main"
 taosc-llm-fixture = "taosc_llm.fixture:main"
+taosc-llm-gpe = "taosc_llm.incremental.__main__:main"
 
 [build-system]
 requires = ["setuptools>=68"]

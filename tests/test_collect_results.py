@@ -1333,3 +1333,345 @@ def test_saved_report_empty_unknown_and_rejected_evidence_are_not_normal_repairs
             assert report['final_admission'] == 'rejected-predicate-trap'
             assert report['case_rows'][0]['activation'] == 'trapped'
             assert report['case_rows'][0]['branch'] == 'unavailable'
+
+
+def saved_gpe_publication(*, gaps=False, excluded=False, origin='manual'):
+    """Current publication/Report.to_dict/Report.summary shapes, no native imports."""
+    candidate = {'id': 'c' * 64, 'statement': 'if (rax == 0) goto error_handling;',
+                 'descriptor': '0100', 'origin': origin}
+    qualification = {'accepted': True, 'repairs': 1} if origin == 'fixed' else {}
+    rows = [
+        {'id': 'system:0', 'domain': 'system', 'scope': 'target', 'outcome': 'normal',
+         'hits': 1, 'fired': True, 'trapped': False, 'regression': None,
+         'reason': None, 'case_identity': 'input-0', 'evidence_id': 'evidence-0'},
+        {'id': 'system:1', 'domain': 'system', 'scope': 'normal', 'outcome': 'normal',
+         'hits': 1, 'fired': False, 'trapped': False, 'regression': False,
+         'reason': None, 'case_identity': 'input-1', 'evidence_id': 'evidence-1'},
+        {'id': 'function:0', 'domain': 'function', 'scope': 'target',
+         'outcome': None if gaps else 'other-crash', 'hits': None if gaps else 2,
+         'fired': False if gaps else True, 'trapped': False, 'regression': None,
+         'reason': 'timeout' if gaps else None,
+         'case_identity': 'mutation-0', 'evidence_id': 'evidence-2'},
+    ]
+    exclusions = [{'domain': 'FUNCTION', 'reason': 'missing-neutral', 'case_id': 'function:1'}] if excluded else []
+    identity = {'generation_id': 'g' * 64, 'context': 'x' * 64,
+                'epoch_id': 'epoch-1', 'scope_digest': 's' * 64, 'evaluation_id': 'e' * 64}
+    report = {'format': 'gpe-synthesis-v1', **identity, 'candidate': candidate,
+              'mode': 'host', 'rows': rows, 'exclusions': exclusions,
+              'rejected': False, 'trap_witness': None, 'qualification': qualification,
+              'oracle_basis': {'system': 'qasan', 'function': 'native'}, 'verified': False}
+    system = {'total': 2, 'known_outcomes': 2, 'unknown_outcomes': 0, 'target_crashes': 0,
+              'other_crashes': 0, 'comparable': 1, 'regressions': 0, 'normal_fires': 0,
+              'repairs': 1, 'traps': 0, 'gaps': 0, 'excluded': 0}
+    function = {'total': 1, 'known_outcomes': 0 if gaps else 1,
+                'unknown_outcomes': 1 if gaps else 0, 'target_crashes': 0,
+                'other_crashes': 0 if gaps else 1, 'comparable': 0, 'regressions': 0,
+                'normal_fires': 0, 'repairs': 0, 'traps': 0, 'gaps': 1 if gaps else 0,
+                'excluded': 1 if excluded else 0}
+    summary = {'total': 3, 'domains': {'system': system, 'function': function},
+               'excluded': len(exclusions), 'known_trap_rejected': False,
+               'fixed_qualification': qualification, 'oracle_basis': report['oracle_basis'],
+               'verified': False}
+    return {'format': 'gpe-synthesis-publication-v1', 'kind': 'gpe-direct-candidate',
+            'status': 'published', **identity, 'candidate': candidate, 'origins': [origin],
+            'descriptor': candidate['descriptor'],
+            'selector': {'mode': 'direct', 'id': 1, 'iteration': 0,
+                         'descriptor': candidate['descriptor'], 'verified': False},
+            'artifact': {'path': '/archived/missing/program.brgpatched', 'sha256': 'a' * 64},
+            'generation_manifest': {'path': '/archived/missing/generation.json', 'sha256': 'b' * 64},
+            'candidate_manifest': {'path': '/archived/missing/candidate.brgm', 'sha256': 'd' * 64},
+            'evaluation_status': 'not_rejected', 'evaluation_sha256': 'e' * 64,
+            'report': report, 'summary': summary, 'coverage': 'partial' if gaps or excluded else 'complete',
+            'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+
+
+def saved_gpe_subject(publication=None, *, status='evaluated'):
+    return {'format': 'gpe-subject-result-v1', 'status': status,
+            'candidate': publication, 'reason': 'final-pool-reconciled' if status == 'evaluated' else status,
+            'reconciled': status in ('evaluated', 'no_candidate'),
+            'generation_id': 'g' * 64, 'epoch_id': 'epoch-1', 'final_epoch': 'epoch-1',
+            'last_completed_epoch': 'epoch-1',
+            'closure': {'warm': {'states': {'usable': 3}}, 'gaps': {},
+                        'exclusions': 0 if publication is None else publication['summary']['excluded']},
+            'archive': {'state': 'paused'},
+            'budget': {'elapsed': 7.5, 'evaluations': 4, 'max_evaluations': 8,
+                       'search_seconds': 2.0, 'reconcile_seconds': 0.5},
+            'cleanup_gaps': {}, 'elapsed_seconds': 7.5,
+            'coverage': ('partial' if status in ('partial', 'infrastructure_error') else
+                         'unavailable' if publication is None else publication['coverage']),
+            'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run'}
+
+
+@pytest.mark.parametrize('subject', [False, True])
+@pytest.mark.parametrize('origin', ['fixed', 'manual', 'no-llm', 'llm'])
+@pytest.mark.parametrize('gaps,excluded', [(False, False), (True, False), (False, True)])
+def test_saved_gpe_reports_keep_native_summary_semantics_and_distinct_identity(
+        tmp_path, subject, origin, gaps, excluded):
+    publication = saved_gpe_publication(gaps=gaps, excluded=excluded, origin=origin)
+    root = tmp_path / 'saved'
+    source = save(root / ('result.json' if subject else 'candidate.json'),
+                  saved_gpe_subject(publication) if subject else publication)
+    row = collect_report(RunSpec('subject', root), cases=True)
+    assert row['collection_error'] is None
+    assert row['mode'] == 'gpe'
+    assert row['workflow'] == ('gpe-subject' if subject else 'gpe-publication')
+    assert row['format'] == ('gpe-subject-result-v1' if subject else 'gpe-synthesis-publication-v1')
+    assert row['candidate_role'] == 'selected' and row['candidate_id'] == publication['candidate']['id']
+    assert row['candidate_statement'] == publication['candidate']['statement']
+    assert row['candidate_origin'] == origin and row['candidate_origins'] == [origin]
+    assert row['descriptor'] == publication['descriptor']
+    assert row['generation_id'] == publication['generation_id']
+    assert row['epoch_id'] == publication['epoch_id'] and row['scope_digest'] == publication['scope_digest']
+    assert row['gpe_summary'] == publication['summary']
+    assert row['gpe_summary']['domains']['system']['repairs'] == 1
+    assert row['gpe_summary']['domains']['function']['other_crashes'] == (0 if gaps else 1)
+    assert row['gpe_summary']['domains']['function']['comparable'] == 0
+    assert row['coverage'] == ('partial' if gaps or excluded else 'complete')
+    assert row['verified'] is False and row['final_observed'] is False
+    assert row['verification_status'] == row['binradar_verification'] == 'not_run'
+    assert row['final_admission'] == 'not_applicable'
+    assert row['predicate'] is row['selection'] is row['verification_kind'] is None
+    assert row['candidate_total'] is row['target_baselines'] is row['branch_comparable'] is None
+    assert row['target_status'] == 'not_observed' and row['case_rows'] == []
+    assert row['evaluation_source'] == str(source)
+    assert row['dependencies'] == ((source,) if subject else (root / 'result.json', source))
+    if subject:
+        assert row['lifecycle'] == 'finished' and row['reconciled'] is True
+        assert row['budget']['evaluations'] == 4 and row['closure']['exclusions'] == int(excluded)
+
+
+@pytest.mark.parametrize('status,reconciled', [('partial', False), ('evaluated', False),
+                                               ('infrastructure_error', False)])
+def test_saved_gpe_unreconciled_candidate_is_only_a_stale_checkpoint(tmp_path, status, reconciled):
+    root = tmp_path / 'checkpoint'
+    publication = saved_gpe_publication()
+    result = saved_gpe_subject(publication, status=status)
+    result.update(reconciled=reconciled, final_epoch='epoch-2', epoch_id='epoch-2',
+                  coverage='partial', checkpoint='/archived/missing/checkpoint.json')
+    save(root / 'result.json', result)
+    row = collect_report(RunSpec('subject', root), cases=True)
+    assert row['collection_error'] is None
+    assert row['candidate_role'] == 'checkpoint' and row['candidate_id'] is None
+    assert row['candidate_statement'] is row['publication_status'] is row['gpe_summary'] is None
+    assert row['checkpoint_candidate_id'] == publication['candidate']['id']
+    assert row['checkpoint_statement'] == publication['candidate']['statement']
+    assert row['checkpoint_epoch_id'] == 'epoch-1' and row['epoch_id'] == 'epoch-2'
+    assert row['gpe_checkpoint_summary'] == publication['summary']
+    assert row['predicate'] is row['artifact_path'] is None
+    assert row['verified'] is False and row['final_admission'] == 'not_applicable'
+    assert row['lifecycle'] == ('failed' if status == 'infrastructure_error' else 'partial')
+
+
+@pytest.mark.parametrize('status,lifecycle', [('no_candidate', 'finished'), ('partial', 'partial'),
+                                              ('infrastructure_error', 'failed')])
+def test_saved_gpe_no_candidate_and_infrastructure_are_separate_quality_outcomes(tmp_path, status, lifecycle):
+    root = tmp_path / status
+    save(root / 'result.json', saved_gpe_subject(status=status))
+    # A stale sidecar must never override the terminal subject result.
+    save(root / 'candidate.json', saved_gpe_publication())
+    row = collect_report(RunSpec('subject', root))
+    assert row['collection_error'] is None and row['lifecycle'] == lifecycle
+    assert row['synthesis_status'] == status and row['candidate_role'] == 'none'
+    assert row['candidate_id'] is row['publication_status'] is None
+    assert row['target_status'] == 'no_candidate' and row['candidate_total'] is None
+    assert row['verified'] is False and row['binradar_verification'] == 'not_run'
+    assert row['dependencies'] == (root / 'result.json',)
+    assert (row['run_error'] is not None) == (status == 'infrastructure_error')
+
+
+@pytest.mark.parametrize('path,value', [
+    (('verified',), True), (('verification',), 'verified'),
+    (('binradar_verification',), 'not_rejected'), (('final_observed',), True),
+    (('verification_status',), 'verified'),
+    (('report', 'verified'), True), (('summary', 'verified'), True),
+    (('selector', 'verified'), True), (('selector', 'descriptor'), 'ff'),
+    (('report', 'scope_digest'), 'different'), (('report', 'candidate', 'id'), 'different'),
+    (('origins',), ['llm']), (('coverage',), None), (('artifact', 'sha256'), 'bad'),
+    (('report', 'rows', 0, 'outcome'), 'target_crash'),
+    (('report', 'rows', 0, 'trapped'), True),
+    (('report', 'rows', 0, 'hits'), -1), (('report', 'rows', 0, 'regression'), 'equal'),
+    (('report', 'rows', 1, 'id'), 'system:0'),
+    (('summary', 'domains', 'system', 'repairs'), 2),
+    (('summary', 'domains', 'system', 'comparable'), True),
+])
+def test_saved_gpe_malformed_or_contradictory_publications_are_per_run_errors(tmp_path, path, value):
+    record = saved_gpe_publication()
+    # Detach the report's candidate/summary dictionaries just as saved JSON does.
+    record = json.loads(json.dumps(record))
+    node = record
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = value
+    bad = tmp_path / 'bad'
+    save(bad / 'candidate.json', record)
+    good = manual(tmp_path / 'legacy')
+    rows = collect_all([RunSpec('bad', bad), RunSpec('legacy', good)])
+    assert rows[0]['collection_status'] == 'collection_error'
+    assert 'ValueError:' in rows[0]['collection_error']
+    assert rows[0]['candidate_id'] is rows[0]['publication_status'] is None
+    assert rows[0]['verified'] is False
+    assert rows[1]['collection_error'] is None and rows[1]['target_fixed'] == 1
+
+
+@pytest.mark.parametrize('change', ['missing-coverage', 'missing-candidate', 'verified',
+                                     'bad-budget', 'bad-reconciled', 'wrong-generation',
+                                     'wrong-final-epoch', 'incomplete-final-epoch',
+                                     'no-candidate-contradiction', 'complete-with-gaps'])
+def test_saved_gpe_malformed_subject_accounting_is_not_a_selected_winner(tmp_path, change):
+    root = tmp_path / change
+    record = saved_gpe_subject(saved_gpe_publication())
+    if change == 'missing-coverage':
+        del record['coverage']
+    elif change == 'missing-candidate':
+        del record['candidate']
+    elif change == 'verified':
+        record['verified'] = True
+    elif change == 'bad-budget':
+        record['budget']['evaluations'] = -1
+    elif change == 'bad-reconciled':
+        record['reconciled'] = 1
+    elif change == 'wrong-generation':
+        record['generation_id'] = 'different'
+    elif change == 'wrong-final-epoch':
+        record['final_epoch'] = 'epoch-2'
+    elif change == 'incomplete-final-epoch':
+        record['last_completed_epoch'] = 'epoch-0'
+    elif change == 'no-candidate-contradiction':
+        record['status'] = 'no_candidate'
+    else:
+        record['closure']['gaps'] = {'resident': 'producer-failed'}
+    save(root / 'result.json', record)
+    row = collect_report(RunSpec('subject', root))
+    assert row['collection_status'] == 'collection_error' and row['collection_error']
+    assert row['candidate_id'] is row['publication_status'] is None
+    assert row['verified'] is False and row['case_rows'] == []
+
+
+@pytest.mark.parametrize('missing', ['coverage', 'outcome', 'hits', 'regression'])
+def test_saved_gpe_missing_evidence_fields_are_not_fabricated(tmp_path, missing):
+    record = saved_gpe_publication()
+    if missing == 'coverage':
+        del record[missing]
+    else:
+        del record['report']['rows'][0][missing]
+    root = tmp_path / 'missing'
+    save(root / 'candidate.json', record)
+    row = collect(root)
+    assert row['collection_error'] and row['candidate_total'] is None
+    assert row['candidate_id'] is None and row['verified'] is False
+
+
+def test_saved_gpe_complete_coverage_cannot_hide_missing_observations(tmp_path):
+    record = saved_gpe_publication(gaps=True)
+    record['coverage'] = 'complete'
+    root = tmp_path / 'missing'
+    save(root / 'candidate.json', record)
+    row = collect(root)
+    assert 'gaps/exclusions' in row['collection_error']
+    assert row['candidate_id'] is None
+
+
+@pytest.mark.parametrize('subject', [False, True])
+def test_saved_gpe_archives_consult_only_metadata_and_never_execution_imports(tmp_path, monkeypatch, subject):
+    import builtins
+
+    root = tmp_path / 'archive'
+    record = saved_gpe_publication()
+    source = save(root / ('result.json' if subject else 'candidate.json'),
+                  saved_gpe_subject(record) if subject else record)
+    before = source.read_bytes()
+    real_read = Path.read_bytes
+    real_import = builtins.__import__
+    reads = []
+    def saved_only(path):
+        assert path == source, f'unexpected artifact/corpus read: {path}'
+        reads.append(path)
+        return real_read(path)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('read-only collection must not scan a corpus')
+    def pure_import(name, *args, **kwargs):
+        assert name not in ('taosc_llm.incremental.coordinator', 'taosc_llm.incremental.evaluation',
+                            'taosc_llm.incremental.publication', 'taosc_llm.incremental.model',
+                            'taosc_llm.runtime', 'binradar.general_patch', 'binradar.native_exec')
+        assert name not in ('coordinator', 'evaluation', 'publication', 'runtime')
+        return real_import(name, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_bytes', saved_only)
+    monkeypatch.setattr(Path, 'iterdir', forbidden)
+    monkeypatch.setattr(builtins, '__import__', pure_import)
+    row = collect_report(RunSpec('subject', root), cases=True)
+    assert row['collection_error'] is None and reads == [source]
+    assert row['artifact_path'] == '/archived/missing/program.brgpatched'
+    assert row['dependencies'] == ((source,) if subject else (root / 'result.json', source))
+    assert real_read(source) == before
+
+
+def test_saved_gpe_prefix_discovery_and_legacy_coexistence_keep_errors_visible(tmp_path):
+    output = tmp_path / 'subject' / 'workdir' / 'out'
+    legacy = manual(output / 'saved-1')
+    publication = output / 'saved-2'
+    save(publication / 'candidate.json', saved_gpe_publication())
+    no_candidate = output / 'saved-3'
+    save(no_candidate / 'result.json', saved_gpe_subject(status='no_candidate'))
+    bad = output / 'saved-4'
+    bad.mkdir()
+    (bad / 'result.json').write_text('{', encoding='utf-8')
+    exp = tmp_path / 'exp.list'
+    exp.write_text('subject\n', encoding='utf-8')
+    specs = discover_runs(exp, run_prefix='saved')
+    assert [spec.directory for spec in specs] == [legacy, publication, no_candidate, bad]
+    rows = collect_all(specs)
+    assert rows[0]['mode'] == 'manual' and rows[0]['workflow'] is None
+    assert rows[0]['target_fixed'] == 1
+    assert [row['mode'] for row in rows[1:]] == ['gpe'] * 3
+    assert rows[-1]['collection_error'] and rows[2]['lifecycle'] == 'finished'
+    assert discover_runs(exp, run_prefix='saved', runs='latest')[0].directory == bad
+    destination = tmp_path / 'collected.json'
+    assert main(['--exp', str(exp), '--run-prefix', 'saved', '--runs', 'all', '--mode', 'gpe',
+                 '--format', 'json', '--output', str(destination)]) == 1
+    saved = json.loads(destination.read_text())
+    assert [row['run'] for row in saved['rows']] == ['saved-2', 'saved-3', 'saved-4']
+    assert saved['summary']['collection_errors'] == 1
+
+
+@pytest.mark.parametrize('output_format', ['json', 'csv', 'tsv', 'log'])
+@pytest.mark.parametrize('verbose', ['compact', 'full'])
+def test_saved_gpe_cli_outputs_preserve_unverified_workflow_identity(tmp_path, output_format, verbose):
+    root = tmp_path / 'saved'
+    save(root / 'result.json', saved_gpe_subject(saved_gpe_publication()))
+    destination = tmp_path / ('results.' + output_format)
+    assert main(['--run-directory', str(root), '--mode', 'gpe', '--format', output_format,
+                 '--verbose', verbose, '--output', str(destination)]) == 0
+    text = destination.read_text()
+    if output_format == 'json':
+        row = json.loads(text)['rows'][0]
+        assert row['workflow'] == 'gpe-subject' and row['verified'] is False
+        assert row['candidate_role'] == 'selected' and row['verification_status'] == 'not_run'
+    elif output_format in ('csv', 'tsv'):
+        row, = csv.DictReader(io.StringIO(text), delimiter=',' if output_format == 'csv' else '\t')
+        assert row['workflow'] == 'gpe-subject' and row['verified'] == 'False'
+        assert row['candidate_role'] == 'selected' and row['verification_status'] == 'not_run'
+        if verbose == 'full':
+            assert json.loads(row['budget'])['evaluations'] == 4
+            assert json.loads(row['gpe_summary'])['domains']['system']['repairs'] == 1
+    else:
+        assert 'workflow: "gpe-subject"' in text and 'verified: false' in text
+        assert 'verification_status: "not_run"' in text
+
+
+@pytest.mark.parametrize('filename', ['result.json', 'candidate.json'])
+@pytest.mark.parametrize('raw', ['{', '[]', '{"verified":false,"verified":true}',
+                                 '{"format":"unknown","verified":false}',
+                                 '{"verified":NaN}'])
+def test_saved_gpe_corrupt_commit_keeps_cache_dependency_and_never_falls_back(tmp_path, filename, raw):
+    root = tmp_path / 'corrupt'
+    source = root / filename
+    root.mkdir()
+    source.write_text(raw, encoding='utf-8')
+    if filename == 'result.json':
+        save(root / 'candidate.json', saved_gpe_publication())
+    report = collect_report(RunSpec('subject', root), cases=True)
+    assert report['mode'] == 'gpe' and report['collection_status'] == 'collection_error'
+    assert report['collection_error'] and report['candidate_id'] is None
+    assert report['verified'] is False and report['case_rows'] == []
+    assert report['dependencies'] == ((source,) if filename == 'result.json'
+                                       else (root / 'result.json', source))

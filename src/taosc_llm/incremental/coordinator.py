@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import resource
 import signal
 import sys
 import time
@@ -16,6 +17,7 @@ from binradar.gpe_evaluation import Oracle
 from binradar.gpe_generation import load_generation
 from binradar.gpe_replay import GPEReplayClient, ResidentInventory
 
+from ..llm_slots import LlmSlots, default_slot_dir
 from .journal import Journal, Limits
 from .producers import OwnedProcess, Preparation, ProcessOwnershipError, stop_generation
 from .publication import _atomic, _json
@@ -67,7 +69,9 @@ class Coordinator:
                  workers=4, case_timeout=60, memory_mb=6144, normal_exit=0,
                  search=None, slice_seconds=30, poll_interval=.1, shortlist_size=8,
                  destination=None, observation_plan=None, planner_timeout=1800,
-                 child_timeout=60, attempts=0, entrypoint=None, overwrite=False):
+                 child_timeout=60, attempts=0, entrypoint=None, overwrite=False,
+                 progress_file=None, llm_slots=None, llm_slot_dir=None,
+                 post_reconcile_hook=None):
         self.output = Path(output).resolve()
         self.source = None if source is None else Path(source).resolve(strict=True)
         self.generation_path = None if generation is None else Path(generation).resolve(strict=True)
@@ -88,6 +92,8 @@ class Coordinator:
             raise ValueError('invalid worker, shortlist, or resident limits')
         if limits.drain <= 0 or limits.cleanup <= 0:
             raise ValueError('coordinator needs positive drain and cleanup reserves')
+        if llm_slots is not None and (type(llm_slots) is not int or llm_slots < 1):
+            raise ValueError('llm_slots must be a positive integer')
         self.limits, self.policy = limits, policy
         self.workers, self.memory_mb, self.normal_exit = workers, memory_mb, normal_exit
         # Drain limits execution, not the admitted case/oracle identity.
@@ -101,6 +107,14 @@ class Coordinator:
         self.observation_plan = None if observation_plan is None else Path(observation_plan).resolve(strict=True)
         self.planner_timeout, self.child_timeout = planner_timeout, child_timeout
         self.attempts, self.entrypoint, self.overwrite = attempts, entrypoint, overwrite
+        self.progress_file = None if progress_file is None else Path(progress_file).resolve()
+        self.llm_slots = llm_slots
+        self.llm_slot_dir = None if llm_slot_dir is None else Path(llm_slot_dir).resolve()
+        self.post_reconcile_hook = post_reconcile_hook
+        self._last_progress_phase = None
+        self._llm_slot_stack = None
+        self._llm_slot_wait = 0.0
+        self._rusage_start = None
         self.processes = {}
         self.owned_names = set()
         self.lost_producers = set()
@@ -126,6 +140,53 @@ class Coordinator:
         self.resident_client = None
         self.cancel_sent = False
         self.result = None
+
+    def _emit_progress(self, phase: str, **extra) -> None:
+        if self.progress_file is None or (phase == self._last_progress_phase and not extra):
+            return
+        self._last_progress_phase = phase
+        payload = {
+            'phase': phase,
+            'mode': self.search.get('mode', 'no-llm'),
+            'updated': time.time(),
+            **extra,
+        }
+        try:
+            self.progress_file.parent.mkdir(parents=True, exist_ok=True)
+            _atomic(self.progress_file, _json(payload))
+        except OSError:
+            pass
+
+    def _ensure_llm_slot(self) -> bool:
+        if self.search.get('mode') != 'llm' or self.llm_slots is None or self._llm_slot_stack is not None:
+            return True
+        pool = LlmSlots(self.llm_slot_dir or default_slot_dir(), self.llm_slots)
+        self._emit_progress('WAIT_LLM')
+        wait_start = time.monotonic()
+        deadline = self.journal.deadline('end') - self.limits.cleanup
+
+        def check():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('subject deadline reached while waiting for LLM slot')
+
+        stack = ExitStack()
+        try:
+            stack.enter_context(pool.acquire(check))
+        except TimeoutError:
+            stack.close()
+            self._llm_slot_wait += max(0.0, time.monotonic() - wait_start)
+            return False
+        self._llm_slot_wait += max(0.0, time.monotonic() - wait_start)
+        self._llm_slot_stack = stack
+        self._emit_progress('LLM')
+        return True
+
+    def _release_llm_slot(self) -> None:
+        if self._llm_slot_stack is not None:
+            try:
+                self._llm_slot_stack.close()
+            finally:
+                self._llm_slot_stack = None
 
     def _identity(self):
         return {'format': 'gpe-subject-v1',
@@ -530,6 +591,9 @@ class Coordinator:
             'taosc_llm.incremental.search_worker', '--control', str(self.control)])
 
     def _request(self, kind):
+        if kind == 'search' and not self._ensure_llm_slot():
+            self._pause(True, reason='llm-slot-deadline')
+            return False
         now = time.monotonic()
         window = (self.search.get('operation_timeout', 3600) if self.search.get('mode') == 'llm'
                   else self.slice_seconds)
@@ -549,6 +613,9 @@ class Coordinator:
             return False
         if kind == 'reconcile':
             self.paused, self.search_phase = True, 'reconcile'
+            self._emit_progress('RECONCILE')
+        else:
+            self._emit_progress('LLM' if self.search.get('mode') == 'llm' else 'NO_LLM')
         self.journal.checkpoint({'pending_operation': {'id': identity, 'epoch_id': self.journal.current_epoch,
             'kind': kind, 'deadline': end}, 'search_state': self._search_state()}, event='operation-admitted')
         self._start_worker()
@@ -768,7 +835,14 @@ class Coordinator:
         if self.function_batches is not None:
             self.function_batches.close()
             self.function_batches = None
+        # Stop search worker before running any paired post-reconcile hook so
+        # the shared resident remains alive for a matched second arm.
+        self._stop_process('search', cooperative=True, required=True)
+        if (self.post_reconcile_hook is not None and self.pool is not None
+                and result.get('reconciled') is True):
+            self.post_reconcile_hook(self, result)
         self._stop_all()
+        self._release_llm_slot()
         if not result.get('reconciled') or result.get('candidate') is None:
             for name in ('candidate.json', 'selector.json', 'candidate.brgm'):
                 (self.root / 'search' / name).unlink(missing_ok=True)
@@ -787,12 +861,22 @@ class Coordinator:
                 row = db.execute("SELECT value FROM metadata WHERE key='search:coordinator_admissions'").fetchone()
             budget['evaluations'] = 0 if row is None else json.loads(row[0])
         closure = self.journal.get('closure', {})
+        ru_end = resource.getrusage(resource.RUSAGE_CHILDREN)
+        ru_start = self._rusage_start
+        resource_usage = {
+            'wall_seconds': self.journal.elapsed(),
+            'child_user_seconds': max(0.0, ru_end.ru_utime - (ru_start.ru_utime if ru_start else 0.0)),
+            'child_system_seconds': max(0.0, ru_end.ru_stime - (ru_start.ru_stime if ru_start else 0.0)),
+            'child_max_rss_kb': ru_end.ru_maxrss,
+            'llm_slot_wait_seconds': self._llm_slot_wait,
+        }
         record = {**result, 'format': 'gpe-subject-result-v1',
                   'generation_id': None if self.generation is None else self.generation.generation_id,
                   'final_epoch': self.journal.get('final_epoch'),
                   'last_completed_epoch': self.journal.last_completed_epoch,
                   'closure': closure, 'archive': self.status, 'budget': budget,
                   'cleanup_gaps': dict(self.cleanup_gaps),
+                  'resource_usage': resource_usage,
                   'elapsed_seconds': self.journal.elapsed(), 'verified': False,
                   'verification': 'not_run', 'binradar_verification': 'not_run'}
         candidate = record.get('candidate')
@@ -803,9 +887,12 @@ class Coordinator:
                               else 'complete' if candidate is not None else 'unavailable')
         self.result = self.journal.complete(record)
         _atomic(self.output / 'result.json', _json(self.result))
+        self._emit_progress('DONE', status=self.result['status'], run_directory=str(self.output))
         return self.result
 
     def run(self):
+        self._rusage_start = resource.getrusage(resource.RUSAGE_CHILDREN)
+        self._emit_progress('PREPARE')
         protected = tuple(path for path in (self.source, self.generation_path, self.concrete_run,
                                             self.resident_run, self.observation_plan) if path is not None)
         with Journal(self.output, self._identity(), self.limits, overwrite=self.overwrite,
@@ -949,6 +1036,7 @@ class Coordinator:
                     # Only attached owned processes are present; borrowed
                     # producers are never signalled, including on error.
                     self._stop_all()
+                    self._release_llm_slot()
 
 
 def add_arguments(commands):
@@ -991,6 +1079,9 @@ def add_arguments(commands):
     parser.add_argument('--child-timeout', type=int, default=60)
     parser.add_argument('--attempts', type=int, default=0)
     parser.add_argument('--entrypoint', type=lambda value: int(value, 16))
+    parser.add_argument('--progress-file', type=Path, help='optional diagnostic phase sidecar')
+    parser.add_argument('--llm-slots', type=int, help='shared local LLM slot pool capacity')
+    parser.add_argument('--llm-slot-dir', type=Path, help='shared local LLM slot pool directory')
     parser.add_argument('--overwrite', action='store_true')
 
 
@@ -1015,4 +1106,6 @@ def run_arguments(args):
         slice_seconds=args.search_slice, shortlist_size=args.shortlist_size,
         destination=args.destination, observation_plan=args.observation_plan,
         planner_timeout=args.planner_timeout, child_timeout=args.child_timeout,
-        attempts=args.attempts, entrypoint=args.entrypoint, overwrite=args.overwrite).run()
+        attempts=args.attempts, entrypoint=args.entrypoint, overwrite=args.overwrite,
+        progress_file=args.progress_file, llm_slots=args.llm_slots,
+        llm_slot_dir=args.llm_slot_dir).run()

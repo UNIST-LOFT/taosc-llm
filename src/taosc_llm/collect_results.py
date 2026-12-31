@@ -39,13 +39,23 @@ ROW_FIELDS = (
     "synthesis_total_cases", "synthesis_selected_cases", "warm_excluded_normal",
     "warm_excluded_target_crash", "warm_excluded_other_crash", "warm_excluded_unknown",
 )
-COLUMNS = ROW_FIELDS + METRIC_FIELDS
+GPE_FIELDS = (
+    "workflow", "format", "generation_id", "context", "epoch_id", "scope_digest",
+    "candidate_role", "candidate_id", "candidate_statement", "candidate_origin", "candidate_origins",
+    "descriptor", "coverage", "reconciled", "final_epoch", "last_completed_epoch",
+    "checkpoint_candidate_id", "checkpoint_statement", "checkpoint_epoch_id", "checkpoint_candidate_origin",
+    "gpe_summary", "gpe_checkpoint_summary", "budget", "closure", "cleanup_gaps", "elapsed_seconds",
+)
+COLUMNS = ROW_FIELDS + METRIC_FIELDS + GPE_FIELDS
 _COMPACT_COLUMNS = (
     "subject", "mode", "binradar_verification", "mutation_coverage", "mutation_reason",
     "observation_fallback", "observation_analysis_status",
     "predicate", "final_admission", "target_status", "candidate_known", "candidate_normal",
     "system_candidate_target_crashes", "function_candidate_target_crashes",
     "branch_comparable", "branch_regressions", "synthesis_total_cases", "synthesis_selected_cases",
+    "workflow", "format", "synthesis_status", "candidate_role", "candidate_id", "candidate_statement",
+    "candidate_origin", "coverage", "reconciled", "generation_id", "epoch_id", "scope_digest",
+    "verified", "verification_status", "collection_status", "collection_error",
 )
 _MODES = ("llm", "manual", "no-llm", "single")
 _PAYLOAD = re.compile(r"payloads/([0-9a-f]{64})\.([A-Za-z0-9][A-Za-z0-9._-]{0,31})")
@@ -574,6 +584,45 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False) ->
                 elif status in ("prepared", "refining"):
                     row["lifecycle"] = "running"
                 del record
+        elif (root / "gpe-final.json").is_file() or (root / "paired-result.json").is_file():
+            from .collection_gpe import project_gpe
+
+            row.update(mode="gpe", verified=False, verification_status="not_run",
+                       binradar_verification="not_run", final_observed=False,
+                       final_admission="not_applicable")
+            if (root / "gpe-final.json").is_file():
+                saved_path, expected = root / "gpe-final.json", "gpe-verification-v1"
+            else:
+                saved_path, expected = root / "paired-result.json", "gpe-paired-result-v1"
+            row["evaluation_source"] = str(saved_path)
+            saved = _read_json(saved_path, dependencies)
+            if saved.get("format") != expected:
+                raise ValueError(f"{saved_path.name} has an unrecognized saved GPE format")
+            row.update(project_gpe(saved))
+            row.update(collect_metrics(None, candidate_present=row["candidate_role"] != "none",
+                                       report=report))
+            return row
+        elif (root / "result.json").is_file() or (root / "candidate.json").is_file():
+            # GPE has its own saved format and metrics, not a schema-3 predicate
+            # or Single verification attempt. Never follow binary/archive paths.
+            from .collection_gpe import project_gpe
+
+            row.update(mode="gpe", verified=False, verification_status="not_run",
+                       binradar_verification="not_run", final_observed=False,
+                       final_admission="not_applicable")
+            saved_path = _consult(root / "result.json", dependencies)
+            if not saved_path.is_file():
+                saved_path = root / "candidate.json"
+            row["evaluation_source"] = str(saved_path)
+            saved = _read_json(saved_path, dependencies)
+            expected = ("gpe-subject-result-v1" if saved_path.name == "result.json"
+                        else "gpe-synthesis-publication-v1")
+            if saved.get("format") != expected:
+                raise ValueError(f"{saved_path.name} has an unrecognized saved GPE format")
+            row.update(project_gpe(saved))
+            row.update(collect_metrics(None, candidate_present=row["candidate_role"] != "none",
+                                       report=report))
+            return row
         elif _consult(root / "patch-selection.json", dependencies).is_file():
             selected = _read_json(root / "patch-selection.json", dependencies)
             row.update(mode="single", lifecycle="selected", verified=False,
@@ -625,6 +674,9 @@ def collect_report(spec: RunSpec, *, cases: bool = False) -> dict:
 
     Dependencies exclude this run's ``run.json`` and include consulted missing
     sources. Single artifacts retain their existing null predicate metrics.
+    GPE consults only JSON dependencies and retains opaque archived artifact
+    paths, separate summaries and null legacy metrics/case rows; no execution
+    modules are loaded.
     Case rows contain saved diagnostic outcomes, including rejected candidates;
     unauthenticated branch comparisons are always unavailable.
     """
@@ -662,7 +714,10 @@ def write_output(stream: TextIO, output_format: str, rows: list[dict], *,
                                 delimiter="\t" if output_format == "tsv" else ",",
                                 extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows({key: json.dumps(row[key], sort_keys=True, allow_nan=False)
+                         if isinstance(row[key], (dict, list)) else row[key]
+                         for key in fields} if row['mode'] == 'gpe' else row
+                        for row in rows)
     elif output_format == "json":
         json.dump({"schema_version": 1, "scope": "observed_cohort",
                    "rows": [{key: row[key] for key in fields} for row in rows],
@@ -688,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-prefix", help="default post-patch-single for --mode single, taosc-llm-out otherwise")
     parser.add_argument("--runs", choices=("all", "latest"), default="latest",
                         help="latest means highest numeric run, including failed runs")
-    parser.add_argument("--mode", choices=("all", *_MODES), default="all")
+    parser.add_argument("--mode", choices=("all", *_MODES, "gpe"), default="all")
     parser.add_argument("--format", choices=("log", "csv", "tsv", "json"), default="log")
     parser.add_argument("--verbose", choices=("compact", "full"), default="full",
                         help="output columns: full (default) or compact target/regression metrics")
@@ -697,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="collection processes (default 1; 0 = CPU/run count; each loads one report)")
     parser.add_argument("-n", "--no-subject-id", action="store_true",
                         help="omit the textual subject column for side-by-side spreadsheet comparison")
-    parser.add_argument("--run-dir", action="append", default=[],
+    parser.add_argument("--run-dir", "--run-directory", dest="run_dir", action="append", default=[],
                         help="saved run directory, repeatable; bypass experiment discovery")
     args = parser.parse_args(argv)
     if args.jobs < 0:
