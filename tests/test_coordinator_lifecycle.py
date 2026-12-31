@@ -357,6 +357,54 @@ def test_destination_admissions_are_included_in_terminal_budget(worlds, tmp_path
         assert result['destination_trials']['selected'] == str(coordinator.generation_path)
 
 
+@pytest.mark.parametrize('actual', ['fire', 'nonfire', 'zero-hit', 'count-gap', 'runtime-gap', 'trap'])
+def test_qasan_preflight_keeps_full_neutral_and_independent_decision_checks(
+        worlds, tmp_path, monkeypatch, actual):
+    from binradar.gpe_capture import Frame, encode_capture
+    from binradar.gpe_evaluation import Evaluator, NEUTRAL
+
+    with automatic_destinations(worlds, tmp_path, monkeypatch, qasan=True) as setup:
+        world = setup.actions[0]
+        monkeypatch.setattr(Evaluator, '_execute_system', world.execute_system)
+        captures = []
+
+        def probe(staged, work, timeout, memory_mb, *, selection, capture, deadline):
+            neutral = selection.descriptor == NEUTRAL
+            captures.append(capture is not None)
+            assert (capture is not None) == neutral
+            branch = 0 if neutral or actual == 'nonfire' else 2 if actual == 'trap' else 1
+            if neutral:
+                frame = Frame(world.generation.plan, id=selection.id, branch=0, regs=(1,) + (0,) * 15)
+                capture.write(encode_capture(world.generation.binding, [frame]))
+            gap = None if neutral else 'gpe-runtime-error' if actual == 'runtime-gap' else 'timeout' if actual == 'trap' else None
+            text = (b'' if not neutral and actual == 'zero-hit' else
+                    f'[patch] [id {selection.id}] [br {branch}] [v 0]\n'.encode())
+            hits = 1 if neutral or actual != 'zero-hit' else 0
+            if not neutral and actual == 'count-gap':
+                hits = 2
+            return (None if gap else SimpleNamespace(exit_info='crash' if neutral else 'ok',
+                concrete_fault_addr=0x1234 if neutral else None, patch_hit_cnt=hits), text, gap)
+
+        monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args: SimpleNamespace(probe=probe))
+        coordinator = setup.coordinator
+        coordinator.journal.set('destination_trials', {})
+        sample = coordinator._destination_sample(world.generation)
+        decision = coordinator._destination_trial(world.generation,
+            'if (rax == 1) goto error_handling;', sample, time.monotonic() + 10)
+        assert captures == [True, False]
+        assert decision.accepted == (actual == 'fire')
+        assert decision.stop_guard == (actual == 'nonfire')
+        if actual == 'fire':
+            assert decision.repairs == 1 and decision.gaps == 0
+        elif actual == 'trap':
+            assert decision.traps == 1
+            assert coordinator.journal.get('destination_trials')['trap_vetoes'][world.generation.generation_id]
+        elif actual == 'zero-hit':
+            assert decision.repairs == 0 and decision.target_failures == 1
+        elif actual in ('count-gap', 'runtime-gap'):
+            assert decision.required_gaps == 1
+
+
 def test_preflight_sample_is_committed_bounded_and_does_not_wait_for_normals(native_world, tmp_path):
     generation_path, run, writer, commit = native_world
     commit(0, b'!')

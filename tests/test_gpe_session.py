@@ -35,8 +35,9 @@ def worlds(tmp_path, monkeypatch):
     """Create independent action generations with controllable native replies."""
     stack = ExitStack()
     by_generation = {}
+    execute_system = Evaluator._execute_system
 
-    def execute(engine, case, candidate):
+    def execute(engine, case, candidate, *, capture=True):
         world = by_generation[engine.generation.generation_id]
         spec = world.specs[case.identity]
         world.executions.append((spec['id'], candidate.descriptor))
@@ -90,7 +91,8 @@ def worlds(tmp_path, monkeypatch):
         generation = Generation(manifest['generation_id'], artifact, plan, destination, binding, manifest)
         pool = stack.enter_context(EvidencePool(root / 'pool', generation, create=True))
         world = SimpleNamespace(root=root, inputs=inputs, pool=pool, generation=generation,
-                                specs={}, executions=[], native=lambda spec, candidate: {})
+                                specs={}, executions=[], native=lambda spec, candidate: {},
+                                execute_system=execute_system)
         by_generation[generation.generation_id] = world
 
         def admit(value=1, *, target=False, representative=False):
@@ -176,6 +178,44 @@ def test_qasan_normal_firing_is_rejected_by_fixed_qualification(worlds):
     assert control.outcome == 'normal' and control.fired
     assert report.qualification['stop_guard'] and not report.qualification['accepted']
     assert report.qualification['normal_activations'] == 1 and session.incumbent is None
+
+
+def test_fixed_qasan_trial_uses_decisions_but_manual_proposal_keeps_full_capture(worlds, monkeypatch):
+    guard = statement('rax == 1')
+    offer(monkeypatch, guard)
+    world = worlds(qasan=True)
+    target = world.admit(1, target=True, representative=True)
+    normal = world.admit(2)
+    world.pool.set_metadata('concrete_target_fault', 0x1234)
+    monkeypatch.setattr(Evaluator, '_execute_system', world.execute_system)
+    captures = []
+
+    def probe(staged, work, timeout, memory_mb, *, selection, capture, deadline):
+        value = json.loads(staged.read_text())['value']
+        assert value == 1  # The fully authenticated neutral control stays reusable.
+        captures.append(capture is not None)
+        if capture is not None:
+            frame = Frame(world.generation.plan, id=selection.id, branch=1, regs=(value,) + (0,) * 15)
+            capture.write(encode_capture(world.generation.binding, [frame]))
+        return (SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=1),
+                f'[patch] [id {selection.id}] [br 1] [v 0]\n'.encode(), None)
+
+    monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args: SimpleNamespace(probe=probe))
+    session = world.session()
+    selected, report, _ = fixed_trials([session], 'synthetic')
+    assert selected is session and report.qualification['accepted']
+    assert [(row.id, row.outcome, row.hits, row.fired) for row in report.rows] == [
+        (target, 'normal', 1, True), (normal, 'normal', 1, False)]
+    assert captures == [False]
+    manual = session.evaluate(guard)
+    assert manual.qualification['accepted'] and captures == [False, True]
+    raw = session.evaluator.report(report.evaluation_id)
+    reference = raw['cases'][0]['recording_ref']
+    capture = session.evaluator._cache.db.execute('SELECT capture FROM recordings WHERE fingerprint=?',
+                                                (reference['fingerprint'],)).fetchone()[0]
+    assert capture is None
+    # Reusable neutral controls are still authenticated, not decision-only data.
+    assert world.pool.load_recording(session.cases[1].entry.evidence_id).capture is not None
 
 
 def test_fixed_normal_activation_stops_same_guard_at_compatible_destination(worlds, monkeypatch):

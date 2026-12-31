@@ -213,7 +213,10 @@ class Session:
             self._admit_evaluation()
             if not getattr(self, '_reserved', False):
                 self.archive.set_state('pending', {'epoch_id': self.epoch_id, 'candidate': candidate.to_dict()})
-        raw = self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute)
+        capture = (origin != 'fixed' or 'qasan_system' not in self.generation.manifest
+                   or candidate.descriptor == NEUTRAL)
+        raw = (self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute) if capture else
+               self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute, capture=False))
         report = self.assess(candidate, raw)
         self.archive.record(report)
         self._withdraw_veto(candidate)

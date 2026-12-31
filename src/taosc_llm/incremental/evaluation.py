@@ -15,7 +15,7 @@ import sqlite3
 import time
 
 from binradar.general_patch import compile_patch
-from binradar.gpe_evaluation import Evaluation, Evaluator, Selection, SEMANTICS
+from binradar.gpe_evaluation import Evaluation, Evaluator, NEUTRAL, Selection, SEMANTICS
 from binradar.gpe_generation import _output_lock
 
 from ..warm import bind_epoch
@@ -201,6 +201,7 @@ class _Progress:
     gaps: dict = field(default_factory=dict)
     checkpointed: bool = False
     steps: int = 0
+    capture: bool = True
 
 
 class EpochEvaluator:
@@ -234,10 +235,12 @@ class EpochEvaluator:
         self.assessment_id = None
         self.retain_assessment = False
 
-    def _assessment_binding(self, epoch_id, candidate):
+    def _assessment_binding(self, epoch_id, candidate, capture=True):
         epoch = self.pool.epoch(epoch_id)
-        return _json([VERSION, self.pool.context, epoch_id, epoch.scope_digest,
-                      _selection(candidate)])
+        binding = [VERSION, self.pool.context, epoch_id, epoch.scope_digest, _selection(candidate)]
+        if not capture:
+            binding.append('decision-only')
+        return _json(binding)
 
     def continuing(self, epoch_id, candidate):
         progress = self._progress
@@ -245,11 +248,12 @@ class EpochEvaluator:
                 and progress.epoch_id == epoch_id and progress.candidate == candidate
                 and progress.candidate.statement == candidate.statement)
 
-    def _restore_progress(self, epoch_id, candidate, entries):
-        progress = _Progress(epoch_id, candidate, [None] * len(entries), assessment_id=self.assessment_id)
+    def _restore_progress(self, epoch_id, candidate, entries, capture=True):
+        progress = _Progress(epoch_id, candidate, [None] * len(entries),
+                             assessment_id=self.assessment_id, capture=capture)
         if self.assessment_id is None:
             return progress
-        binding = self._assessment_binding(epoch_id, candidate)
+        binding = self._assessment_binding(epoch_id, candidate, capture)
         saved = self._cache.db.execute('SELECT binding FROM assessments WHERE id=?',
                                       (self.assessment_id,)).fetchone()
         if saved is not None and saved[0] != binding:
@@ -285,7 +289,8 @@ class EpochEvaluator:
             entry = entries[index]
             result = stored.get(index)
             if result is None:
-                result = self._cache.execution(self._case_key(entry.case, candidate), self.pool.context, entry)
+                result = self._cache.execution(self._case_key(entry.case, candidate, capture),
+                                               self.pool.context, entry)
             if result is None:
                 if entry.case.kind != 'FUNCTION':
                     raise ValueError('interrupted assessment is missing a case result')
@@ -297,7 +302,8 @@ class EpochEvaluator:
         if self.assessment_id is None:
             return
         self._cache.db.execute('INSERT OR IGNORE INTO assessments VALUES (?,?)',
-            (self.assessment_id, self._assessment_binding(progress.epoch_id, progress.candidate)))
+            (self.assessment_id, self._assessment_binding(progress.epoch_id, progress.candidate,
+                                                        progress.capture)))
         self._cache.db.execute('INSERT OR REPLACE INTO assessment_cursors VALUES (?,?)',
                                (self.assessment_id, progress.position))
         # Only temporary gaps need a second representation. Successful outcomes
@@ -338,13 +344,24 @@ class EpochEvaluator:
     def close(self):
         self._cache.close()
 
-    def _case_key(self, case, candidate):
-        return _digest([VERSION, SEMANTICS, self.pool.context, case.identity,
-                        case.oracle.identity, candidate.descriptor.hex(), candidate.iteration])
+    @staticmethod
+    def _capture_case(case, candidate, capture):
+        return (capture or case.kind != 'SYSTEM' or case.oracle.kind != 'qasan-normal'
+                or candidate.descriptor == NEUTRAL)
 
-    def _report_key(self, epoch, candidate, execute, witness):
-        return _digest([VERSION, self.pool.context, epoch.epoch_id, epoch.scope_digest,
-                        candidate.descriptor.hex(), candidate.iteration, bool(execute), witness])
+    def _case_key(self, case, candidate, capture=True):
+        key = [VERSION, SEMANTICS, self.pool.context, case.identity,
+               case.oracle.identity, candidate.descriptor.hex(), candidate.iteration]
+        if not self._capture_case(case, candidate, capture):
+            key.append('decision-only')
+        return _digest(key)
+
+    def _report_key(self, epoch, candidate, execute, witness, capture=True):
+        key = [VERSION, self.pool.context, epoch.epoch_id, epoch.scope_digest,
+               candidate.descriptor.hex(), candidate.iteration, bool(execute), witness]
+        if not capture:
+            key.append('decision-only')
+        return _digest(key)
 
     @staticmethod
     def _report_entry(entry):
@@ -365,7 +382,8 @@ class EpochEvaluator:
             self._entries, self._scope, self._epoch_id = entries, scope, epoch.epoch_id
         return self._entries
 
-    def evaluate(self, epoch_id: str, proposal: str | Selection, *, execute=True, cold=False) -> dict:
+    def evaluate(self, epoch_id: str, proposal: str | Selection, *, execute=True, cold=False,
+                 capture=True) -> dict:
         epoch = self.pool.epoch(epoch_id)
         engine = Evaluator(self.pool.generation, cache_bytes=0) if cold else self._evaluator
         candidate = engine.selection(proposal) if isinstance(proposal, str) else proposal
@@ -374,7 +392,7 @@ class EpochEvaluator:
                 and compile_patch(candidate.statement, self.pool.generation.plan) != candidate.descriptor):
             raise ValueError('candidate statement/descriptor mismatch')
         witness = self._cache.trap(self.pool.context, candidate.descriptor)
-        key = self._report_key(epoch, candidate, execute, witness)
+        key = self._report_key(epoch, candidate, execute, witness, capture)
         self.last_stats = {'case_cache_hits': 0, 'case_evaluations': 0,
                            'executed_cases': 0, 'offline_reuses': 0, 'report_cache_hit': False}
         resumable = execute and not cold and self.check_admission is not None
@@ -388,20 +406,21 @@ class EpochEvaluator:
                 return saved
         entries = self._bind_entries(epoch)
         self._known_trap = witness is not None
-        progress = self._progress if resumable and self.continuing(epoch_id, candidate) else None
+        progress = (self._progress if resumable and self.continuing(epoch_id, candidate)
+                    and self._progress.capture == capture else None)
         if resumable:
             self._progress = None
         with self._cache.db:
             if progress is None:
-                progress = (self._restore_progress(epoch_id, candidate, entries) if resumable else
-                            _Progress(epoch_id, candidate, [None] * len(entries)))
+                progress = (self._restore_progress(epoch_id, candidate, entries, capture) if resumable else
+                            _Progress(epoch_id, candidate, [None] * len(entries), capture=capture))
             try:
                 self._evaluate_entries(entries, progress, engine, execute, cold, resumable)
                 self.pool.assert_valid()
                 if (resumable and self.retain_assessment
                         and (progress.gaps or (progress.checkpointed and progress.steps))):
                     self._checkpoint_progress(progress, entries)
-                report = self._report(epoch, candidate, execute, entries, progress.results)
+                report = self._report(epoch, candidate, execute, entries, progress.results, capture)
             except BaseException:
                 if resumable:
                     # The case whose call raised has not advanced either cursor.
@@ -421,7 +440,7 @@ class EpochEvaluator:
             if self.check_admission is not None:
                 self.check_admission()
             entry = entries[index]
-            case_key = self._case_key(entry.case, candidate)
+            case_key = self._case_key(entry.case, candidate, progress.capture)
             cached = None if cold else self._cache.execution(case_key, self.pool.context, entry)
             function = False
             if cached is not None:
@@ -435,7 +454,9 @@ class EpochEvaluator:
                     if entry.case.kind == 'FUNCTION':
                         function = True
                     else:
-                        result = engine.evaluate(entry.case, candidate)
+                        result = (engine.evaluate(entry.case, candidate)
+                                  if self._capture_case(entry.case, candidate, progress.capture) else
+                                  engine.evaluate(entry.case, candidate, capture=False))
                 if not function:
                     results[index] = self._save_case(entry, case_key, candidate, result,
                                                     neutral.fingerprint if neutral is not None else None)
@@ -471,7 +492,7 @@ class EpochEvaluator:
                 if resumable:
                     self._completed_case(progress, index, entries)
 
-    def _report(self, epoch, candidate, execute, entries, results):
+    def _report(self, epoch, candidate, execute, entries, results, capture=True):
         # A trap discovered in any epoch of this generation remains a veto.
         witness = self._cache.trap(self.pool.context, candidate.descriptor)
         rows = [self._row(entry, result) for entry, result in zip(entries, results)]
@@ -506,7 +527,7 @@ class EpochEvaluator:
         report['report_id'] = _digest(report)
         # Store partial reports, but don't let transient gaps prevent a later
         # delta retry on this same scope. Complete reports include exclusions.
-        key = self._report_key(epoch, candidate, execute, witness)
+        key = self._report_key(epoch, candidate, execute, witness, capture)
         self._cache.save_report(key, report, reusable=bool(rows) and not counts['unavailable'])
         return report
 

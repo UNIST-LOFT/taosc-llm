@@ -80,6 +80,123 @@ def executions(monkeypatch):
     return calls
 
 
+@pytest.fixture
+def qasan_cases(pool, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from binradar.gpe_evaluation import NEUTRAL
+
+    pool.generation.manifest['qasan_system'] = {'source': str(tmp_path)}
+    calls = []
+    failures = {}
+
+    def admit_case(index):
+        path = tmp_path / f'qasan-input-{index}'
+        path.write_text(str(index))
+        case = pool.evaluator.system_case(path, oracle=Oracle('qasan-normal', None, 'qasan-main-v2'))
+        identity = f'system:{index}'
+        pool.admit_cases([{'case_id': identity, 'case': case,
+                          'original': {'classification': 'target_crash', 'fault': 0x1234},
+                          'order': index, 'representative': index == 0}])
+        pool.begin(identity)
+        neutral = pool.evaluator.selection(statement('false'), id=0)
+        frame = Frame(pool.generation.plan, regs=(1,) + (0,) * 15)
+        record = pool.evaluator.recording(case, neutral,
+            capture=encode_capture(pool.generation.binding, [frame]),
+            branch_log=BranchLog(neutral, (0,), True), completed=True,
+            outcome=Outcome('qasan-crash', 0x1234))
+        pool.finish(identity, state='usable', reason=None,
+            neutral={'alignment': 'exact-qasan-fault', 'branch_count': 1,
+                     'outcome': {'kind': 'qasan-crash', 'value': 0x1234}}, recording=record)
+        return identity
+
+    def probe(staged, work, timeout, memory_mb, *, selection, capture, deadline):
+        assert selection.descriptor != NEUTRAL
+        index = int(staged.read_text())
+        calls.append((index, capture is not None))
+        gap = failures.get(index)
+        branch = 2 if gap == 'trap' else 1
+        if capture is not None:
+            frame = Frame(pool.generation.plan, id=selection.id, branch=branch,
+                          regs=((0 if gap == 'trap' else 1),) + (0,) * 15)
+            capture.write(encode_capture(pool.generation.binding, [frame]))
+        return (None if gap else SimpleNamespace(exit_info='ok', concrete_fault_addr=None, patch_hit_cnt=1),
+                f'[patch] [id {selection.id}] [br {branch}] [v 0]\n'.encode(), 'timeout' if gap else None)
+
+    monkeypatch.setattr('binradar.gpe_qasan.GpeQasan', lambda *args: SimpleNamespace(probe=probe))
+    return SimpleNamespace(admit=admit_case, calls=calls, failures=failures)
+
+
+def test_fixed_decision_cache_cannot_supply_full_capture_or_cross_descriptors(pool, tmp_path, qasan_cases):
+    qasan_cases.admit(0)
+    epoch = pool.seal()
+    cache = tmp_path / 'cache'
+    with EpochEvaluator(pool, cache) as evaluator:
+        fixed = evaluator.evaluate(epoch.epoch_id, statement('rax == 1'), capture=False)
+        assert fixed['status'] == 'pass' and qasan_cases.calls == [(0, False)]
+        assert evaluator.activity(fixed['cases'][0]) == {'hits': 1, 'fired': True, 'trapped': False}
+        assert evaluator.evaluate(epoch.epoch_id, statement('rax == 1'), capture=False) == fixed
+        assert evaluator.last_stats['report_cache_hit']
+    with EpochEvaluator(pool, cache) as evaluator:
+        full = evaluator.evaluate(epoch.epoch_id, statement('rax == 1'))
+        assert full['status'] == 'pass' and qasan_cases.calls == [(0, False), (0, True)]
+        assert not evaluator.last_stats['case_cache_hits'] and not evaluator.last_stats['report_cache_hit']
+        assert full['cases'][0]['recording_fingerprint'] != fixed['cases'][0]['recording_fingerprint']
+        offline = evaluator.evaluate(epoch.epoch_id, statement('rax != 0'), execute=False)
+        assert offline['summary']['unavailable'] == 1
+        evaluator.evaluate(epoch.epoch_id, statement('rax != 0'), capture=False)
+        assert qasan_cases.calls == [(0, False), (0, True), (0, False)]
+        qasan_cases.admit(1)
+        expanded = pool.seal()
+        evaluator.evaluate(expanded.epoch_id, statement('rax == 1'), capture=False)
+        assert evaluator.last_stats['case_cache_hits'] == 1 and qasan_cases.calls[-1] == (1, False)
+        evaluator.evaluate(expanded.epoch_id, statement('rax == 1'))
+        assert evaluator.last_stats['case_cache_hits'] == 1 and qasan_cases.calls[-1] == (1, True)
+
+
+def test_decision_only_trap_veto_survives_full_capture_report_cache(pool, tmp_path, qasan_cases):
+    qasan_cases.admit(0)
+    first = pool.seal()
+    guard = statement('1 / rax == 1')
+    cache = tmp_path / 'cache'
+    with EpochEvaluator(pool, cache) as evaluator:
+        assert evaluator.evaluate(first.epoch_id, guard)['status'] == 'pass'
+        qasan_cases.admit(1)
+        qasan_cases.failures[1] = 'trap'
+        expanded = pool.seal()
+        trapped = evaluator.evaluate(expanded.epoch_id, guard, capture=False)
+        assert trapped['status'] == 'rejected'
+        assert trapped['candidate_admission']['trap_witness']['case_id'] == 'system:1'
+    with EpochEvaluator(pool, cache) as evaluator:
+        old = evaluator.evaluate(first.epoch_id, guard)
+        assert old['status'] == 'rejected' and old['summary']['pass'] == 1
+        assert old['candidate_admission']['trap_witness']['case_id'] == 'system:1'
+
+
+def test_decision_assessment_resume_pins_capture_policy(pool, tmp_path, qasan_cases):
+    for index in range(2):
+        qasan_cases.admit(index)
+    epoch = pool.seal()
+    cache = tmp_path / 'cache'
+
+    def boundary():
+        if qasan_cases.calls:
+            raise EvaluationStopped('one completed fixed case')
+
+    with EpochEvaluator(pool, cache) as evaluator:
+        evaluator.assessment_id = 'fixed-admission'
+        evaluator.check_admission = boundary
+        with pytest.raises(EvaluationStopped, match='completed fixed case'):
+            evaluator.evaluate(epoch.epoch_id, statement('true'), capture=False)
+    assert qasan_cases.calls == [(0, False)]
+    with EpochEvaluator(pool, cache) as evaluator:
+        evaluator.assessment_id = 'fixed-admission'
+        evaluator.check_admission = lambda: None
+        with pytest.raises(ValueError, match='assessment identity mismatch'):
+            evaluator.evaluate(epoch.epoch_id, statement('true'))
+        resumed = evaluator.evaluate(epoch.epoch_id, statement('true'), capture=False)
+        assert resumed['summary']['pass'] == 2 and qasan_cases.calls == [(0, False), (1, False)]
+
+
 def test_100_to_300_only_evaluates_delta_and_matches_cold(pool, tmp_path, executions):
     for index in range(100):
         admit(pool, tmp_path, index)

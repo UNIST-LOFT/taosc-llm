@@ -426,8 +426,8 @@ class Preparation:
         if weakness == 'CWE-805':
             inputs.update(heap='plt', projection=True)
         elif weakness == 'CWE-416':
-            # Lifetime independently selects the PLT allocator; heap would also
-            # request unrelated spatial bounds for every supported access.
+            # Preserve standalone-capable PLT tracking by default. A supplied
+            # generation can explicitly select the engine-owned QASAN source.
             inputs['lifetime'] = True
         elif weakness == 'CWE-823':
             inputs['permissions'] = True
@@ -435,7 +435,7 @@ class Preparation:
 
     def generation_argv(self, destination=None, *, observation_plan=None, stack_size=0,
                         registers_only=False, heap=None, projection=False, lifetime=False,
-                        permissions=False, quarantine_bytes=None) -> list[str]:
+                        lifetime_source=None, permissions=False, quarantine_bytes=None) -> list[str]:
         plan = self.plan if observation_plan is None else Path(observation_plan).resolve()
         if not plan.is_file():
             raise ValueError('generation requires the completed frozen observation plan')
@@ -443,7 +443,8 @@ class Preparation:
                        '--concrete-run', self.concrete, '--output', self.generation,
                        '--observation-plan', plan, '--stack-size', stack_size)
         for key, value in (('destination', hex(destination) if destination is not None else None),
-                           ('heap', heap), ('quarantine-bytes', quarantine_bytes)):
+                           ('heap', heap), ('lifetime-source', lifetime_source),
+                           ('quarantine-bytes', quarantine_bytes)):
             if value is not None:
                 argv += ['--' + key, str(value)]
         for key, value in (('registers-only', registers_only), ('projection', projection),
@@ -475,6 +476,8 @@ class Preparation:
         environment = dict(os.environ)
         # A private cwd must not hide either editable source checkout.
         import binradar
+        from binradar import paths
+        environment['BINRADAR_QASAN_QEMU'] = paths.QASAN_QEMU_BIN
         roots = [str(Path(binradar.__file__).resolve().parent.parent),
                  str(Path(__file__).resolve().parents[2])]
         if environment.get('PYTHONPATH'):

@@ -485,7 +485,10 @@ class Experiment:
                  if name == "synthesis" else None)
         operation = f"ready+{name}" if self.ready_job is not None else name
         self.progress(phase or f"{self.args.mode}:{operation}")
-        job = self.supervisor.start(command, cwd=cwd, stdout=stdout, stderr=stderr, name=name)
+        from binradar import paths
+        environment = dict(os.environ, BINRADAR_QASAN_QEMU=paths.QASAN_QEMU_BIN)
+        job = self.supervisor.start(command, cwd=cwd, env=environment,
+                                    stdout=stdout, stderr=stderr, name=name)
         stage["pid"] = job.pid
         self.persist()
         return job

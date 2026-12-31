@@ -367,17 +367,21 @@ class Coordinator:
             engine._bound(case, record)
             log = record.branch_log
             if record.actual == selection and log is not None and log.selection == selection:
-                # Actual independent activity remains evidence before an outcome
-                # gap. A complete nonfire additionally authenticates the capture
-                # and entire ordered descriptor/vector, never just its count.
+                # Prefix activity survives gaps. A decision-only result carries
+                # an exact-selector QASAN outcome, never a reusable scalar vector.
                 fired, trapped = 1 in log.branches, 2 in log.branches
                 if log.complete and record.completed:
-                    try:
-                        engine._authenticate(record, retain=False)
-                    except ValueError:
-                        pass
-                    else:
+                    if (record.capture is None and case.oracle.kind == 'qasan-normal'
+                            and result.source == 'executed' and result.verdict in ('pass', 'fail')
+                            and record.gap is None):
                         hits = len(log.branches)
+                    else:
+                        try:
+                            engine._authenticate(record, retain=False)
+                        except ValueError:
+                            pass
+                        else:
+                            hits = len(log.branches)
             elif (result.verdict in ('pass', 'fail') and record.actual.descriptor == NEUTRAL
                     and log is not None and log.complete):
                 # Evaluator proved equality with the entire neutral vector.
@@ -432,7 +436,9 @@ class Coordinator:
                 if not aligned:
                     observations.append(Observation(row['scope'], None, None))
                     continue
-                result = engine.evaluate(case, selection, evidence=record)
+                result = (engine.evaluate(case, selection, evidence=record, capture=False)
+                          if oracle.kind == 'qasan-normal' and selection.descriptor != NEUTRAL else
+                          engine.evaluate(case, selection, evidence=record))
                 if result.verdict == 'rejected' and result.reason == 'authenticated-semantic-trap':
                     # Preserve the generation-wide veto even when a later full
                     # search uses another pool or the host stops mid-preflight.

@@ -134,6 +134,8 @@ def _resolved_generation_plan(preparation, weakness=None):
     names = {field.name for field in fields(gpe.Inputs)}
     inputs = gpe.Inputs(**{name: value for name, value in vars(arguments).items()
                           if name in names and value is not None})
+    if inputs.lifetime:
+        assert inputs.lifetime_source == 'plt'
     # A declared, ordinary memory divisor supplies both scalar and memory
     # capabilities without decoding or executing any subject binary.
     site = Site(b'\x48\xf7\x39', (Operand('mem', 8),), 1, None, (), 'idiv', (8,), (1,))
@@ -257,6 +259,7 @@ def test_generation_inputs_resume_uses_frozen_metadata_not_live_init(source, tmp
 @pytest.mark.parametrize('options', [
     {'stack_size': 32, 'heap': 'ring', 'projection': True, 'permissions': True},
     {'heap': 'plt', 'lifetime': True, 'quarantine_bytes': 64},
+    {'lifetime': True, 'lifetime_source': 'qasan'},
     {'registers_only': True},
 ])
 def test_generation_argv_keeps_explicit_providers(source, tmp_path, options):
@@ -304,6 +307,35 @@ def test_explicit_plan_and_prebuilt_resident_do_not_require_owned_concrete(sourc
     assert resident[resident.index('--source') + 1] == str(source)
     assert resident[resident.index('--output') + 1] == str(prebuilt.resident)
     assert not prebuilt.workdir.exists() and not prebuilt.concrete.exists()
+
+
+@pytest.mark.parametrize('stage', ['concrete', 'planner', 'generation', 'resident', 'search'])
+def test_scratch_workers_keep_selected_qasan_peer(source, tmp_path, monkeypatch, stage):
+    from binradar import paths
+
+    selected = tmp_path / 'selected/afl-qemu-trace'
+    selected.parent.mkdir()
+    selected.write_bytes(b'engine identity only')
+    library = selected.with_name('libqasan.so')
+    library.write_bytes(b'runtime identity only')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('BINRADAR_QASAN_QEMU', 'selected/afl-qemu-trace')
+    # Model paths imported at host startup; the raw inherited override stays
+    # relative so every fresh Python worker must receive the frozen selection.
+    monkeypatch.setattr(paths, 'QASAN_QEMU_BIN', str(selected))
+    preparation = Preparation(source, tmp_path / 'subject')
+    command = [sys.executable, '-c',
+               'import json,os;from binradar import paths;'
+               'print(json.dumps([paths.QASAN_QEMU_BIN,str(paths.qasan_library()),'
+               'str(paths.qasan_library_dir()),os.environ["BINRADAR_QASAN_QEMU"]]))']
+    process = preparation.start(stage, command)
+    try:
+        assert process._supervisor.wait(process._job, timeout=3) == 0
+    finally:
+        if process.poll() is None:
+            process.stop(time.monotonic() + 3, cooperative=False)
+    assert json.loads(process.log.read_text()) == [str(selected), str(library),
+                                                  str(library.parent), str(selected)]
 
 
 def test_real_processes_have_separate_cwd_logs_and_process_groups(source, tmp_path, monkeypatch):
