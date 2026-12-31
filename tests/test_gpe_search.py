@@ -124,6 +124,29 @@ def test_signed_observations_and_decoded_operand_width_are_not_raw_registers():
         compile_patch(candidate, plan)
 
 
+@pytest.mark.parametrize('width', [1, 2, 4, 8])
+def test_observation_leaf_widths_preserve_unsigned_type_and_signed_mask(width):
+    plan = Plan(observation_count=2, signed_observations=2)
+    sign = 1 << (width * 8 - 1)
+    target = frame(plan, observations=(sign, _U64))
+    normal = frame(plan, observations=(sign - 1, 1))
+    output = list(proposals(plan, [('target', target), ('normal', normal)],
+                            observation_widths=(width, width), max_atoms=256, beam_width=2))
+    negative = statement(f'sext(obs[0],{width * 8}) < 0')
+    assert negative in output and statement('obs[1] < 0') in output
+    assert predict(plan, negative, [target, normal]) == Prediction(1, 0, 2)
+    assert predict(plan, statement('obs[0] < 0'), [target, normal]) == Prediction(0, 0, 2)
+    assert predict(plan, statement('obs[1] < 0'), [target, normal]) == Prediction(1, 0, 2)
+    assert not any('sext(obs[1]' in guard or 'stack(' in guard for guard in output)
+
+
+@pytest.mark.parametrize('count,widths', [(2, (4,)), (1, (4, 2)), (0, (4,))])
+def test_widths_must_account_for_exactly_the_frozen_observations(count, widths):
+    plan = Plan(observation_count=count)
+    with pytest.raises(ValueError, match='observation_widths'):
+        next(proposals(plan, [('target', frame(plan))], observation_widths=widths))
+
+
 def test_capability_absence_does_not_disable_scalar_search_or_invent_inputs():
     plan = Plan()
     output = list(proposals(plan, [("target", frame(plan))], max_atoms=48, beam_width=2))
@@ -204,12 +227,14 @@ def test_search_finds_disjunction_without_rewriting_error_edge_polarity():
     assert "||" in output[0]
 
 
-def test_search_keeps_trapping_atom_for_safe_ordered_refinement():
+@pytest.mark.parametrize('observation_widths', [(), (4,)])
+def test_search_keeps_trapping_atom_for_safe_ordered_refinement(observation_widths):
     plan = Plan(observation_count=1)
     samples = [("target", frame(plan, observations=(0,))),
                ("normal", frame(plan, observation_status=(1,))),
                ("normal", frame(plan, observations=(7,)))]
-    output = list(proposals(plan, samples, max_atoms=96, beam_width=4))
+    output = list(proposals(plan, samples, observation_widths=observation_widths,
+                            max_atoms=96, beam_width=4))
     assert predict(plan, output[0], (hit for _, hit in samples)) == Prediction(1, 0, 3)
     assert statement("obs[0] == 0") in output  # raw atom traps on the middle hit
     assert "&&" in output[0]

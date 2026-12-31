@@ -15,10 +15,11 @@ from taosc_llm.gpe_model import ModelOperationCancelled, ModelOperationDeadline,
 
 
 class Session:
-    def __init__(self, plan=None, cases=None, frames=None):
+    def __init__(self, plan=None, cases=None, frames=None, observation_slots=()):
         self.epoch_id = 'a' * 64
         self.scope_revision = 0
-        self.generation = Generation('b' * 64, Path('/private/artifact'), plan or Plan(), 0)
+        self.generation = Generation('b' * 64, Path('/private/artifact'), plan or Plan(), 0,
+                                     observation_slots=observation_slots)
         self.cases = tuple(cases or (SimpleNamespace(id='system:target', domain='system', scope='target', gap=None),
                                     SimpleNamespace(id='function:normal', domain='function', scope='normal', gap=None)))
         self.incumbent = None
@@ -417,6 +418,49 @@ def test_neutral_state_detail_bounds_preserve_projection_zeros_and_exact_bits():
     assert both['error']['code'] == 'invalid_arguments'
 
 
+def test_stack_observation_recipes_are_context_only_without_raw_stack_authority():
+    slots = (
+        {'id': 0, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+         'offsets': [4092], 'width': 4, 'signed': False},
+        {'id': 1, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+         'offsets': [65], 'width': 1, 'signed': True},
+        {'id': 2, 'kind': 'deref_chain', 'root': {'kind': 'stack', 'offset': 64},
+         'offsets': [0], 'width': 8, 'signed': False},
+        {'id': 3, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rdi'},
+         'offsets': [4092], 'width': 4, 'signed': False},
+    )
+    plan = Plan(observation_count=4, signed_observations=2, projection=True)
+    session = Session(plan, observation_slots=slots)
+    hit = Frame(plan, observations=(1 << 31, (1 << 64) - 1, 0, 0),
+                observation_status=(0, 0, 2, 0), stack=b'', projection=((0, 0),) * 256)
+    session.states = {case.id: (hit,) for case in session.cases}
+    tools = ToolSession(session)
+    context = json.loads(tools.initial_prompt())
+    assert context['frozen_plan']['stack_size'] == 0
+    assert context['observation_slots'] == list(slots)
+    assert call(tools, 'get_gpe_context')['context']['observation_slots'] == list(slots)
+    page = call(tools, 'get_gpe_case', case_id='system:target')
+    state = page['states'][0]
+    assert state['observations'] == [
+        {'value': '2147483648', 'status': 0}, {'value': '-1', 'status': 0},
+        {'value': '0', 'status': 2}, {'value': '0', 'status': 0}]
+    assert 'observation_slots' not in state and 'stack_hex' not in state
+    for args in ({}, {'stack_offset': 0}, {'stack_offset': 65}, {'stack_offset': 4092}):
+        denied = call(tools, 'get_gpe_case', case_id='system:target', state_id=state['state_id'], **args)
+        assert denied['error']['code'] == 'not_available' and 'stack_hex' not in denied
+    clamps = call(tools, 'get_gpe_case', case_id='system:target', state_id=state['state_id'], clamp_index=0)
+    assert clamps['ok'] and clamps['clamps'][0] == {'index': 0, 'begin': '0', 'end': '0'}
+    foreign = call(tools, 'get_gpe_case', case_id='function:normal', state_id=state['state_id'], stack_offset=0)
+    assert foreign['error']['code'] == 'out_of_scope'
+    assert call(tools, 'evaluate_gpe', statement='if (false && stack(4092,4) == 0) goto error_handling;')['error']['code'] == 'invalid_statement'
+    assert session.calls == []
+    guard = 'if (valid(obs[0]) && sext(obs[0],32) < 0 && obs[1] < 0) goto error_handling;'
+    result = call(tools, 'evaluate_gpe', statement=guard)
+    assert result['ok'] and tools.validate_final(final(tools, guard, [result['result_id']])) == guard
+    session.scope_revision += 1
+    assert call(tools, 'get_gpe_case', case_id='system:target', state_id=state['state_id'])['error']['code'] == 'stale_context'
+
+
 def test_frozen_plan_preserves_high_signedness_bits_and_immediates_as_strings():
     mask = (1 << 63) | 1
     immediate = (1 << 64) - 1
@@ -428,6 +472,7 @@ def test_frozen_plan_preserves_high_signedness_bits_and_immediates_as_strings():
     tools = ToolSession(session)
     for context in (json.loads(tools.initial_prompt()), call(tools, 'get_gpe_context')['context']):
         frozen = context['frozen_plan']
+        assert context['observation_slots'] == []
         assert frozen['signed_observations'] == str(mask)
         assert frozen['operands'][0]['value'] == str(immediate)
         assert (int(frozen['signed_observations']) & 1) == 1

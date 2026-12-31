@@ -659,6 +659,7 @@ class Session:
                         self._admit_evaluation()
                         if self._proposal_frontier is None:
                             self._proposal_frontier = iter(proposals(self.generation.plan, self.samples(),
+                                observation_widths=tuple(slot['width'] for slot in self.generation.observation_slots),
                                 max_atoms=max_atoms, beam_width=beam_width, deadline=lambda: self._deadline))
                         if self._next_proposal is None:
                             try:

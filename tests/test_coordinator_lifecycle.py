@@ -53,7 +53,6 @@ def automatic_destinations(worlds, tmp_path, monkeypatch, *, normals=False, maxi
     coordinator.preparation = Preparation(source, coordinator.root)
     coordinator.preparation.workdir.mkdir(parents=True)
     (coordinator.preparation.workdir / 'destinations').write_text('0\n1\n2\n')
-    (coordinator.preparation.workdir / 'stack-size').write_text('0\n')
     plan = tmp_path / 'frozen-plan.json'
     plan.write_text('{}')
     coordinator.observation_plan = plan
@@ -68,6 +67,9 @@ def automatic_destinations(worlds, tmp_path, monkeypatch, *, normals=False, maxi
     def stage(name, argv, timeout):
         if name == 'setup':
             return True
+        assert '--generate-gpe' in argv
+        assert '--stack-size' not in argv
+        assert not (coordinator.preparation.workdir / 'stack-size').exists()
         destination = int(argv[argv.index('--destination') + 1], 16) if '--destination' in argv else 0
         path = Path(argv[argv.index('--output') + 1])
         builds.append((destination, path))

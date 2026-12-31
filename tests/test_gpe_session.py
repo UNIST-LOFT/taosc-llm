@@ -44,7 +44,8 @@ def worlds(tmp_path, monkeypatch):
         options = world.native(spec, candidate)
         frame = Frame(engine.generation.plan, id=candidate.id,
                       iteration=candidate.iteration,
-                      regs=(options.get('value', spec['value']),) + (0,) * 15)
+                      regs=(options.get('value', spec['value']),) + (0,) * 15,
+                      observations=spec['observations'], observation_status=spec['observation_status'])
         branch = evaluate_program(decode_program(candidate.descriptor, engine.generation.plan), frame)
         frame = replace(frame, branch=branch)
         recording = engine.recording(case, candidate,
@@ -57,7 +58,7 @@ def worlds(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Evaluator, '_execute_system', execute)
 
-    def create(*, destination=0, environment=0, qasan=False):
+    def create(*, destination=0, environment=0, qasan=False, plan=None, observation_slots=()):
         root = tmp_path / f'world-{len(by_generation)}'
         directory = root / 'generation'
         directory.mkdir(parents=True)
@@ -65,7 +66,7 @@ def worlds(tmp_path, monkeypatch):
         inputs.mkdir()
         artifact = directory / 'benign.brgpatched'
         artifact.write_bytes(f'inert action identity {destination}'.encode())
-        plan = Plan()
+        plan = plan or Plan()
         observation = {'plan_sha256': '0' * 64}
         providers = {'allocator': None, 'quarantine_bytes': 0}
         binding = _capture_binding(plan, 0x1000, destination, observation, providers, 'e' * 64)
@@ -88,14 +89,15 @@ def worlds(tmp_path, monkeypatch):
             manifest['qasan_system'] = {'source': str(root), 'engine': 'a' * 64, 'runtime': 'b' * 64}
         manifest['generation_id'] = _digest(manifest)
         (directory / 'generation.json').write_text(json.dumps(manifest))
-        generation = Generation(manifest['generation_id'], artifact, plan, destination, binding, manifest)
+        generation = Generation(manifest['generation_id'], artifact, plan, destination, binding, manifest,
+                                observation_slots=observation_slots)
         pool = stack.enter_context(EvidencePool(root / 'pool', generation, create=True))
         world = SimpleNamespace(root=root, inputs=inputs, pool=pool, generation=generation,
                                 specs={}, executions=[], native=lambda spec, candidate: {},
                                 execute_system=execute_system)
         by_generation[generation.generation_id] = world
 
-        def admit(value=1, *, target=False, representative=False):
+        def admit(value=1, *, target=False, representative=False, observations=None, observation_status=None):
             number = len(world.specs) + 1
             path = inputs / f'input-{number}'
             # Distinct contents keep repeated scalar observations distinct cases.
@@ -103,14 +105,17 @@ def worlds(tmp_path, monkeypatch):
             oracle = Oracle('qasan-normal', None, 'qasan-main-v2') if qasan else Oracle('normal', 128)
             case = pool.evaluator.system_case(path, oracle=oracle)
             case_id = f'system:{number}'
+            values = (0,) * plan.observation_count if observations is None else observations
+            statuses = (0,) * plan.observation_count if observation_status is None else observation_status
             world.specs[case.identity] = {'id': case_id, 'value': value, 'target': target,
-                                         'path': path}
+                                         'path': path, 'observations': values, 'observation_status': statuses}
             pool.admit_cases([{'case_id': case_id, 'case': case,
                 'original': {'classification': 'target_crash' if target else 'normal'},
                 'order': number, 'representative': representative}])
             pool.begin(case_id)
             neutral = pool.evaluator.selection(statement('false'), id=0)
-            frame = Frame(plan, regs=(value,) + (0,) * 15)
+            frame = Frame(plan, regs=(value,) + (0,) * 15,
+                          observations=values, observation_status=statuses)
             if qasan:
                 outcome = Outcome('qasan-crash', 0x1234) if target else Outcome('qasan-normal')
             else:
@@ -376,6 +381,33 @@ def test_guard_stop_does_not_conflate_other_guard_or_environment(worlds, monkeyp
         assert [trial['status'] for trial in trials] == ['evaluated', 'evaluated']
         assert report.descriptor == compile_patch(guard, b.generation.plan)
     assert len(later.executions) == 1
+
+
+def test_no_llm_uses_frozen_stack_observations_with_zero_raw_extent(worlds):
+    plan = Plan(observation_count=1)
+    slots = ({'id': 0, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+              'offsets': [4092], 'width': 4, 'signed': False},)
+    world = worlds(plan=plan, observation_slots=slots)
+    world.admit(target=True, representative=True, observations=(1 << 31,))
+    world.admit(target=True, observations=((1 << 31) + 31,))
+    world.admit(observations=((1 << 31) - 1,))
+    world.admit(observations=((1 << 31) - 2,))
+    world.admit(observations=(0,), observation_status=(2,))
+    session = world.session()
+
+    result = session.search(mode='no-llm', fixed_first=False, timeout=10,
+                            max_evaluations=4, max_atoms=256, beam_width=4)
+
+    assert result['status'] == 'evaluated' and result['candidate']['verified'] is False
+    validate_publication(session, result['candidate'])
+    selected = session.incumbent
+    assert selected.qualification['accepted'] and not selected.rejected
+    assert 'obs[0]' in selected.statement and 'stack(' not in selected.statement
+    program = decode_program(selected.descriptor, plan)
+    for case in session.cases:
+        hits = session.frames(case.id)
+        assert all(hit.stack == b'' for hit in hits)
+        assert [evaluate_program(program, hit) for hit in hits] == [int(case.scope == 'target')]
 
 
 def test_all_fixed_failures_still_allow_real_no_llm_refinement_and_publication(worlds):

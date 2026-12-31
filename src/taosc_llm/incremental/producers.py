@@ -364,7 +364,7 @@ class Preparation:
             with tempfile.TemporaryDirectory(prefix='.prepare-', dir=self.output) as temporary:
                 private = Path(temporary) / 'workdir'
                 private.mkdir(mode=0o700)
-                for name in ('args', 'poc', 'weakness', 'stack-size', 'patch-format', 'patch-location',
+                for name in ('args', 'poc', 'weakness', 'patch-format', 'patch-location',
                              'destinations', 'generate-concrete.env', f'{binary}.orig'):
                     path = self.source / name
                     if path.is_file():
@@ -424,14 +424,9 @@ class Preparation:
             argv += ['--subject-timeout', str(_positive(subject_timeout, 'subject timeout'))]
         return argv
 
-    def stack_argv(self, timeout) -> list[str]:
-        return _python('binradar.taosc_adapter', '--measure-stack', self.workdir,
-                       '--timeout', _positive(timeout, 'stack measurement timeout'))
-
     def generation_inputs(self, weakness: str | None = None) -> dict:
-        """Resolve providers and the explicitly prepared stack byte extent."""
-        from binradar.taosc_adapter import read_stack_size
-        inputs = {'stack_size': read_stack_size(self.workdir / 'stack-size')}
+        """Resolve the providers for the frozen subject weakness."""
+        inputs = {}
         if weakness is None:
             path = self.workdir / 'weakness'
             weakness = path.read_text().strip() if path.exists() else None
@@ -449,7 +444,7 @@ class Preparation:
             inputs['permissions'] = True
         return inputs
 
-    def generation_argv(self, destination=None, *, observation_plan=None, stack_size=0,
+    def generation_argv(self, destination=None, *, observation_plan=None,
                         registers_only=False, heap=None, projection=False, lifetime=False,
                         lifetime_source=None, permissions=False, quarantine_bytes=None) -> list[str]:
         plan = self.plan if observation_plan is None else Path(observation_plan).resolve()
@@ -457,7 +452,7 @@ class Preparation:
             raise ValueError('generation requires the completed frozen observation plan')
         argv = _python('binradar.binradar_setup', '--generate-gpe', '-w', self.workdir,
                        '--concrete-run', self.concrete, '--output', self.generation,
-                       '--observation-plan', plan, '--stack-size', stack_size)
+                       '--observation-plan', plan)
         if self.execution_policy is not None:
             argv += ['--execution-policy', str(self.output / 'execution-policy.json')]
         for key, value in (('destination', hex(destination) if destination is not None else None),

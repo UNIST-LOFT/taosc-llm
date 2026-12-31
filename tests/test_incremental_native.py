@@ -17,7 +17,8 @@ from taosc_llm.incremental.store import EvidencePool
 from taosc_llm.incremental.warm import import_functions
 
 
-def test_real_retained_function_evidence_import_and_divergent_replay(tmp_path, monkeypatch):
+@pytest.mark.parametrize('stack_slot', [False, True])
+def test_real_retained_function_evidence_import_and_divergent_replay(tmp_path, monkeypatch, stack_slot):
     if not shutil.which('cc') or not shutil.which('nm') or not os.access(paths.TRACER_BIN, os.X_OK):
         pytest.skip('host C tools and matching native tracer required')
     try:
@@ -33,7 +34,9 @@ def test_real_retained_function_evidence_import_and_divergent_replay(tmp_path, m
     program.write_text('''volatile unsigned long observed_value;
 __attribute__((noinline)) void encounter(void) {
     unsigned long value = observed_value;
-    __asm__ volatile(".globl patch_site\\npatch_site: add $0x1234, %%rax" : "+a"(value));
+    __asm__ volatile("sub $160, %%rsp\\nmovw $-2, 131(%%rsp)\\n"
+                     ".globl patch_site\\npatch_site: add $0x1234, %%rax\\nadd $160, %%rsp"
+                     : "+a"(value) : : "memory", "cc");
     __builtin_trap(); /* controlled SIGILL oracle, not a vulnerability */
 }
 int main(void) { encounter(); return 0; }
@@ -59,8 +62,15 @@ int main(void) { encounter(); return 0; }
     (run / 'original-identity.json').write_text(json.dumps(identity))
     (run / 'minimizer.sbsv').write_bytes(concrete.HEADER)
     with _writer(run, identity):
-        generation = build_generation(source, run, tmp_path / 'generation',
-                                      inputs=Inputs(registers_only=True))
+        plan_path = None
+        if stack_slot:
+            plan_path = tmp_path / 'stack-plan.json'
+            plan_path.write_text(json.dumps({'schema_version': 1, 'analysis_status': 'ok',
+                'artifact_orig_sha256': identity['original_sha256'], 'patch_location': identity['patch_location'],
+                'slots': [{'id': 0, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+                           'offsets': [131], 'width': 2, 'signed': True}]}))
+        generation = build_generation(source, run, tmp_path / 'generation', observation_plan=plan_path,
+                                      inputs=Inputs(registers_only=not stack_slot))
         output = tmp_path / 'resident'
         with resident(generation, source, run, output, timeout=20, child_timeout=2,
                       attempts=8, entrypoint=addresses['encounter']) as active:
@@ -86,11 +96,18 @@ int main(void) { encounter(); return 0; }
                             assert record.actual.id == 0
                             assert record.actual.iteration == entry.case.mutation_id
                             assert record.branch_log.complete and record.branch_log.branches
+                            if stack_slot:
+                                from binradar.gpe_capture import read_capture
+                                capture = read_capture(record.capture, generation.binding, 0, entry.case.mutation_id)
+                                hit, = capture.records
+                                assert capture.complete and hit.stack == b'' and hit.observation_status == (0,)
+                                assert hit.observations == ((1 << 64) - 2,)
                         epoch = pool.seal()
                         with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
                             neutral = evaluator.evaluate(epoch.epoch_id, 'if (false) goto error_handling;', execute=False)
                             assert neutral['summary']['fail'] == len(entries)
-                            executed = evaluator.evaluate(epoch.epoch_id, 'if (true) goto error_handling;')
+                            condition = 'obs[0] == -2' if stack_slot else 'true'
+                            executed = evaluator.evaluate(epoch.epoch_id, f'if ({condition}) goto error_handling;')
                             assert executed['summary']['pass'] == len(entries)
                             assert executed['summary']['unavailable'] == 0
                             assert executed['verified'] is False

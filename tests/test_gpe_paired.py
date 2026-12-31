@@ -136,7 +136,37 @@ def paired_fixture(tmp_path_factory):
     return {"source": source, "concrete_run": run, "gen_dir": gen_dir, "generation": generation}
 
 
-def test_paired_gpe_shares_sealed_epoch_with_manual_arm_while_provider_slot_is_held(paired_fixture, tmp_path):
+@pytest.mark.parametrize('shared', [False, True])
+def test_paired_gpe_shares_sealed_epoch_with_manual_arm_while_provider_slot_is_held(
+        paired_fixture, tmp_path, monkeypatch, shared):
+    from types import SimpleNamespace
+    from taosc_llm.incremental.producers import Preparation
+    from test_incremental_policy import _shared_preparation
+
+    monkeypatch.setenv('TAOSC_GUARD', str(tmp_path / 'absent-helper'))
+    inputs = {'generation': paired_fixture['gen_dir'], 'concrete_run': paired_fixture['concrete_run']}
+    builds = []
+    if shared:
+        prepared = _shared_preparation(SimpleNamespace(root=tmp_path,
+            run=paired_fixture['concrete_run'], generation=paired_fixture['generation']))
+        value = prepared.load()
+        destination = paired_fixture['generation'].destination
+        (prepared.path('workdir', value) / 'destinations').write_text(f'{hex(destination)}\n')
+        value['actions'] = [destination]
+        prepared.manifest.write_text(json.dumps(value))
+        inputs = {'preparation': prepared.manifest}
+        start = Preparation.start
+        def build(preparation, name, argv):
+            if name != 'build':
+                return start(preparation, name, argv)
+            assert '--generate-gpe' in argv
+            assert '--stack-size' not in argv
+            assert not (preparation.workdir / 'stack-size').exists()
+            assert argv[argv.index('--observation-plan') + 1] == str(prepared.path('plan', value))
+            builds.append(preparation.generation)
+            shutil.copytree(paired_fixture['gen_dir'], preparation.generation)
+            return SimpleNamespace(poll=lambda: 0)
+        monkeypatch.setattr(Preparation, 'start', build)
     slot_dir = tmp_path / "slots"
     slot_dir.mkdir()
     progress = tmp_path / "progress.json"
@@ -148,8 +178,7 @@ def test_paired_gpe_shares_sealed_epoch_with_manual_arm_while_provider_slot_is_h
     try:
         record = run_paired(
             out,
-            generation=paired_fixture["gen_dir"],
-            concrete_run=paired_fixture["concrete_run"],
+            **inputs,
             system_only=True,
             limits=Limits(end=120, collect=30, search=90, drain=10, cleanup=10, max_evaluations=32),
             policy=EpochPolicy(first_cases=1, first_wait=1, drained_wait=1),
@@ -169,6 +198,8 @@ def test_paired_gpe_shares_sealed_epoch_with_manual_arm_while_provider_slot_is_h
     assert record["verification"] == "not_run"
     assert record["binradar_verification"] == "not_run"
     assert record["matched"] is True
+    assert len(builds) == int(shared)
+    assert not (paired_fixture['source'] / 'stack-size').exists()
     allocation = record["budget"]["allocation"]
     assert allocation["post_reconcile_reserve"] == 55
     assert allocation["first_arm_factor"] == 0.5

@@ -90,11 +90,14 @@ class _Candidate:
     nodes: int = 1
 
 
-def _scalars(plan: Plan) -> list[_Scalar]:
+def _scalars(plan: Plan, observation_widths: tuple[int, ...]) -> list[_Scalar]:
+    if observation_widths and len(observation_widths) != plan.observation_count:
+        raise ValueError('observation_widths must match the frozen observation count')
     # Decoded inputs and observations precede generic registers at small budgets.
     result = [_Scalar(f"op[{i}]", status=True, bits=operand.width * 8)
               for i, operand in enumerate(plan.operands)]
-    result.extend(_Scalar(f"obs[{i}]", bool(plan.signed_observations & (1 << i)), True)
+    result.extend(_Scalar(f"obs[{i}]", bool(plan.signed_observations & (1 << i)), True,
+                          observation_widths[i] * 8 if observation_widths else 64)
                   for i in range(plan.observation_count))
     # Bound stack source discovery even when the capture extent is a megabyte.
     result.extend(_Scalar(f"stack({offset},{width})", bits=width * 8)
@@ -214,8 +217,7 @@ def _projection_atoms(plan: Plan) -> Iterator[str]:
                    "rdx <= c.end - c.begin)")
 
 
-def _atoms(plan: Plan, frames: tuple[Frame, ...]) -> Iterator[str]:
-    scalars = _scalars(plan)
+def _atoms(plan: Plan, frames: tuple[Frame, ...], scalars: list[_Scalar]) -> Iterator[str]:
     streams = [_scalar_atoms(scalar, frames) for scalar in scalars]
     # Provider facts and relations get early turns without consuming every slot.
     rounds = zip_longest(*streams)
@@ -246,10 +248,14 @@ class ProposalPreparationTimeout(TimeoutError):
 
 
 def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
+              observation_widths: tuple[int, ...] = (),
               max_atoms: int = 1024, beam_width: int = 12,
               deadline: float | Callable[[], float | None] | None = None) -> Iterator[str]:
     """Yield full statements in deterministic predicted-quality order.
 
+    ``observation_widths`` supplies the frozen slots' byte widths in slot order;
+    an empty tuple leaves metadata-free observations at their 64-bit codec width.
+    Width hints affect explicit sign extension, never the plan's signed types.
     Retain at most 64 priority hits and ``max_atoms`` distinct leaf/quantifier
     descriptors. Ordered depth-three Boolean search uses a diverse beam, but
     keeps *all* atoms as possible components, including trap-prone ones. Nothing
@@ -273,6 +279,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         if host_sliced:
             raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
+    scalars = _scalars(plan, observation_widths)
     preparation_end = None if initial_deadline is None else now + (initial_deadline - now) / 2
     truncated = False
 
@@ -306,7 +313,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
             # Keep one completely predicted atom before another capture fetch
             # can consume the rest of the preparation interval.
             if seed_program is None:
-                seed_expression = next(_atoms(plan, (frame,)))
+                seed_expression = next(_atoms(plan, (frame,), scalars))
                 seed_descriptor = compile_patch(_statement(seed_expression), plan)
                 seed_program = decode_program(seed_descriptor, plan)
             if expired():
@@ -346,7 +353,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
                 candidate.nodes, len(candidate.descriptor), candidate.expression)
 
     descriptors: set[bytes] = {candidate.descriptor for candidate in atoms}
-    for expression in _atoms(plan, frames):
+    for expression in _atoms(plan, frames, scalars):
         if expired() or len(atoms) >= max_atoms:
             break
         if expression == seed_expression:

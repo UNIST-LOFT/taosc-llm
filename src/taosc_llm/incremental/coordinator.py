@@ -228,7 +228,7 @@ class Coordinator:
             pass
 
     def _identity(self):
-        identity = {'format': 'gpe-subject-v1',
+        identity = {'format': 'gpe-subject-v2',
                 'paths': {key: None if value is None else str(value) for key, value in (
                     ('source', self.source), ('generation', self.generation_path),
                     ('concrete_run', self.concrete_run), ('resident_run', self.resident_run),
@@ -305,9 +305,8 @@ class Coordinator:
             except ProcessOwnershipError:
                 if OwnedProcess.writer_active(record):
                     raise ProcessOwnershipError(f'{name}: active writer cannot be safely reattached')
-                if name in ('concrete', 'resident', 'stack'):
-                    # Retain producer gaps and reject uncommitted stack output;
-                    # a missing owner receipt cannot authorize a fresh writer.
+                if name in ('concrete', 'resident'):
+                    # A missing owner receipt cannot authorize a fresh writer.
                     self.lost_producers.add(name)
                 continue
             if name == 'search':
@@ -718,29 +717,6 @@ class Coordinator:
         self.journal.set('destination_trials', state)
         return True
 
-    def _prepare_stack(self):
-        from binradar.taosc_adapter import read_stack_size
-        path = self.preparation.workdir / 'stack-size'
-        settled = self.journal.get('stages', {}).get('stack') == 'complete' or self.completed_processes.get('stack') == 0
-        measured = self._owns('stack') or settled
-        if not settled and (not path.exists() or measured):
-            if 'stack' in self.lost_producers or self.completed_processes.get('stack', 0) != 0:
-                self.gaps['stack'] = 'incomplete-stack-preparation'
-                return False
-            remaining = min(self.case_timeout, self.journal.remaining('collect'))
-            if remaining <= 0:
-                self.gaps['stack'] = 'stage-deadline'
-                return False
-            if not self._stage('stack', self.preparation.stack_argv(remaining), remaining):
-                return False
-            measured = True
-        receipt = {'bytes': read_stack_size(path), 'source': 'measured' if measured else 'init'}
-        saved = self.journal.get('stack_preparation')
-        if saved is not None and saved != receipt:
-            raise ValueError('frozen stack preparation changed')
-        self.journal.set('stack_preparation', receipt)
-        return True
-
     def _prepare(self):
         saved_workdir = self.journal.get('workdir')
         if saved_workdir is not None:
@@ -748,11 +724,6 @@ class Coordinator:
         admission = self.journal.get('plan_admission')
         if self.shared_preparation is not None:
             shared = self.shared_preparation.load()
-            if 'stack_preparation' in shared:
-                stack = self.journal.get('stack_preparation')
-                if stack is not None and stack != shared['stack_preparation']:
-                    raise ValueError('frozen shared stack preparation changed')
-                self.journal.set('stack_preparation', shared['stack_preparation'])
             shared_admission = shared.get('admission')
             if admission is not None and shared_admission is not None and admission != shared_admission:
                 raise ValueError('frozen shared plan admission changed')
@@ -828,8 +799,6 @@ class Coordinator:
                 if receipt['k0_fallback']:
                     self.system_only = True
             plan = self._prepare_plan(plan)
-            if not self._prepare_stack():
-                return False
             remaining = self.journal.remaining('collect')
             if remaining <= 0:
                 self.gaps['build'] = 'stage-deadline'
@@ -856,11 +825,6 @@ class Coordinator:
             from binradar.patch_selection import _destinations
             self._prepare_actions(actions)
             self._prepare_actions(_destinations(self.preparation.workdir / 'destinations'))
-        stack = self.journal.get('stack_preparation')
-        if stack is not None:
-            from binradar.taosc_adapter import read_stack_size
-            if read_stack_size(self.preparation.workdir / 'stack-size') != stack['bytes']:
-                raise ValueError('frozen stack preparation changed')
         self.generation = load_generation(self.generation_path, self.concrete_run)
         from binradar.gpe_policy import execution_identity
         binding = self.generation.manifest.get('execution_policy')
@@ -1771,7 +1735,6 @@ class Coordinator:
                   'schedule': {'requested': asdict(self.limits), 'deadlines': self.journal.deadlines,
                                'hard_end': self.journal.get('hard_end', self.limits.end)},
                   'plan_admission': self.journal.get('plan_admission'),
-                  'stack_preparation': self.journal.get('stack_preparation'),
                   'preparation': None if self.shared_preparation is None else str(self.shared_preparation.manifest),
                   'warm': None if self.warm is None else self.warm.summary(),
                   'reconciliation_reserve': (action_result.get('reconciliation_reserve')

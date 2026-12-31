@@ -171,27 +171,62 @@ def test_live_preparation_authenticates_target_before_diagnostic_admission(world
         assert not output.exists()
 
 
-def test_shared_preparation_pins_stack_extent_without_remeasuring(world):
-    import hashlib
-    from taosc_llm.incremental.preparation import SharedPreparation
-    work = world.root / 'prepared-workdir'
-    work.mkdir()
-    (work / 'stack-size').write_text('8192\n')
-    plan = world.root / 'prepared-plan.json'
-    plan.write_text('{}')
-    manifest = world.root / 'preparation.json'
-    manifest.write_text(json.dumps({'format': 'gpe-shared-preparation-v1', 'status': 'closed',
-        'owner': {}, 'workdir': work.name, 'concrete_run': world.run.name,
-        'plan': plan.name, 'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
-        'run': world.generation.manifest['run'], 'stack_preparation': {'bytes': 8192, 'source': 'measured'}}))
-    prepared = SharedPreparation(manifest)
-    assert prepared.load()['stack_preparation']['bytes'] == 8192
-    (work / 'stack-size').write_text('4096\n')
-    with pytest.raises(ValueError, match='prepared stack extent changed'):
-        prepared.load()
-    (work / 'stack-size').unlink()
-    with pytest.raises(ValueError, match='stack-size'):
-        prepared.load()
+@pytest.mark.parametrize('contents', [None, '0\n', '8192\n', 'invalid\n', ''])
+def test_shared_generation_uses_plan_without_stack_helper(world, monkeypatch, contents):
+    import time
+    from taosc_llm.incremental import preparation as shared
+    prepared = _shared_preparation(world)
+    value = prepared.load()
+    path = prepared.path('workdir', value) / 'stack-size'
+    if contents is not None:
+        path.write_text(contents)
+    monkeypatch.setenv('TAOSC_GUARD', str(world.root / 'absent-helper'))
+    calls = []
+    def start(preparation, name, argv):
+        calls.append((name, argv))
+        assert '--generate-gpe' in argv and '--stack-size' not in argv
+        assert argv[argv.index('--observation-plan') + 1] == str(prepared.path('plan', value))
+        return SimpleNamespace(poll=lambda: 0)
+    monkeypatch.setattr(shared.Preparation, 'start', start)
+    monkeypatch.setattr(shared, 'load_generation', lambda path, run:
+        SimpleNamespace(generation_id='a' * 64, destination=0))
+    artifact = prepared.generation(0, deadline=time.monotonic() + 1)
+    assert prepared.generation(0, deadline=time.monotonic() + 1) == artifact
+    assert [name for name, _ in calls] == ['build']
+    assert prepared.load() == value
+    if contents is None:
+        assert not path.exists()
+    else:
+        assert path.read_text() == contents
+
+
+def test_previous_shared_preparation_is_rejected_before_build(world, monkeypatch):
+    from taosc_llm.incremental import preparation as shared
+    prepared = _shared_preparation(world)
+    value = prepared.load()
+    value['format'] = 'gpe-shared-preparation-v1'
+    prepared.manifest.write_text(json.dumps(value))
+    monkeypatch.setattr(shared.Preparation, 'start', lambda *args:
+        pytest.fail('incompatible preparation started work'))
+    with pytest.raises(ValueError, match='not admitted'):
+        prepared.generation(0, deadline=float('inf'))
+    assert not (prepared.root / 'generations').exists()
+
+
+def test_previous_subject_identity_is_rejected_before_preparation(tmp_path, monkeypatch):
+    from taosc_llm.incremental.producers import Preparation
+    source = tmp_path / 'init'
+    source.mkdir()
+    output = tmp_path / 'subject'
+    owner = Coordinator(output, source=source, system_only=True)
+    identity = {**owner._identity(), 'format': 'gpe-subject-v1'}
+    with Journal(output, identity):
+        pass
+    monkeypatch.setattr(Preparation, 'stage_source', lambda *args:
+        pytest.fail('incompatible subject started preparation'))
+    resumed = Coordinator(output, source=source, system_only=True)
+    with pytest.raises(ValueError, match='incompatible coordinator identity'):
+        resumed.run()
 
 
 def test_late_original_target_can_admit_but_never_overwrite_saved_plan(tmp_path):
@@ -307,17 +342,15 @@ def _shared_preparation(world, *, root=None, policy=None, status='closed'):
     root = root or world.root / 'shared'
     work = root / 'workdir'
     work.mkdir(parents=True)
-    (work / 'stack-size').write_text('8192\n')
     (work / 'destinations').write_text('0\n1\n')
     plan = root / 'plan.json'
     plan.write_text('{}')
-    value = {'format': 'gpe-shared-preparation-v1', 'status': status,
+    value = {'format': 'gpe-shared-preparation-v2', 'status': status,
         'owner': _identity(os.getpid()), 'workdir': 'workdir',
         'concrete_run': os.path.relpath(world.run, root), 'plan': plan.name,
         'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
         'run': world.generation.manifest['run'], 'actions': [0, 1],
         'execution_policy': policy or resolve_execution_policy(None, environ={}),
-        'stack_preparation': {'bytes': 8192, 'source': 'measured'},
         'admission': {'path': str(plan), 'k0_fallback': True, 'scope': 'SYSTEM'}}
     manifest = root / 'preparation.json'
     manifest.write_text(json.dumps(value))
@@ -491,6 +524,52 @@ def test_historical_journal_keeps_default_search_identity_and_rejects_nondefault
         Journal(output, changed._identity())
 
 
+@pytest.mark.parametrize('contents', [None, '0\n', '8192\n', 'invalid\n'])
+def test_shared_owner_publishes_after_plan_without_stack_stage(world, monkeypatch, contents):
+    from taosc_llm.incremental import preparation as shared
+    source = world.root / 'init-owner'
+    source.mkdir()
+    (source / 'input').mkdir()
+    (source / 'input' / 'seed').write_bytes(b'input')
+    (source / 'generate-concrete.env').write_text(
+        'BINARY=example\nPOC_DIR=input\nPOC_INPUT=input/seed\nTEST_CMD=@@\nPATCH_LOC=0x401000\n')
+    for name, value in (('example.orig', 'binary identity only'),
+                        ('patch-location', '0x401000\n'), ('destinations', '0\n1\n')):
+        (source / name).write_text(value)
+    if contents is not None:
+        (source / 'stack-size').write_text(contents)
+    monkeypatch.setenv('TAOSC_GUARD', str(world.root / 'absent-helper'))
+    world.commit(0)
+    world.writer.close('done')
+    coord = Coordinator(world.root / 'new-shared', source=source)
+    coord.owned_names.add('concrete')
+    coord.completed_processes['concrete'] = 0
+    monkeypatch.setattr(coord, '_restore_processes', lambda: None)
+    stages = []
+    def stage(name, argv, timeout):
+        stages.append(name)
+        assert name in ('setup', 'plan')
+        if name == 'setup':
+            coord.preparation.concrete.symlink_to(world.run, target_is_directory=True)
+        else:
+            identity = world.generation.manifest['run']['identity']
+            coord.preparation.plan.parent.mkdir(parents=True)
+            coord.preparation.plan.write_text(json.dumps({'schema_version': 1,
+                'artifact_orig_sha256': identity['original_sha256'],
+                'patch_location': identity['patch_location'],
+                'analysis_status': 'no_additional_separating_slot', 'slots': []}))
+        return True
+    monkeypatch.setattr(coord, '_stage', stage)
+    result = shared.run_preparation(coord)
+    assert result['status'] == 'prepared'
+    value = shared.SharedPreparation(result['preparation']).load()
+    assert value['format'] == 'gpe-shared-preparation-v2' and value['status'] == 'closed'
+    assert value['admission']['k0_fallback'] is False
+    assert 'stack_preparation' not in value
+    assert not (coord.preparation.workdir / 'stack-size').exists()
+    assert stages == ['setup', 'plan']
+
+
 @pytest.mark.parametrize('closure', ['done', 'failed', 'cancelled', 'incomplete', 'bounded', 'timeout', 'cleanup'])
 def test_shared_owner_records_actual_producer_and_cleanup_closure(world, monkeypatch, closure):
     from taosc_llm.incremental import preparation as shared
@@ -562,8 +641,6 @@ def test_resumed_generation_restores_k0_scope_plan_stack_and_workdir(world, monk
         owner.preparation = Preparation(owner.source, owner.root,
                                         execution_policy=owner.execution_policy)
         journal.set('plan_admission', value['admission'])
-        if shared:
-            journal.set('stack_preparation', value['stack_preparation'])
         journal.set('generation_path', str(world.generation.artifact.parent))
     resumed = Coordinator(output, **options)
     with Journal(output, resumed._identity()) as journal:
@@ -581,10 +658,10 @@ def test_resumed_generation_restores_k0_scope_plan_stack_and_workdir(world, monk
         if shared:
             assert resumed.preparation.workdir == prepared.path('workdir', value)
             assert resumed.preparation.concrete == world.run
-            assert journal.get('stack_preparation') == value['stack_preparation']
-            (resumed.preparation.workdir / 'stack-size').write_text('4096\n')
-            with pytest.raises(ValueError, match='stack extent changed'):
-                resumed._prepare()
+            (resumed.preparation.workdir / 'stack-size').write_text('invalid\n')
+            assert resumed._prepare()
+            (resumed.preparation.workdir / 'stack-size').unlink()
+            assert resumed._prepare()
 
 
 @pytest.mark.parametrize('status', ['prepared', 'partial', 'infrastructure_error'])
@@ -732,18 +809,6 @@ def test_shared_owner_loss_is_refreshed_during_consumer_run(world, monkeypatch, 
     assert owner.gaps['preparation'] == 'shared-preparation-partial'
     assert owner.gaps['preparation:concrete'] == 'producer-failed'
     assert owner.gaps['preparation-cleanup:owner'] == 'bounded cleanup incomplete'
-
-
-def test_shared_stack_lookup_is_bounded_without_hashing(world, monkeypatch):
-    from binradar import taosc_adapter
-    prepared = _shared_preparation(world)
-    monkeypatch.setattr(taosc_adapter, '_record', lambda *args, **kwargs:
-        pytest.fail('consumer stack lookup must not hash stage inputs'))
-    assert prepared.load()['stack_preparation']['bytes'] == 8192
-    path = prepared.path('workdir', prepared.load()) / 'stack-size'
-    path.write_bytes(b'9' * 1000)
-    with pytest.raises(ValueError, match='stack-size'):
-        prepared.load()
 
 
 def test_empty_unbound_pool_binds_nondefault_policy_before_warming(world):

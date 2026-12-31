@@ -55,6 +55,13 @@ Atoms: true false decimal 0xHEX negative-integer READ(=1) WRITE(=2), and GPR nam
 rax rbx rcx rdx rsi rdi rsp rbp r8 r9 r10 r11 r12 r13 r14 r15 (all u64).
 Scalars: op[i], obs[i], stack(byte_offset,byte_width); widths 1,2,4,8 only.
 obs[i] is i64 exactly when bit i of frozen_plan.signed_observations is set; otherwise u64.
+observation_slots describes the admitted recipes once: widths are bytes and offsets are
+relative to their declared roots. A single dereference from reg rsp reads that stack
+scalar; a stack root first loads a pointer. Recipes grant no other reads or slots.
+For an unsigned narrow obs[i], use sext(obs[i],8*width) for signed interpretation
+(with the computed literal bit count). An empty recipe inventory supplies no width hint.
+Raw stack detail exists only when frozen_plan.stack_size is nonzero; obs[] remains
+available independently. Never replace an unavailable observation with stack() or zero.
 That bitmask and frozen_plan.operands[].value are exact decimal strings, not JSON numbers.
 All displayed 64-bit state values are exact decimal strings too. Preserve every bit;
 never round through JavaScript Number. Other scalars are u64.
@@ -104,8 +111,9 @@ def tool_definitions():
          {'domain': choice(('system', 'function')), 'scope': choice(('target', 'normal', 'other-crash')),
           'cursor': cursor}, ()),
         ('get_gpe_case', 'Authenticated neutral evidence only: at most three hits. Use an issued state_id for '
-         'at most 256 stack bytes or 16 exact indexed projection slots, including zeros. These are not '
-         'post-divergence candidate states. State detail requires the same case_id.',
+         'at most 256 stack bytes (only with a nonzero frozen raw extent) or 16 exact indexed projection '
+         'slots, including zeros. These are not post-divergence candidate states. '
+         'State detail requires the same case_id.',
          {'case_id': identifier, 'cursor': cursor, 'state_id': identifier,
           'stack_offset': integer(1048575), 'clamp_index': integer(255)}, ('case_id',)),
         ('evaluate_gpe', 'Compile and evaluate the complete statement offline only. No target execution or '
@@ -237,6 +245,9 @@ class ToolSession:
                            'error_action': ({'kind': 'exit', 'status': 128} if self.generation.destination == 0
                                             else {'kind': 'recovery_edge'}),
                            'frozen_plan': asdict(self.generation.plan),
+                           'observation_slots': [{key: slot[key] for key in
+                               ('id', 'kind', 'root', 'offsets', 'width', 'signed', 'rva', 'meta_op')
+                               if key in slot} for slot in self.generation.observation_slots],
                            'case_counts': counts, 'grammar': _GRAMMAR, 'incumbent': None}
         # Derived compiler internals are not model inputs.
         self.projection['frozen_plan'].pop('_range_refs', None)
@@ -398,6 +409,8 @@ class ToolSession:
                 return {'case_id': case_id, 'state_id': state_id,
                         'clamps': [{'index': start + i, 'begin': str(a), 'end': str(b)} for i, (a, b) in enumerate(pairs)],
                         'next_clamp_index': start + len(pairs) if start + len(pairs) < len(frame.projection) else None}
+            if not self.generation.plan.stack_size:
+                raise ToolError('not_available', 'raw stack is not offered by the frozen plan; use obs[]')
             start = args.get('stack_offset', 0)
             if start > len(frame.stack):
                 raise ToolError('invalid_arguments', 'offset exceeds frozen stack extent')

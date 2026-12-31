@@ -153,7 +153,7 @@ class SharedPreparation:
 
     def _state(self):
         value = json.loads(self.manifest.read_bytes())
-        if value.get('format') != 'gpe-shared-preparation-v1' or value.get('status') not in ('ready', 'closed', 'partial'):
+        if value.get('format') != 'gpe-shared-preparation-v2' or value.get('status') not in ('ready', 'closed', 'partial'):
             raise ValueError('shared preparation is not admitted')
         if not isinstance(value.get('owner'), dict):
             raise ProcessOwnershipError('shared preparation has unknown owner; refusing another writer')
@@ -171,10 +171,6 @@ class SharedPreparation:
             from binradar.patch_selection import _destinations
             if _destinations(self.path('workdir', value) / 'destinations') != value['actions']:
                 raise ValueError('prepared action order changed')
-        if 'stack_preparation' in value:
-            from binradar.taosc_adapter import read_stack_size
-            if read_stack_size(self.path('workdir', value) / 'stack-size') != value['stack_preparation']['bytes']:
-                raise ValueError('prepared stack extent changed')
         from binradar.gpe_generation import _run_binding
         binding, _ = _run_binding(self.path('concrete_run', value))
         if binding != value['run']:
@@ -347,19 +343,16 @@ def run_preparation(coord):
                 admission = admit_plan(coord.preparation, allow_k0=coord.allow_k0_fallback)
                 coord.journal.set('plan_admission', admission)
                 coord._prepare_plan(admission['path'])
-                if not coord._prepare_stack():
-                    raise ValueError(str(coord.gaps))
                 from binradar.gpe_generation import _run_binding
                 from binradar.patch_selection import _destinations
                 binding, boundary = _run_binding(coord.concrete_run)
                 plan = Path(admission['path'])
-                value = {'format': 'gpe-shared-preparation-v1', 'status': 'ready',
+                value = {'format': 'gpe-shared-preparation-v2', 'status': 'ready',
                     'owner': _identity(os.getpid()), 'source': str(coord.source),
                     'workdir': 'workdir', 'concrete_run': 'concrete',
                     'run': binding, 'boundary': boundary, 'plan': str(plan.relative_to(root)),
                     'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
                     'admission': admission, 'execution_policy': coord.execution_policy,
-                    'stack_preparation': coord.journal.get('stack_preparation'),
                     'actions': _destinations(coord.preparation.workdir / 'destinations'),
                     'schedule': {'requested': coord.limits.__dict__ if hasattr(coord.limits, '__dict__') else
                         {key: getattr(coord.limits, key) for key in coord.limits.__slots__},
