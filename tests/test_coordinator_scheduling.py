@@ -157,7 +157,7 @@ def test_borrowed_ready_at_or_after_cutoff_never_enters_epoch(world, resident, m
     client = warm.GPEReplayClient
     with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
         class LateClient(client):
-            def status(self):
+            def status(self, *, ready_only=False):
                 status = super().status()
                 clock.now = 8.1
                 return status
@@ -176,7 +176,7 @@ def test_pre_cutoff_ready_inventory_can_finish_import_without_repoll(world, resi
     client = warm.GPEReplayClient
     with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
         class ReadyClient(client):
-            def status(self):
+            def status(self, *, ready_only=False):
                 return {**super().status(), 'mutation_ids': list(resident.state['ids']),
                         'retained_mutations': len(resident.state['ids'])}
         monkeypatch.setattr(module, 'GPEReplayClient', ReadyClient)

@@ -217,7 +217,7 @@ def test_status_and_concrete_polling_are_throttled_without_blocking_warm_complet
         def __init__(self, *args, **kwargs):
             created.append(True)
             super().__init__(*args, **kwargs)
-        def status(self):
+        def status(self, *, ready_only=False):
             return {**super().status(), 'state': 'generating'}
     monkeypatch.setattr(module, 'GPEReplayClient', Generating)
     with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
@@ -247,7 +247,7 @@ def test_ready_import_does_not_sleep_between_pending_batches(world, resident, mo
     close_original(world.writer, world.run)
     client = warm.GPEReplayClient
     class Ready(client):
-        def status(self):
+        def status(self, *, ready_only=False):
             return {**super().status(), 'mutation_ids': list(ids), 'retained_mutations': len(ids)}
     monkeypatch.setattr(module, 'GPEReplayClient', Ready)
     class ExistingGeneration(Coordinator):

@@ -66,12 +66,14 @@ def validate_status(value: dict) -> dict:
     if not isinstance(value, dict):
         raise ReplayError("replay status is not an object")
     _reject_extra(value, {"state", "generation_stop", "remaining_plans",
-                          "retained_mutations", "mutation_ids"}, "replay status")
+                          "retained_mutations", "mutation_ids", "inventory_revision",
+                          "generation_attempt", "generation_retained_mutations",
+                          "replay_available"}, "replay status")
     if "mutation_ids" in value:
         ids = value["mutation_ids"]
-        if (not isinstance(ids, list)
-                or any(type(item) is not int or not 0 < item <= 0xffffffff for item in ids)
-                or len(set(ids)) != len(ids)):
+        if not isinstance(ids, list) or ("inventory_revision" not in value and (
+                any(type(item) is not int or not 0 < item <= 0xffffffff for item in ids)
+                or len(set(ids)) != len(ids))):
             raise ReplayError("replay status has invalid mutation_ids")
     if value.get("state") not in STATES:
         raise ReplayError(f"replay status has unknown state {value.get('state')!r}")
@@ -81,8 +83,34 @@ def validate_status(value: dict) -> dict:
     remaining = value.get("remaining_plans")
     if remaining is not None:
         _integer(remaining, positive=False, what="remaining_plans")
-    _integer(value.get("retained_mutations"), positive=False,
-             what="retained_mutations")
+    retained = _integer(value.get("retained_mutations"), positive=False,
+                        what="retained_mutations")
+    # Older frozen peers can report a count without an ID inventory.
+    if "inventory_revision" in value:
+        revision = _integer(value["inventory_revision"], positive=False, what="inventory_revision")
+        if (revision != retained or revision > 0xffffffff
+                or ("mutation_ids" in value and len(value["mutation_ids"]) != revision)
+                or (value["state"] == "ready" and "mutation_ids" not in value)):
+            raise ReplayError("replay status has inconsistent inventory_revision")
+    for field in ("generation_attempt", "generation_retained_mutations"):
+        if field in value and _integer(value[field], positive=False, what=field) > 0xffffffff:
+            raise ReplayError(f"replay status has invalid {field}")
+    generated = value.get("generation_retained_mutations", retained)
+    if (generated < retained or (value["state"] in ("ready", "evaluating") and generated != retained)
+            or ("generation_attempt" in value and generated > max(0, value["generation_attempt"] - 1))):
+        raise ReplayError("replay status has inconsistent generation counts")
+    if "inventory_revision" in value and "mutation_ids" in value:
+        previous = 1
+        attempt = value.get("generation_attempt", 0xffffffff)
+        for mutation in value["mutation_ids"]:
+            if type(mutation) is not int or not previous < mutation <= attempt:
+                raise ReplayError("replay status has inconsistent mutation_ids")
+            previous = mutation
+    if "replay_available" in value:
+        available = value["replay_available"]
+        if type(available) is not bool or (available and (
+                not retained or value["state"] not in ("generating", "ready", "evaluating"))):
+            raise ReplayError("replay status has invalid replay_available")
     return value
 
 
@@ -165,8 +193,12 @@ def _read_objects(socket_path: Path, payload: dict, *,
         connection.close()
 
 
-def status(socket_path, *, timeout: float = STATUS_TIMEOUT, operation_check=None) -> dict:
-    objects = _read_objects(Path(socket_path), {"op": "status"}, timeout=timeout,
+def status(socket_path, *, timeout: float = STATUS_TIMEOUT, operation_check=None,
+           ready_only: bool = False) -> dict:
+    request = {"op": "status"}
+    if ready_only:
+        request["ready_only"] = True
+    objects = _read_objects(Path(socket_path), request, timeout=timeout,
                             operation_check=operation_check)
     if len(objects) != 1:
         raise ReplayError("replay status must return exactly one object")
@@ -201,6 +233,7 @@ def wait_ready(socket_path, *, timeout: float, pid: int | None = None,
         raise ValueError("readiness timeout must be nonnegative")
     deadline = time.monotonic() + timeout if timeout else None
     last_error: Exception | None = None
+    ready_only = False
     while True:
         if pid is not None and not _process_alive(pid):
             raise ReplayError(f"replay server process {pid} exited before ready")
@@ -210,11 +243,15 @@ def wait_ready(socket_path, *, timeout: float, pid: int | None = None,
             raise TimeoutError(
                 f"replay server did not reach ready within {timeout:g}s{detail}")
         try:
-            value = status(socket_path, timeout=STATUS_TIMEOUT if remaining is None
-                           else min(STATUS_TIMEOUT, remaining))
+            budget = STATUS_TIMEOUT if remaining is None else min(STATUS_TIMEOUT, remaining)
+            value = (status(socket_path, timeout=budget, ready_only=True) if ready_only
+                     else status(socket_path, timeout=budget))
         except ReplayError as exc:
             last_error = exc
+            ready_only = False
         else:
+            # The original status-only protocol rejects unknown request fields.
+            ready_only = "inventory_revision" in value
             if value["state"] == "ready":
                 return value
             if value["state"] == "stopping":

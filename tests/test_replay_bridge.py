@@ -267,6 +267,36 @@ def test_legacy_retained_count_is_not_an_id_inventory(run_dir, dataset):
         server.close()
 
 
+def test_interleaved_progress_waits_for_closed_inventory(run_dir, dataset):
+    live = {"state": "generating", "generation_stop": None, "remaining_plans": 3,
+            "retained_mutations": 1, "inventory_revision": 1, "mutation_ids": [2],
+            "generation_attempt": 4, "generation_retained_mutations": 2, "replay_available": True}
+    compact = {k: v for k, v in live.items() if k != "mutation_ids"}
+    ready = {**live, "state": "ready", "generation_stop": "exhausted", "remaining_plans": 0,
+             "mutation_ids": [2, 4], "retained_mutations": 2, "inventory_revision": 2}
+    server = serve(run_dir, [[live], [live], [compact], [ready]], scripted_status=True)
+    try:
+        with pytest.raises(replay.ReplayError, match="not ready"):
+            replay.validate_dataset(dataset, server.path)
+        assert replay.wait_ready(server.path, timeout=2, interval=0) == ready
+        assert server.requests[-2:] == [{"op": "status", "ready_only": True}] * 2
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize('update', [
+    {'inventory_revision': True}, {'inventory_revision': 2}, {'mutation_ids': [2, 3]},
+    {'mutation_ids': [1]}, {'mutation_ids': [4]}, {'mutation_ids': [2.0]},
+    {'generation_attempt': 1}, {'generation_retained_mutations': 0},
+    {'generation_retained_mutations': 2}, {'replay_available': 1}, {'unexpected': True},
+])
+def test_bridge_rejects_inconsistent_interleaved_status(update):
+    with pytest.raises(replay.ReplayError):
+        replay.validate_status({'state': 'ready', 'generation_stop': 'exhausted', 'remaining_plans': 0,
+            'generation_attempt': 3, 'generation_retained_mutations': 1, 'replay_available': True,
+            'retained_mutations': 1, 'inventory_revision': 1, 'mutation_ids': [2], **update})
+
+
 def test_generating_state_is_not_replayable(run_dir):
     dataset = make_dataset(run_dir.parent / "dataset", binradar_run=run_dir)
     server = serve(run_dir, [], status_value={

@@ -338,6 +338,8 @@ try:
         while not warm.exists() or not warm.stat().st_size:
             time.sleep(.01)
     server._mutation_ids = [2]
+    server._generation_attempt = 2
+    server._generation_retained = 1
     server.update_generation(state='ready', retained_mutations=1)
     assert server.shutdown_requested.wait(10)
 finally:
@@ -1279,6 +1281,8 @@ server = ReplayServer(sys.argv[1], sys.argv[2])
 try:
     server.start()
     server._mutation_ids = json.loads(sys.argv[3])
+    server._generation_attempt = max(server._mutation_ids, default=1)
+    server._generation_retained = len(server._mutation_ids)
     server.update_generation(state="ready", retained_mutations=len(server._mutation_ids))
     if not server.shutdown_requested.wait(20):
         raise SystemExit(1)

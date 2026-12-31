@@ -438,7 +438,7 @@ class Coordinator:
                     if self.resident_client is None:
                         self.resident_client = GPEReplayClient(endpoint, self.generation, timeout=timeout)
                     self.resident_client.timeout = timeout
-                    status = self.resident_client.status()
+                    status = self.resident_client.status(ready_only=True)
                     previous = self.journal.get('resident_identity')
                     if previous is not None and previous != status['resident_id']:
                         raise ValueError('resident snapshot changed on resume')
