@@ -179,6 +179,10 @@ def _record(session, report: Report, *, origins=None) -> tuple[dict, bytes, dict
         'report': report.to_dict(), 'summary': report.summary(),
         'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run',
     }
+    # Paired arms write to different search directories but consume one producer.
+    concrete_run = session.pool.metadata('concrete_run')
+    if concrete_run is not None:
+        record['concrete_run'] = concrete_run
     return record, manifest, selector
 
 

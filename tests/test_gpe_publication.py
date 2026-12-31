@@ -148,6 +148,26 @@ def test_exact_direct_activation_and_brgm_without_rebuild_or_copy(world, monkeyp
     assert world.executions == []
 
 
+def test_paired_publications_keep_one_explicit_concrete_producer(world):
+    concrete_run = world.root / 'shared-producer'
+    concrete_run.mkdir()
+    world.pool.set_metadata('concrete_run', str(concrete_run))
+    world.admit()
+    no_llm = world.session()
+    first = publish(no_llm, no_llm.evaluate(statement('rax == 0'), origin='no-llm'))
+    with Session(world.pool, epoch_id=no_llm.epoch_id,
+                 output=world.root / 'paired-llm/search',
+                 cache_dir=world.root / 'paired-llm/cache') as llm:
+        second = publish(llm, llm.evaluate(statement('rax == 0'), origin='llm'))
+        validate_publication(llm, second)
+        assert not (llm.output.parent / 'concrete').exists()
+        assert second['concrete_run'] == first['concrete_run'] == str(concrete_run)
+        assert second['generation_id'] == first['generation_id']
+        assert second['epoch_id'] == first['epoch_id']
+        assert second['verified'] is first['verified'] is False
+    validate_publication(no_llm, first)
+
+
 def test_canonical_statement_and_local_alias_keep_evaluated_program(world):
     world.admit()
     session = world.session()

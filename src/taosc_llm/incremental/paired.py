@@ -6,11 +6,14 @@ sealed final epoch, and live resident inventory with a private candidate cache.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from dataclasses import asdict, replace
+import json
 import math
 import os
 from pathlib import Path
 import resource
+import sqlite3
 import time
 
 from binradar.gpe_generation import _output_lock
@@ -19,7 +22,7 @@ from ..llm_slots import LlmSlots, default_slot_dir
 from .coordinator import Coordinator, EpochPolicy
 from .journal import Limits
 from .publication import _atomic, _json
-from .session import Session
+from .search_worker import CoordinatedSession as Session
 
 FORMAT = 'gpe-paired-result-v1'
 SCHEMA_VERSION = 1
@@ -101,136 +104,192 @@ def run_paired(
     no_llm_dir = out_dir / 'arms' / 'no-llm'
     llm_dir = out_dir / 'arms' / 'llm'
 
-    paired_state: dict = {
-        'llm_result': None,
-        'scope_digest': None,
-        'resident_id': None,
-        'execution_sha256': None,
-        'llm_slot_wait_seconds': 0.0,
+    state_path = out_dir / 'paired-state.json'
+    paired_configuration = {
+        'mode': llm_mode, 'statement': llm_statement, 'provider_env': provider,
+        'timeout': llm_timeout, 'slots': llm_slots,
+        'slot_dir': None if slot_dir is None else str(slot_dir),
+        'max_atoms': max_atoms, 'beam_width': beam_width, 'rounds': rounds,
+        'shortlist_size': shortlist_size,
     }
+    paired_state: dict = {}
 
-    def run_second_arm(coord: Coordinator, no_llm_raw: dict) -> None:
+    def save_state():
+        _atomic(state_path, _json(paired_state))
+
+    def arm_counters(entry):
+        """Read charged admissions even if execution never produced a report."""
+        archive = Path(entry['output']) / 'search' / 'archive.sqlite3'
+        if not archive.is_file():
+            return 0, 0.0, False
+        with closing(sqlite3.connect(f'{archive.as_uri()}?mode=ro', uri=True)) as db:
+            rows = dict(db.execute("SELECT key,value FROM metadata WHERE key IN "
+                                   "('search:coordinator_admissions','search:spent_seconds',"
+                                   "'search:coordinator_reservation')"))
+        return (json.loads(rows.get('search:coordinator_admissions', '0')),
+                json.loads(rows.get('search:spent_seconds', '0')),
+                json.loads(rows.get('search:coordinator_reservation', 'null')) is not None)
+
+    def run_second_arm(coord: Coordinator, no_llm_raw: dict) -> bool:
         final_epoch = coord.journal.get('final_epoch')
         if not final_epoch or coord.pool is None:
-            return
-        epoch = coord.pool.epoch(final_epoch)
-        paired_state['scope_digest'] = epoch.scope_digest
-        if coord.pinned_resident:
-            paired_state['resident_id'] = coord.pinned_resident.get('resident_id')
-            paired_state['execution_sha256'] = coord.pinned_resident.get('execution_sha256')
-        elif coord.resident_client is not None and coord.resident_client._inventory is not None:
-            inv = coord.resident_client._inventory
-            paired_state['resident_id'] = inv.resident_id
-            paired_state['execution_sha256'] = inv.execution_sha256
+            return False
+        relative = coord.output.relative_to(no_llm_dir)
+        subject = (no_llm_dir / Path(*relative.parts[:2])
+                   if relative.parts[:1] == ('runs',) else coord.root)
+        subject_id = str(subject)
+        if paired_state.get('subject') != subject_id:
+            paired_state.update(subject=subject_id, arms={})
+        generation_id = coord.generation.generation_id
+        key = generation_id + ':' + final_epoch
+        entries = paired_state['arms']
+        entry = entries.get(key)
+        if entry is None:
+            epoch = coord.pool.epoch(final_epoch)
+            arm_dir = llm_dir / 'runs' / subject.name / generation_id
+            resident = coord.pinned_resident or {}
+            if not resident and coord.resident_client is not None and coord.resident_client._inventory is not None:
+                inv = coord.resident_client._inventory
+                resident = {'resident_id': inv.resident_id, 'execution_sha256': inv.execution_sha256}
+            entry = {'output': str(arm_dir), 'generation_id': generation_id,
+                     'final_epoch': final_epoch, 'scope_digest': epoch.scope_digest,
+                     'resident_id': resident.get('resident_id'),
+                     'execution_sha256': resident.get('execution_sha256'),
+                     'max_evaluations': coord.limits.max_evaluations,
+                     'llm_slot_wait_seconds': 0.0, 'result': None}
+            entries[key] = entry
+            save_state()
+        if entry['result'] is not None:
+            return Coordinator._destination_succeeded(entry['result'])
+        arm_dir = Path(entry['output'])
+        other_spent = sum(arm_counters(other)[0] for other in entries.values() if other is not entry)
+        allowance = min(entry['max_evaluations'], max(0, limits.max_evaluations - other_spent))
+        # Both waiting and native/model work share the original subject clock.
+        deadline = coord.journal.deadline('end') - coord.limits.cleanup
 
-        # Acquire shared LLM slot ONLY around the second arm, never during
-        # concrete collection, warming, resident generation, or no-LLM.
+        def check_deadline():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('paired-subject-deadline')
+
         slot_stack = ExitStack()
-        arm_start = time.monotonic()
+        if 'started_elapsed' not in entry:
+            entry['started_elapsed'] = coord.journal.elapsed()
+            save_state()
+        error_type = None
+        search_res = {'status': 'partial', 'reason': 'paired-evaluation-budget-exhausted', 'candidate': None}
         try:
-            if llm_slots is not None:
-                _emit(progress, 'WAIT_LLM', epoch_id=final_epoch)
-                wait_begin = time.monotonic()
-                pool = LlmSlots(slot_dir or default_slot_dir(), llm_slots)
-                slot_stack.enter_context(pool.acquire(lambda: None))
-                paired_state['llm_slot_wait_seconds'] = max(0.0, time.monotonic() - wait_begin)
-            _emit(progress, 'LLM', epoch_id=final_epoch)
-            llm_dir.mkdir(parents=True, exist_ok=True)
-            arm_search_start = time.monotonic()
-            with Session(
-                coord.pool,
-                epoch_id=final_epoch,
-                output=llm_dir / 'search',
-                cache_dir=llm_dir / 'cache',
-                shortlist_size=shortlist_size,
-                overwrite=True,
-            ) as session:
-                search_res = session.search(
-                    mode=llm_mode,
-                    weakness=weakness,
-                    statement=llm_statement,
-                    max_evaluations=limits.max_evaluations,
-                    timeout=llm_timeout,
-                    max_atoms=max_atoms,
-                    beam_width=beam_width,
-                    rounds=rounds,
-                    provider_env=provider,
-                )
-            arm_elapsed = max(0.0, time.monotonic() - arm_search_start)
-            cand = search_res.get('candidate')
-            status = search_res.get('status', 'no_candidate')
-            reconciled = status in ('evaluated', 'no_candidate')
-            closure = coord.journal.get('closure', {})
-            excluded = bool(closure.get('exclusions'))
-            coverage = (
-                'partial'
-                if coord.gaps or excluded or status in ('partial', 'infrastructure_error')
-                or (cand is not None and cand.get('coverage') == 'partial')
-                else 'complete' if cand is not None else 'unavailable'
-            )
-            llm_record = {
-                'format': 'gpe-subject-result-v1',
-                'status': status,
-                'reason': search_res.get('reason'),
-                'candidate': cand,
-                'reconciled': reconciled,
-                'generation_id': coord.generation.generation_id,
-                'epoch_id': final_epoch,
-                'final_epoch': final_epoch,
-                'last_completed_epoch': final_epoch if reconciled else None,
-                'closure': closure,
-                'archive': {'evaluations': search_res.get('evaluations', 0)},
-                'budget': {
-                    'elapsed': arm_elapsed,
-                    'search_seconds': arm_elapsed,
-                    'reconcile_seconds': 0.0,
-                    'evaluations': search_res.get('evaluations', 0),
-                    'max_evaluations': limits.max_evaluations,
-                },
-                'cleanup_gaps': {},
-                'elapsed_seconds': arm_elapsed,
-                'coverage': coverage,
-                'verified': False,
-                'verification': 'not_run',
-                'binradar_verification': 'not_run',
-            }
+            charged, _, pending = arm_counters(entry)
+            if charged < allowance or pending and charged <= allowance:
+                check_deadline()
+                if llm_slots is not None:
+                    _emit(progress, 'WAIT_LLM', epoch_id=final_epoch)
+                    wait_begin = time.monotonic()
+                    try:
+                        slots = LlmSlots(slot_dir or default_slot_dir(), llm_slots)
+                        slot_stack.enter_context(slots.acquire(check_deadline))
+                    finally:
+                        entry['llm_slot_wait_seconds'] += max(0.0, time.monotonic() - wait_begin)
+                        save_state()
+                check_deadline()
+                if 'search_until' not in entry:
+                    entry['search_until'] = coord.journal.elapsed() + llm_timeout
+                    save_state()
+                remaining = min(deadline - time.monotonic(), entry['search_until'] - coord.journal.elapsed())
+                if remaining <= 0:
+                    raise TimeoutError('paired-search-deadline')
+                _emit(progress, 'LLM', epoch_id=final_epoch)
+                with Session(coord.pool, epoch_id=final_epoch, output=arm_dir / 'search',
+                             cache_dir=arm_dir / 'cache', shortlist_size=shortlist_size) as session:
+                    spent = session.archive.state('spent_seconds', 0.0)
+                    session.configure({'kind': 'search', 'deadline': time.monotonic() + remaining,
+                                       'max_evaluations': allowance}, lambda *args: None, lambda: False)
+                    search_res = session.search(
+                        mode=llm_mode, weakness=weakness, statement=llm_statement,
+                        max_evaluations=allowance, timeout=spent + remaining,
+                        max_atoms=max_atoms, beam_width=beam_width, rounds=rounds, provider_env=provider,
+                        stopped_guards=coord.search.get('stopped_guards', ()),
+                        trap_vetoes=coord.search.get('trap_vetoes'),
+                    )
+        except TimeoutError as exc:
+            search_res = {'status': 'partial', 'reason': str(exc), 'candidate': None}
         except (OSError, ValueError, RuntimeError) as exc:
-            arm_elapsed = max(0.0, time.monotonic() - arm_start)
-            llm_record = {
-                'format': 'gpe-subject-result-v1',
-                'status': 'infrastructure_error',
-                'reason': str(exc),
-                'error_type': type(exc).__name__,
-                'candidate': None,
-                'reconciled': False,
-                'generation_id': coord.generation.generation_id if coord.generation else None,
-                'epoch_id': final_epoch,
-                'final_epoch': final_epoch,
-                'last_completed_epoch': None,
-                'closure': coord.journal.get('closure', {}),
-                'archive': {},
-                'budget': {
-                    'elapsed': arm_elapsed,
-                    'search_seconds': 0.0,
-                    'reconcile_seconds': 0.0,
-                    'evaluations': 0,
-                    'max_evaluations': limits.max_evaluations,
-                },
-                'cleanup_gaps': {},
-                'elapsed_seconds': arm_elapsed,
-                'coverage': 'partial',
-                'verified': False,
-                'verification': 'not_run',
-                'binradar_verification': 'not_run',
-            }
+            search_res = {'status': 'infrastructure_error', 'reason': str(exc), 'candidate': None}
+            error_type = type(exc).__name__
         finally:
             slot_stack.close()
-        llm_dir.mkdir(parents=True, exist_ok=True)
-        _atomic(llm_dir / 'result.json', _json(llm_record))
-        paired_state['llm_result'] = llm_record
+        charged, spent, _ = arm_counters(entry)
+        arm_elapsed = max(0.0, coord.journal.elapsed() - entry['started_elapsed'])
+        cand = search_res.get('candidate')
+        status = search_res.get('status', 'no_candidate')
+        reconciled = status in ('evaluated', 'no_candidate')
+        closure = coord.journal.get('closure', {})
+        coverage = ('partial' if coord.gaps or closure.get('gaps') or closure.get('exclusions')
+                    or status in ('partial', 'infrastructure_error')
+                    or (cand is not None and cand.get('coverage') == 'partial')
+                    else 'complete' if cand is not None else 'unavailable')
+        llm_record = {
+            'format': 'gpe-subject-result-v1', 'status': status, 'reason': search_res.get('reason'),
+            'candidate': cand, 'reconciled': reconciled, 'generation_id': generation_id,
+            'epoch_id': final_epoch, 'final_epoch': final_epoch,
+            'last_completed_epoch': final_epoch if reconciled else None,
+            'concrete_run': str(coord.concrete_run), 'closure': closure,
+            'archive': {'evaluations': charged},
+            'budget': {'elapsed': arm_elapsed, 'search_seconds': spent, 'reconcile_seconds': 0.0,
+                       'evaluations': charged, 'max_evaluations': allowance},
+            'cleanup_gaps': {}, 'elapsed_seconds': arm_elapsed, 'coverage': coverage,
+            'verified': False, 'verification': 'not_run', 'binradar_verification': 'not_run',
+        }
+        if error_type is not None:
+            llm_record['error_type'] = error_type
+        arm_dir.mkdir(parents=True, exist_ok=True)
+        _atomic(arm_dir / 'result.json', _json(llm_record))
+        entry['result'] = llm_record
+        save_state()
+        return Coordinator._destination_succeeded(llm_record)
 
     with _output_lock(out_dir):
         out_dir.mkdir(parents=True, exist_ok=True)
+        if state_path.is_file() and not overwrite:
+            paired_state.update(json.loads(state_path.read_bytes()))
+            saved_configuration = paired_state.get('configuration')
+            if saved_configuration is not None and saved_configuration != paired_configuration:
+                raise ValueError('paired second-arm configuration changed on resume; use overwrite for a new run')
+        elif overwrite:
+            paired_state.update(subject=None, arms={})
+        paired_state['configuration'] = paired_configuration
+        requested_limits = asdict(limits)
+        schedule = paired_state.get('schedule')
+        if schedule is None:
+            # Old journals bind their original phase limits. Resume them without
+            # inventing a new reservation or changing their frozen identity.
+            legacy_journal = no_llm_dir / 'coordinator.sqlite3'
+            historical = legacy_journal.is_file() and not overwrite
+            if historical:
+                with closing(sqlite3.connect(f'{legacy_journal.as_uri()}?mode=ro', uri=True)) as db:
+                    saved_limits = json.loads(db.execute(
+                        "SELECT value FROM metadata WHERE key='limits'").fetchone()[0])
+                if saved_limits != requested_limits:
+                    raise ValueError('paired budget configuration changed on resume; use overwrite for a new run')
+            usable = max(0.0, limits.end - limits.cleanup)
+            if usable <= 0:
+                raise ValueError('paired limits must leave useful time before cleanup')
+            reserve = (0.0 if historical else min(
+                llm_timeout + (min(300.0, 0.1 * usable) if llm_slots else 0.0), usable / 2))
+            factor = (usable - reserve) / usable
+            first_arm_limits = replace(limits, collect=limits.collect * factor, search=limits.search * factor)
+            schedule = {
+                'requested_limits': requested_limits,
+                'first_arm_limits': asdict(first_arm_limits),
+                'post_reconcile_reserve': reserve,
+                'first_arm_factor': factor,
+                'first_arm_work_until': usable - reserve,
+                'second_arm_work_until': usable,
+            }
+            paired_state['schedule'] = schedule
+        elif schedule['requested_limits'] != requested_limits:
+            raise ValueError('paired budget configuration changed on resume; use overwrite for a new run')
+        first_arm_limits = Limits(**schedule['first_arm_limits'])
+        save_state()
         no_llm_search = {
             'mode': 'no-llm',
             'statement': None,
@@ -247,7 +306,7 @@ def run_paired(
             concrete_run=concrete_run,
             resident_run=resident_run,
             system_only=system_only,
-            limits=limits,
+            limits=first_arm_limits,
             policy=policy,
             workers=workers,
             case_timeout=case_timeout,
@@ -265,20 +324,29 @@ def run_paired(
             overwrite=overwrite,
             progress_file=progress,
             post_reconcile_hook=run_second_arm,
+            post_reconcile_reserve=schedule['post_reconcile_reserve'],
         )
         no_llm_result = coord.run()
 
-        llm_result = paired_state['llm_result']
+        gen_id = no_llm_result.get('generation_id')
+        final_epoch = no_llm_result.get('final_epoch')
+        selected = paired_state.get('arms', {}).get(f'{gen_id}:{final_epoch}', {})
+        llm_result = selected.get('result')
+        shared_concrete = no_llm_result.get('concrete_run')
+        if shared_concrete is None and concrete_run is not None:
+            shared_concrete = str(Path(concrete_run).resolve())
         if llm_result is None:
             llm_result = {
                 'format': 'gpe-subject-result-v1',
-                'status': 'partial' if no_llm_result.get('status') == 'partial' else 'infrastructure_error',
+                'status': 'infrastructure_error' if no_llm_result.get('status') == 'infrastructure_error' else 'partial',
                 'reason': f"skipped-after-no-llm:{no_llm_result.get('status')}",
                 'candidate': None,
                 'reconciled': False,
-                'generation_id': no_llm_result.get('generation_id'),
-                'final_epoch': no_llm_result.get('final_epoch'),
+                'generation_id': gen_id,
+                'epoch_id': final_epoch,
+                'final_epoch': final_epoch,
                 'last_completed_epoch': None,
+                'concrete_run': shared_concrete,
                 'closure': no_llm_result.get('closure', {}),
                 'archive': {},
                 'budget': {'elapsed': 0.0, 'search_seconds': 0.0, 'reconcile_seconds': 0.0,
@@ -290,12 +358,9 @@ def run_paired(
                 'verification': 'not_run',
                 'binradar_verification': 'not_run',
             }
-            llm_dir.mkdir(parents=True, exist_ok=True)
-            _atomic(llm_dir / 'result.json', _json(llm_result))
-
-        gen_id = no_llm_result.get('generation_id')
-        final_epoch = no_llm_result.get('final_epoch')
-        scope_digest = paired_state['scope_digest']
+        llm_dir.mkdir(parents=True, exist_ok=True)
+        _atomic(llm_dir / 'result.json', _json(llm_result))
+        scope_digest = selected.get('scope_digest')
         if scope_digest is None:
             for arm in (no_llm_result, llm_result):
                 cand = arm.get('candidate')
@@ -329,17 +394,26 @@ def run_paired(
             'generation_id': gen_id,
             'final_epoch': final_epoch,
             'scope_digest': scope_digest,
-            'resident_id': paired_state['resident_id'],
-            'execution_sha256': paired_state['execution_sha256'],
+            'concrete_run': shared_concrete,
+            'resident_id': selected.get('resident_id'),
+            'execution_sha256': selected.get('execution_sha256'),
             'arm_paths': {
                 'no-llm': str(no_llm_dir),
-                'llm': str(llm_dir),
+                'llm': selected.get('output', str(llm_dir)),
             },
             'arms': {
                 'no-llm': no_llm_result,
                 'llm': llm_result,
             },
-            'llm_slot_wait_seconds': paired_state['llm_slot_wait_seconds'],
+            'destination_arms': list(paired_state.get('arms', {}).values()),
+            'budget': {
+                'allocation': schedule,
+                'llm_evaluations': sum(arm_counters(entry)[0]
+                                       for entry in paired_state.get('arms', {}).values()),
+                'max_llm_evaluations': limits.max_evaluations,
+            },
+            'llm_slot_wait_seconds': sum(entry['llm_slot_wait_seconds']
+                                         for entry in paired_state.get('arms', {}).values()),
             'elapsed_seconds': elapsed,
             'resource_usage': {
                 'wall_seconds': elapsed,

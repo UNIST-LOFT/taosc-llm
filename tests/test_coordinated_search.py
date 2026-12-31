@@ -68,6 +68,38 @@ def test_timeout_assessment_resumes_across_slices_and_process_reopen_without_rec
         assert session.evaluator.last_stats['case_cache_hits'] == 3
 
 
+def test_reconciliation_cost_counts_uncached_work_not_cache_hits_and_survives_reopen(worlds, monkeypatch):
+    world = worlds()
+    world.admit(1, target=True)
+    epoch = world.pool.seal()
+    clock = [0.]
+    monkeypatch.setattr(search_worker, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    execute = Evaluator._execute_system
+    def timed(engine, case, candidate):
+        clock[0] += 2
+        return execute(engine, case, candidate)
+    monkeypatch.setattr(Evaluator, '_execute_system', timed)
+    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search', cache_dir=world.root / 'cache')
+    with CoordinatedSession(world.pool, **options) as session:
+        session.configure(request_for(epoch, evaluations=4, deadline=30), lambda *_: None, lambda: False)
+        session.evaluate(statement('true'), origin='no-llm')
+        estimate = session._reconciliation_cost()
+        assert estimate == {'seconds_per_case': 2., 'cached_counts': [{'system': 1, 'function': 0}]}
+        session.evaluate(statement('true'), origin='no-llm')
+        assert session._reconciliation_cost() == estimate
+        world.admit(1, target=True)
+        next_epoch = world.pool.seal()
+        session.advance(next_epoch.epoch_id, recheck=False)
+        session.configure(request_for(next_epoch, evaluations=4, deadline=30), lambda *_: None, lambda: False)
+        session.evaluate(statement('true'), origin='no-llm')
+        assert session.evaluator.last_stats['case_cache_hits'] == 1
+        assert session._reconciliation_cost() == {
+            'seconds_per_case': 2., 'cached_counts': [{'system': 2, 'function': 0}]}
+    with CoordinatedSession(world.pool, **{**options, 'epoch_id': next_epoch.epoch_id}) as resumed:
+        assert resumed._reconciliation_cost() == {
+            'seconds_per_case': 2., 'cached_counts': [{'system': 2, 'function': 0}]}
+
+
 def test_gap_survives_failure_after_raw_execution_before_host_assessment_commit(worlds, monkeypatch):
     world = worlds()
     first = world.admit(1, target=True)

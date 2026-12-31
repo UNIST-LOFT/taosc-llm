@@ -263,7 +263,8 @@ class Journal:
     def _boundary(self, boundary):
         if boundary not in ('collect', 'search', 'end'):
             raise ValueError('unknown subject deadline boundary')
-        return getattr(self.limits, boundary)
+        return min(getattr(self.limits, boundary),
+                   self.get('reconciliation_reserve', {}).get(boundary, getattr(self.limits, boundary)))
 
     def deadline(self, boundary='end'):
         point = self._timepoint()
@@ -273,7 +274,7 @@ class Journal:
     def deadlines(self):
         point = self._timepoint()
         origin = point['monotonic'] - point['elapsed']
-        return {name: origin + getattr(self.limits, name) for name in ('collect', 'search', 'end')}
+        return {name: origin + self._boundary(name) for name in ('collect', 'search', 'end')}
 
     def budget(self):
         self._ensure_open()

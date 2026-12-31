@@ -77,7 +77,11 @@ class ControlledExecution:
         mode = self.modes.get(index)
         if mode == 'exception':
             raise RuntimeError('controlled case failure')
-        outcome = native.Outcome('normal', 0) if index in self.normals else native.Outcome('signal', 11)
+        if case.oracle.kind == 'qasan-normal':
+            outcome = (native.Outcome('qasan-normal') if index in self.normals else
+                       native.Outcome('qasan-crash', 0x1234))
+        else:
+            outcome = native.Outcome('normal', 0) if index in self.normals else native.Outcome('signal', 11)
         if isinstance(mode, native.Outcome):
             outcome = mode
         frames = () if mode == 'site-miss' else (codec.Frame(engine.generation.plan, 0, 0, 0, regs=(0,) * 16),)
@@ -308,6 +312,38 @@ def test_native_nonzero_exit_is_preserved_under_explicit_candidate_oracle(world)
     assert entry.case.oracle.value == 17
     assert entry.neutral['outcome'] == {'kind': 'normal', 'value': 17}
     assert entry.neutral['alignment'] == 'normal'
+
+
+@pytest.mark.parametrize('observed,state,reason', [
+    (native.Outcome('qasan-crash', 0x1234), 'usable', None),
+    (native.Outcome('qasan-crash', 0x5678), 'unavailable', 'neutral-fault-identity-drift'),
+    (native.Outcome('qasan-normal'), 'unavailable', 'neutral-outcome-category-drift'),
+    (native.Outcome('normal', 0), 'unavailable', 'neutral-outcome-category-drift'),
+    ('site-miss', 'unavailable', 'neutral-site-miss'),
+    ('timeout', 'truncated', 'timeout'),
+    ('truncated', 'truncated', 'incomplete-capture'),
+])
+def test_qasan_target_requires_exact_neutral_fault_without_native_fallback(world, observed, state, reason):
+    world.generation.manifest['qasan_system'] = {'source': str(world.root)}
+    world.commit(0)
+    world.commit(1)
+    world.commit(2, normal=True)
+    world.control.modes.update({0: observed, 1: native.Outcome('qasan-crash', 0x1234),
+                               2: native.Outcome('qasan-normal')})
+    world.control.allow_all()
+    summary = world.runner(workers=2).drain()
+    target = world.pool.case('system:0')
+    assert target.state == state and target.reason == reason
+    assert target.original['classification'] == 'target_crash'
+    assert target.original['fault'] == 0x1234
+    assert target.case.oracle == native.Oracle('qasan-normal', None, 'qasan-main-v2')
+    assert target.neutral['alignment'] == ('exact-qasan-fault' if state == 'usable' else 'unavailable')
+    assert target.neutral['cross_engine_fault_identity'] == 'same-engine'
+    assert world.pool.case('system:1').state == 'usable'
+    assert world.pool.case('system:2').state == 'usable'
+    assert summary['completed'] == 3
+    assert world.pool.counts()['targets'] == (2 if state == 'usable' else 1)
+    assert world.pool.case('system:2').neutral['alignment'] == 'normal'
 
 
 def test_cutoff_drains_started_only_and_explicit_resume_recovers_backlog(world):

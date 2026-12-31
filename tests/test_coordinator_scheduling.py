@@ -310,6 +310,84 @@ def test_response_consumed_once_and_model_timeout_resumes_with_longer_window(wor
         assert coordinator.request['deadline'] == 4
 
 
+@pytest.mark.parametrize('seconds,delta,expected', [(0, 1000, 9), (.01, 1, 8.99), (.5, 2, 8), (10, 1000, 7.5)])
+def test_measured_reconciliation_reserve_uses_uncached_delta_and_cap(
+        world, resident, monkeypatch, seconds, delta, expected):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        coordinator.status = {'reconciliation_cost': {'seconds_per_case': seconds,
+            'cached_counts': [{'system': 100, 'function': 50}]}}
+        coordinator.warm = SimpleNamespace(deadline=8, execution_deadline=9)
+        coordinator._reserve_reconciliation({'system': 100 + delta, 'function': 50})
+        assert coordinator.journal.deadline('search') == expected
+        assert coordinator.journal.deadlines['search'] == expected
+        if expected < 9:
+            saved = coordinator.journal.get('reconciliation_reserve')
+            assert saved['uncached_cases'] == delta
+            assert saved['estimated_seconds'] == pytest.approx(seconds * delta)
+            assert coordinator.warm.deadline <= expected
+            assert coordinator.warm.execution_deadline <= 9
+            # Completing delta work cannot regrant time.
+            coordinator.status['reconciliation_cost']['cached_counts'][0]['system'] += delta
+            coordinator._reserve_reconciliation({'system': 100 + delta, 'function': 50})
+            assert coordinator.journal.deadline('search') == expected
+            clock.now = expected
+            assert coordinator.journal.remaining('search') == 0
+            assert not coordinator._request('search')
+            assert coordinator._request('reconcile')
+            assert coordinator.request['deadline'] == pytest.approx(9)
+
+
+def test_paired_reserve_bounds_search_reconcile_and_drain_without_moving_subject_end(
+        world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        coordinator.post_reconcile_reserve = 3
+        coordinator.slice_seconds = 10
+        assert coordinator._request('search')
+        assert coordinator.request['deadline'] == 6
+        assert coordinator._drain_deadline() == 6
+        coordinator.journal.finish(coordinator.request['id'], search_seconds=0)
+        coordinator.request = None
+        assert coordinator._request('reconcile')
+        assert coordinator.request['deadline'] == 6
+        assert coordinator.journal.deadline('end') == 10
+        assert coordinator._identity()['post_reconcile_reserve'] == 3
+
+
+def test_adaptive_reserve_does_not_spend_paired_tail(world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        coordinator.post_reconcile_reserve = 3
+        coordinator.status = {'reconciliation_cost': {'seconds_per_case': 2.,
+            'cached_counts': [{'system': 0, 'function': 0}]}}
+        coordinator._reserve_reconciliation({'system': 10, 'function': 0})
+        assert coordinator.journal.deadline('search') < coordinator._reconcile_deadline() == 6
+        assert coordinator.journal.deadline('end') == 10
+
+
+def test_adaptive_search_deadline_survives_journal_reopen(world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        coordinator.status = {'reconciliation_cost': {'seconds_per_case': 1.,
+            'cached_counts': [{'system': 0, 'function': 0}]}}
+        coordinator._reserve_reconciliation({'system': 100, 'function': 0})
+        identity, limits, output = coordinator._identity(), coordinator.limits, coordinator.output
+    clock.now = 1
+    with Journal(output, identity, limits, clock=lambda: clock.now,
+                 wall_clock=lambda: 1000 + clock.now) as resumed:
+        assert resumed.deadline('search') == 7.5
+        assert resumed.remaining('search') == 6.5
+        assert resumed.deadline('end') == 10
+
+
+def test_reconciliation_reserve_sums_each_shortlisted_guard_delta(world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        coordinator.status = {'reconciliation_cost': {'seconds_per_case': .1,
+            'cached_counts': [{'system': 20, 'function': 0}, {'system': 10, 'function': 5}]}}
+        coordinator._reserve_reconciliation({'system': 20, 'function': 5})
+        saved = coordinator.journal.get('reconciliation_reserve')
+        assert saved['uncached_cases'] == 15
+        assert saved['search'] == 7.5 and saved['collect'] <= saved['search']
+        assert coordinator.journal.deadline('end') == 10
+
+
 def spinning_generation(native_world):
     generation, run, writer, commit = native_world
     commit(0, b'!')

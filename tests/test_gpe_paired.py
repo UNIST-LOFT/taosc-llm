@@ -193,6 +193,14 @@ def test_paired_gpe_shares_sealed_epoch_uses_private_caches_and_gates_llm_slot(p
     assert record["verification"] == "not_run"
     assert record["binradar_verification"] == "not_run"
     assert record["matched"] is True
+    allocation = record["budget"]["allocation"]
+    assert allocation["post_reconcile_reserve"] == 55
+    assert allocation["first_arm_factor"] == 0.5
+    assert allocation["first_arm_limits"] == {
+        "end": 120, "collect": 15, "search": 45, "drain": 10, "cleanup": 10, "max_evaluations": 32,
+    }
+    assert allocation["first_arm_work_until"] == 55
+    assert allocation["second_arm_work_until"] == 110
     assert record["generation_id"] == paired_fixture["generation"].generation_id
     assert record["final_epoch"] is not None
     assert record["llm_slot_wait_seconds"] >= 0.2
@@ -204,7 +212,9 @@ def test_paired_gpe_shares_sealed_epoch_uses_private_caches_and_gates_llm_slot(p
     # Private caches are distinct directories.
     assert (out / "arms/no-llm/result.json").is_file()
     assert (out / "arms/llm/result.json").is_file()
-    assert (out / "arms/llm/cache").is_dir()
+    assert (Path(record["arm_paths"]["llm"]) / "cache").is_dir()
+    assert record["concrete_run"] == str(paired_fixture["concrete_run"])
+    assert record["arms"]["llm"]["concrete_run"] == record["concrete_run"]
     assert (out / "paired-result.json").is_file()
     assert record["resource_usage"]["output_disk_bytes"] > 0
     assert json.loads(progress.read_text())["phase"] == "DONE"

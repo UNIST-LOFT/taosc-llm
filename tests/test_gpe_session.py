@@ -56,7 +56,7 @@ def worlds(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Evaluator, '_execute_system', execute)
 
-    def create(*, destination=0, environment=0):
+    def create(*, destination=0, environment=0, qasan=False):
         root = tmp_path / f'world-{len(by_generation)}'
         directory = root / 'generation'
         directory.mkdir(parents=True)
@@ -83,6 +83,8 @@ def worlds(tmp_path, monkeypatch):
             'execution_sha256': 'e' * 64, 'brgc_binding': encode_binding(binding).hex(),
             'policy': NATIVE_POLICY, 'verified': False,
         }
+        if qasan:
+            manifest['qasan_system'] = {'source': str(root), 'engine': 'a' * 64, 'runtime': 'b' * 64}
         manifest['generation_id'] = _digest(manifest)
         (directory / 'generation.json').write_text(json.dumps(manifest))
         generation = Generation(manifest['generation_id'], artifact, plan, destination, binding, manifest)
@@ -96,7 +98,8 @@ def worlds(tmp_path, monkeypatch):
             path = inputs / f'input-{number}'
             # Distinct contents keep repeated scalar observations distinct cases.
             path.write_text(json.dumps({'value': value, 'serial': number}))
-            case = pool.evaluator.system_case(path, oracle=Oracle('normal', 128))
+            oracle = Oracle('qasan-normal', None, 'qasan-main-v2') if qasan else Oracle('normal', 128)
+            case = pool.evaluator.system_case(path, oracle=oracle)
             case_id = f'system:{number}'
             world.specs[case.identity] = {'id': case_id, 'value': value, 'target': target,
                                          'path': path}
@@ -106,7 +109,10 @@ def worlds(tmp_path, monkeypatch):
             pool.begin(case_id)
             neutral = pool.evaluator.selection(statement('false'), id=0)
             frame = Frame(plan, regs=(value,) + (0,) * 15)
-            outcome = Outcome('signal', 11) if target else Outcome('normal', 128)
+            if qasan:
+                outcome = Outcome('qasan-crash', 0x1234) if target else Outcome('qasan-normal')
+            else:
+                outcome = Outcome('signal', 11) if target else Outcome('normal', 128)
             recording = pool.evaluator.recording(case, neutral,
                 capture=encode_capture(binding, [frame]),
                 branch_log=BranchLog(neutral, (0,), True), completed=True, outcome=outcome)
@@ -137,6 +143,39 @@ def offer(monkeypatch, *guards):
 def assert_unpublished(session):
     assert not any((session.output / name).exists()
                    for name in ('candidate.json', 'candidate.brgm', 'selector.json'))
+
+
+@pytest.mark.parametrize(('outcome', 'fault', 'expected'), [
+    ({'kind': 'qasan-crash', 'value': 0x1234}, 0x1234, 'target'),
+    ({'kind': 'qasan-crash', 'value': 0x5678}, 0x1234, 'other-crash'),
+    ({'kind': 'qasan-crash', 'value': None}, 0x1234, None),
+    ({'kind': 'qasan-crash', 'value': 0x1234}, None, None),
+    ({'kind': 'qasan-normal', 'value': None}, 0x1234, 'normal'),
+])
+def test_qasan_session_outcomes_use_original_exact_fault_not_native_signal(worlds, outcome, fault, expected):
+    world = worlds(qasan=True)
+    world.admit(1, target=True, representative=True)
+    world.pool.set_metadata('concrete_target_fault', fault)
+    session = world.session()
+    case = session.cases[0]
+    raw = {'verdict': 'fail', 'outcome': outcome}
+    assert session._outcome(case, raw) == expected
+    assert session._outcome(case, {**raw, 'verdict': 'unavailable'}) is None
+    assert session._outcome(replace(case, gap='neutral-identity-drift'), raw) is None
+
+
+def test_qasan_normal_firing_is_rejected_by_fixed_qualification(worlds):
+    world = worlds(qasan=True)
+    world.admit(1, target=True, representative=True)
+    normal = world.admit(2)
+    world.pool.set_metadata('concrete_target_fault', 0x1234)
+    world.native = lambda *_: {'outcome': Outcome('qasan-normal')}
+    session = world.session()
+    report = session.evaluate(statement('true'), origin='fixed')
+    control = next(row for row in report.rows if row.id == normal)
+    assert control.outcome == 'normal' and control.fired
+    assert report.qualification['stop_guard'] and not report.qualification['accepted']
+    assert report.qualification['normal_activations'] == 1 and session.incumbent is None
 
 
 def test_fixed_normal_activation_stops_same_guard_at_compatible_destination(worlds, monkeypatch):

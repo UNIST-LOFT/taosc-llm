@@ -424,7 +424,7 @@ class Preparation:
             path = self.workdir / 'weakness'
             weakness = path.read_text().strip() if path.exists() else None
         if weakness == 'CWE-805':
-            inputs['heap'] = 'plt'
+            inputs.update(heap='plt', projection=True)
         elif weakness == 'CWE-416':
             # Lifetime independently selects the PLT allocator; heap would also
             # request unrelated spatial bounds for every supported access.

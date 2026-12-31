@@ -156,9 +156,11 @@ class Session:
         if previous is not None and previous != epoch_id:
             from .publication import withdraw
             withdraw(self)
+        qasan = 'qasan_system' in self.generation.manifest
+        self._qasan_fault = self.pool.metadata('concrete_target_fault') if qasan else None
         self.oracle_basis = {
-            'system': 'native-neutral-signal-signature',
-            'system_cross_engine_fault_identity': 'not-established',
+            'system': 'qasan-main-v2' if qasan else 'native-neutral-signal-signature',
+            'system_cross_engine_fault_identity': 'same-engine' if qasan else 'not-established',
             'function': 'committed-attempt-1-typed-resident-fault',
             'original_labels': 'unchanged; separate from neutral observations',
         }
@@ -258,8 +260,12 @@ class Session:
         if raw['verdict'] not in ('pass', 'fail') or outcome is None or case.gap:
             return None
         kind = outcome['kind']
-        if kind in ('normal', 'resident-normal'):
+        if kind in ('normal', 'resident-normal', 'qasan-normal'):
             return 'normal'
+        if kind == 'qasan-crash':
+            if self._qasan_fault is None or outcome['value'] is None:
+                return None
+            return 'target' if outcome['value'] == self._qasan_fault else 'other-crash'
         if kind == 'resident-target-crash':
             return 'target'
         if kind == 'resident-other-crash':
@@ -428,7 +434,8 @@ class Session:
 
     def search(self, *, mode='no-llm', weakness=None, statement=None, max_evaluations=512,
                timeout=10800, max_atoms=1024, beam_width=12, rounds=4, provider_env=None,
-               fixed_first=True, publish_result=True, operation_timeout=3600):
+               fixed_first=True, publish_result=True, operation_timeout=3600,
+               stopped_guards=(), trap_vetoes=None):
         if (mode not in ('manual', 'no-llm', 'llm') or type(max_evaluations) is not int
                 or max_evaluations < 0 or not math.isfinite(timeout) or timeout <= 0
                 or isinstance(operation_timeout, bool) or not math.isfinite(operation_timeout)
@@ -436,6 +443,15 @@ class Session:
             raise ValueError('invalid search mode or cumulative limits')
         if mode == 'manual' and not statement:
             raise ValueError('manual mode requires a full GPE statement')
+        # Only the host coordinator supplies these scheduling/rejection facts.
+        # They never transfer a successful outcome between action generations.
+        self._stopped_fixed = frozenset(stopped_guards)
+        if trap_vetoes:
+            import json
+            with self.evaluator._cache.db:
+                self.evaluator._cache.db.executemany('INSERT OR IGNORE INTO traps VALUES (?,?,?)',
+                    ((self.pool.context, bytes.fromhex(descriptor), json.dumps(witness, sort_keys=True))
+                     for descriptor, witness in trap_vetoes.items()))
         started = time.monotonic()
         spent = self.archive.state('spent_seconds', 0.0)
         self._deadline = started + max(0, timeout - spent)
@@ -483,7 +499,9 @@ class Session:
                             break
                         candidate = Candidate.create(self.pool, self._next_proposal, 'no-llm')
                         if (('no-llm', candidate.id) in self._settled
-                                or self.archive.rejected(candidate.id)):
+                                or self.archive.rejected(candidate.id)
+                                or _digest([pre_action_key(self.generation), candidate.descriptor.hex()])
+                                   in self._stopped_fixed):
                             self._next_proposal = None
                             continue
                         self.evaluate(self._next_proposal, origin='no-llm')
@@ -521,6 +539,10 @@ class Session:
                             reason = 'abstained'
                             break
                         candidate = Candidate.create(self.pool, proposal, 'llm')
+                        if (_digest([pre_action_key(self.generation), candidate.descriptor.hex()])
+                                in self._stopped_fixed):
+                            reason = 'guard-independent-rejection'
+                            continue
                         if candidate.id in seen:
                             reason = 'repeated-proposal'
                             break
@@ -584,6 +606,7 @@ def fixed_trials(sessions, weakness, *, deadline=None, max_evaluations=None):
     stopped, trials = set(), []
     admitted = 0
     for session in sessions:
+        stopped.update(getattr(session, '_stopped_fixed', ()))
         stops = session.archive.state('fixed_stops', {})
         stopped.update(stops)
         environment = pre_action_key(session.generation)

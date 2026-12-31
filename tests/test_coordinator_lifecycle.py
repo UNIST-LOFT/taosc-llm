@@ -20,6 +20,687 @@ from test_coordinator_scheduling import controlled_coordinator, spinning_generat
 from test_incremental_cli import native_world  # noqa: F401
 from test_incremental_warm import world, resident, _commits  # noqa: F401
 from test_subject_coordinator import POLICY, LIMITS, close_original
+from test_gpe_session import worlds  # noqa: F401
+
+
+@contextmanager
+def automatic_destinations(worlds, tmp_path, monkeypatch, *, normals=False, maximum=16, qasan=False):
+    """Real per-artifact authentication, replacing only builds/native execution."""
+    from dataclasses import replace
+    import hashlib
+    import shutil
+    from binradar.gpe_evaluation import NEUTRAL, Outcome
+
+    actions = [worlds(destination=destination, qasan=qasan) for destination in (0, 1, 2)]
+    for world in actions:
+        world.admit(1, target=True, representative=True)
+        if normals:
+            world.admit(2)
+        def native(spec, candidate, destination=world.generation.destination):
+            crashing = spec['target'] and (candidate.descriptor == NEUTRAL or destination == 0)
+            return {'outcome': Outcome('signal', 11) if crashing else Outcome('normal', 128)}
+        world.native = native
+    source = tmp_path / 'init-actions'
+    source.mkdir()
+    output = tmp_path / 'automatic-subject'
+    limits = Limits(end=100, collect=80, search=90, drain=1, cleanup=1, max_evaluations=maximum)
+    coordinator = Coordinator(output, source=source, system_only=True, limits=limits,
+        normal_exit=128, search={'mode': 'no-llm', 'weakness': 'CWE-617'})
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    coordinator.root = output / 'runs' / 'actions'
+    coordinator.control = coordinator.root / 'control'
+    coordinator.preparation = Preparation(source, coordinator.root)
+    coordinator.preparation.workdir.mkdir(parents=True)
+    (coordinator.preparation.workdir / 'destinations').write_text('0\n1\n2\n')
+    plan = tmp_path / 'frozen-plan.json'
+    plan.write_text('{}')
+    coordinator.observation_plan = plan
+    coordinator.concrete_run = coordinator.preparation.concrete
+    coordinator.concrete_run.mkdir()
+    from binradar.concrete_stream import WATERMARK
+    (coordinator.concrete_run / WATERMARK).write_text('{}')
+    coordinator.owned_names.add('concrete')
+    monkeypatch.setattr(coordinator.preparation, 'stage_source', lambda: coordinator.preparation.workdir)
+    builds, loaded = [], {}
+
+    def stage(name, argv, timeout):
+        if name == 'setup':
+            return True
+        destination = int(argv[argv.index('--destination') + 1], 16) if '--destination' in argv else 0
+        path = Path(argv[argv.index('--output') + 1])
+        builds.append((destination, path))
+        world = actions[destination]
+        shutil.copytree(world.generation.artifact.parent, path)
+        loaded[path] = replace(world.generation, artifact=path / world.generation.artifact.name)
+        return True
+
+    monkeypatch.setattr(coordinator, '_stage', stage)
+    monkeypatch.setattr(module, 'load_generation', lambda path, run: loaded[Path(path)])
+    sample = [{'id': index, 'path': str(spec['path']),
+               'sha256': hashlib.sha256(spec['path'].read_bytes()).hexdigest(),
+               'scope': 'target' if spec['target'] else 'normal', 'fault': 0x1234}
+              for index, spec in enumerate(actions[0].specs.values())]
+    samples = []
+    def take_sample(generation):
+        samples.append(generation.generation_id)
+        return sample
+    monkeypatch.setattr(coordinator, '_destination_sample', take_sample)
+    with Journal(output, coordinator._identity(), limits,
+            clock=lambda: clock.now, wall_clock=lambda: 1000 + clock.now) as journal:
+        coordinator.journal = journal
+        yield SimpleNamespace(coordinator=coordinator, actions=actions, builds=builds, samples=samples,
+                              plan=plan, clock=clock, loaded=loaded, stage=stage)
+
+
+@pytest.mark.parametrize('first_failure', ['crash', 'build', 'trial'])
+@pytest.mark.parametrize('maximum', [3, 16])
+def test_automatic_destination_failure_isolated_and_exact_successful_artifact_reused(
+        worlds, tmp_path, monkeypatch, first_failure, maximum):
+    with automatic_destinations(worlds, tmp_path, monkeypatch, maximum=maximum) as setup:
+        coordinator = setup.coordinator
+        if first_failure == 'build':
+            def stage(name, argv, timeout):
+                if name == 'build':
+                    coordinator.gaps[name] = 'stage-exit:1'
+                    setup.builds.append((0, coordinator.preparation.generation))
+                    return False
+                return setup.stage(name, argv, timeout)
+            monkeypatch.setattr(coordinator, '_stage', stage)
+        elif first_failure == 'trial':
+            trial = coordinator._destination_trial
+            def failed_trial(generation, *args):
+                if generation.destination == 0:
+                    raise ValueError('unavailable destination evidence')
+                return trial(generation, *args)
+            monkeypatch.setattr(coordinator, '_destination_trial', failed_trial)
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        state = coordinator.journal.get('destination_trials')
+        assert [destination for destination, _ in setup.builds] == [0, 1]
+        assert setup.builds[0][1] != setup.builds[1][1]
+        assert coordinator.generation_path == setup.builds[1][1]
+        assert len(setup.samples) == 1 and not coordinator.gaps
+        assert state['trials'][1]['evaluations'][0]['decision']['accepted']
+        assert coordinator.journal.budget()['evaluations'] == (1 if first_failure == 'build' else 2)
+        # Resuming the completed choice preserves its exact bytes and does not
+        # rebuild, resample, transfer executions, or spend another admission.
+        executions = [tuple(world.executions) for world in setup.actions]
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        assert len(setup.builds) == 2 and len(setup.samples) == 1
+        assert [tuple(world.executions) for world in setup.actions] == executions
+        assert coordinator.generation_path == setup.loaded[coordinator.generation_path].artifact.parent
+        assert setup.actions[2].executions == []
+
+
+@pytest.mark.parametrize('failure', ['build', 'load', None])
+def test_lazy_preparation_touches_only_requested_action_and_never_changes_selection(
+        worlds, tmp_path, monkeypatch, failure):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        assert coordinator._prepare()
+        selected = coordinator.generation_path
+        original_selection = coordinator.journal.get('destination_trials')['selected']
+        if failure == 'build':
+            def stage(name, argv, timeout):
+                if name == 'destination-build-1':
+                    setup.builds.append((1, Path(argv[argv.index('--output') + 1])))
+                    coordinator.gaps[name] = 'stage-exit:1'
+                    return False
+                return setup.stage(name, argv, timeout)
+            monkeypatch.setattr(coordinator, '_stage', stage)
+        elif failure == 'load':
+            def load(path, run):
+                generation = setup.loaded[Path(path)]
+                if generation.destination == 1:
+                    raise ValueError('invalid generation binding')
+                return generation
+            monkeypatch.setattr(module, 'load_generation', load)
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2], start_index=1) is (failure is None)
+        assert [action for action, _ in setup.builds] == [0, 1]
+        state = coordinator.journal.get('destination_trials')
+        assert [trial['index'] for trial in state['trials']] == [0, 1]
+        assert state['selected'] == original_selection and coordinator.generation_path == selected
+        assert setup.actions[2].executions == []
+        if failure is None:
+            # Explicit index zero is also a one-action request, not initial selection.
+            assert coordinator._prepare_destinations(setup.plan, [0, 1, 2], start_index=0)
+            assert coordinator.generation_path == selected and len(setup.builds) == 2
+
+
+@pytest.mark.parametrize('failure', ['normal-fire', 'zero-vector', 'missing-capture'])
+def test_automatic_guard_stop_requires_authenticated_decisive_activity(
+        worlds, tmp_path, monkeypatch, failure):
+    from binradar.gpe_evaluation import NEUTRAL, Outcome
+    import binradar.gpe_selection as selection
+
+    with automatic_destinations(worlds, tmp_path, monkeypatch, normals=failure == 'normal-fire') as setup:
+        coordinator = setup.coordinator
+        # The explicit scalar fixture still goes through the real fixed policy,
+        # descriptor interpreter and independent complete-vector authentication.
+        guard = ('if (true) goto error_handling;' if failure == 'normal-fire' else
+                 'if (rax == 1) goto error_handling;')
+        monkeypatch.setattr(selection, 'fixed_templates', lambda weakness, generation: (guard,))
+        native = setup.actions[0].native
+        def first(spec, candidate):
+            if candidate.descriptor == NEUTRAL:
+                return native(spec, candidate)
+            if failure == 'normal-fire' and not spec['target']:
+                return {'value': 1, 'outcome': None}
+            if failure in ('zero-vector', 'missing-capture'):
+                return {'value': 2, 'outcome': None, 'capture': failure != 'missing-capture'}
+            return native(spec, candidate)
+        setup.actions[0].native = first
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        state = coordinator.journal.get('destination_trials')
+        decision = state['trials'][0]['evaluations'][0]['decision']
+        if failure == 'missing-capture':
+            assert not decision['stop_guard']
+            assert coordinator.generation_path == setup.builds[1][1]
+            assert len(setup.builds) == 2
+        else:
+            assert decision['stop_guard'] and len(setup.builds) == 1
+            assert setup.actions[1].executions == []
+            assert coordinator.generation_path == setup.builds[0][1]
+        assert decision['normal_activations'] == int(failure == 'normal-fire')
+
+
+def test_stopped_fixed_guard_does_not_block_another_guard_at_the_next_destination(
+        worlds, tmp_path, monkeypatch):
+    import binradar.gpe_selection as selection
+
+    guards = ('if (true) goto error_handling;', 'if (rax == 1) goto error_handling;')
+    monkeypatch.setattr(selection, 'fixed_templates', lambda weakness, generation: guards)
+    with automatic_destinations(worlds, tmp_path, monkeypatch, normals=True) as setup:
+        coordinator = setup.coordinator
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        trials = coordinator.journal.get('destination_trials')['trials']
+        assert len(trials) == 2
+        assert trials[0]['evaluations'][0]['decision']['stop_guard']
+        assert not trials[0]['evaluations'][1]['decision']['stop_guard']
+        assert [item['statement'] for item in trials[1]['evaluations']] == [guards[1]]
+        assert trials[1]['evaluations'][0]['decision']['accepted']
+        assert coordinator.generation_path == setup.builds[1][1]
+
+
+def test_interrupted_destination_build_keeps_partial_bytes_and_uses_new_output(
+        worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        partial = []
+        def interrupted(name, argv, timeout):
+            path = Path(argv[argv.index('--output') + 1])
+            path.mkdir(parents=True)
+            (path / 'retained-partial').write_bytes(b'original partial build')
+            partial.append(path)
+            raise KeyboardInterrupt
+        monkeypatch.setattr(coordinator, '_stage', interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        monkeypatch.setattr(coordinator, '_stage', setup.stage)
+        coordinator._restore_processes()
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        assert (partial[0] / 'retained-partial').read_bytes() == b'original partial build'
+        assert all(path != partial[0] for _, path in setup.builds)
+        assert coordinator.generation_path == setup.builds[1][1]
+
+
+@pytest.mark.parametrize('boundary', ['evaluations', 'time'])
+def test_automatic_trials_leave_bounded_budget_for_ordinary_synthesis(
+        worlds, tmp_path, monkeypatch, boundary):
+    from binradar.gpe_evaluation import NEUTRAL
+
+    with automatic_destinations(worlds, tmp_path, monkeypatch,
+            maximum=2 if boundary == 'evaluations' else 16) as setup:
+        coordinator = setup.coordinator
+        native = setup.actions[0].native
+        def expensive(spec, candidate):
+            if boundary == 'time' and candidate.descriptor != NEUTRAL:
+                setup.clock.now = 9.
+            return native(spec, candidate)
+        setup.actions[0].native = expensive
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        assert len(setup.builds) == 1
+        assert coordinator.journal.budget()['evaluations'] == 1
+        assert coordinator.journal.budget()['search_seconds'] == (9. if boundary == 'time' else 0.)
+        assert coordinator.journal.budget()['evaluations'] < coordinator.limits.max_evaluations
+        assert coordinator.generation_path == setup.builds[0][1]
+
+
+def test_interrupted_destination_assessment_stays_charged_without_reexecution(
+        worlds, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import NEUTRAL
+
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        native = setup.actions[0].native
+        def interrupted(spec, candidate):
+            if candidate.descriptor != NEUTRAL:
+                raise KeyboardInterrupt
+            return native(spec, candidate)
+        setup.actions[0].native = interrupted
+        with pytest.raises(KeyboardInterrupt):
+            coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        first_executions = tuple(setup.actions[0].executions)
+        coordinator._restore_processes()
+        assert coordinator.journal.budget()['evaluations'] == 1
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        assert tuple(setup.actions[0].executions) == first_executions
+        assert coordinator.generation_path == setup.builds[1][1]
+        assert coordinator.journal.budget()['evaluations'] == 2
+        assert coordinator.journal.get('destination_trials')['trials'][0]['evaluations'][0]['status'] == 'gap'
+
+
+@pytest.mark.parametrize('pinned', ['destination', 'single', 'generation', 'manual'])
+def test_pinned_or_single_setup_does_not_build_or_trial_future_destinations(
+        worlds, tmp_path, monkeypatch, pinned):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        if pinned == 'destination':
+            coordinator.destination = 1
+        elif pinned == 'single':
+            (coordinator.preparation.workdir / 'destinations').write_text('0\n')
+        elif pinned == 'generation':
+            coordinator.generation_path = setup.actions[0].generation.artifact.parent
+            setup.loaded[coordinator.generation_path] = setup.actions[0].generation
+        elif pinned == 'manual':
+            coordinator.search = {'mode': 'manual'}
+        assert coordinator._prepare()
+        assert coordinator.journal.get('destination_trials') is None
+        assert setup.samples == [] and not any(world.executions for world in setup.actions)
+        assert len(setup.builds) == (0 if pinned == 'generation' else 1)
+
+
+@pytest.mark.parametrize('wrong_pc', [False, True])
+def test_destination_preflight_qasan_neutral_requires_exact_original_pc(
+        worlds, tmp_path, monkeypatch, wrong_pc):
+    import binradar.gpe_evaluation as evaluation
+    from binradar.gpe_evaluation import Evaluator, NEUTRAL, Outcome
+
+    with automatic_destinations(worlds, tmp_path, monkeypatch, qasan=True) as setup:
+        oracle = Oracle('qasan-normal', None, 'qasan-main-v2')
+        monkeypatch.setattr(evaluation, 'system_oracle', lambda generation, native: oracle)
+        for world in setup.actions:
+            spec = next(iter(world.specs.values()))
+            case = Evaluator(world.generation).system_case(spec['path'], oracle=oracle)
+            world.specs[case.identity] = spec
+            def native(spec, candidate, destination=world.generation.destination):
+                if candidate.descriptor == NEUTRAL:
+                    fault = 0x5678 if wrong_pc and destination == 0 else 0x1234
+                    return {'outcome': Outcome('qasan-crash', fault)}
+                return {'outcome': Outcome('qasan-normal')}
+            world.native = native
+        coordinator = setup.coordinator
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        assert coordinator.generation_path == setup.builds[int(wrong_pc)][1]
+        first = coordinator.journal.get('destination_trials')['trials'][0]['evaluations'][0]['decision']
+        assert first['accepted'] is not wrong_pc
+        if wrong_pc:
+            assert first['gaps'] == 1
+            assert all(descriptor == NEUTRAL for _, descriptor in setup.actions[0].executions)
+
+
+def test_destination_admissions_are_included_in_terminal_budget(worlds, tmp_path, monkeypatch):
+    import sqlite3
+
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        archive = coordinator.root / 'search' / 'archive.sqlite3'
+        archive.parent.mkdir()
+        with sqlite3.connect(archive) as database:
+            database.execute('CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)')
+            database.execute('INSERT INTO metadata VALUES (?,?)', ('search:coordinator_admissions', '3'))
+        result = coordinator._finish({'status': 'no_candidate', 'candidate': None,
+                                      'reason': 'no-eligible-candidate', 'reconciled': True})
+        assert result['budget']['evaluations'] == 5
+        assert result['destination_trials']['selected'] == str(coordinator.generation_path)
+
+
+def test_preflight_sample_is_committed_bounded_and_does_not_wait_for_normals(native_world, tmp_path):
+    generation_path, run, writer, commit = native_world
+    commit(0, b'!')
+    coordinator = Coordinator(tmp_path / 'sample-subject', generation=generation_path,
+        concrete_run=run, system_only=True)
+    generation = load_generation(generation_path, run)
+    sample = coordinator._destination_sample(generation)
+    assert [row['scope'] for row in sample] == ['target']
+    for index in range(1, 6):
+        commit(index, bytes([64 + index]))
+    assert [row['scope'] for row in sample] == ['target']
+    expanded = coordinator._destination_sample(generation)
+    assert [row['scope'] for row in expanded] == ['target', 'normal', 'normal']
+
+
+def controlled_action_searches(setup, monkeypatch, *, interrupt=None):
+    """Keep real child journals/pools/search; replace only producer scheduling."""
+    from taosc_llm.incremental.publication import publish
+
+    calls, hooks = [], []
+    monkeypatch.setattr('taosc_llm.no_llm.gpe.proposals',
+                        lambda *args, **kwargs: iter(('if (true) goto error_handling;',)))
+    monkeypatch.setattr('taosc_llm.gpe_model.propose',
+                        lambda *args, **kwargs: 'if (true) goto error_handling;')
+    setup.coordinator.post_reconcile_hook = lambda child, result: hooks.append(
+        (child.generation.destination, child.pool.generation_id, result['candidate']))
+
+    def run(child):
+        generation = setup.loaded[child.generation_path]
+        calls.append(generation.destination)
+        child.root = child.output / 'runs' / 'controlled'
+        child.control = child.root / 'control'
+        child.preparation = Preparation(child.source, child.root)
+        with Journal(child.output, child._identity(), child.limits,
+                clock=lambda: setup.clock.now, wall_clock=lambda: 1000 + setup.clock.now) as journal:
+            child.journal = journal
+            if journal.completed:
+                return journal.final_result
+            child.generation = generation
+            with EvidencePool(child.root / 'pool', generation, create=True) as pool:
+                child.pool = pool
+                pool.set_metadata('concrete_run', str(child.concrete_run))
+                if not list(pool.cases()):
+                    for entry in setup.actions[generation.destination].pool.cases():
+                        pool.admit_cases([{'case_id': entry.case_id, 'case': entry.case,
+                            'original': entry.original, 'order': entry.order,
+                            'representative': entry.representative}])
+                        pool.begin(entry.case_id)
+                        recording = setup.actions[generation.destination].pool.load_recording(entry.evidence_id)
+                        pool.finish(entry.case_id, state='usable', reason=None,
+                                    neutral=entry.neutral, recording=recording)
+                epoch = pool.epoch(journal.current_epoch) if journal.current_epoch else pool.seal()
+                if journal.current_epoch is None:
+                    journal.transition_epoch(epoch.epoch_id)
+                journal.checkpoint({'final_epoch': epoch.epoch_id,
+                    'closure': {'gaps': {}, 'exclusions': 0}})
+                with CoordinatedSession(pool, epoch_id=epoch.epoch_id, output=child.root / 'search',
+                        cache_dir=child.root / 'cache') as session:
+                    session.configure({'deadline': time.monotonic() + 5, 'kind': 'search',
+                                       'max_evaluations': child.limits.max_evaluations},
+                                      lambda *_: None, lambda: False)
+                    result = session.search(**child.search, timeout=5,
+                                            max_evaluations=child.limits.max_evaluations)
+                    child.status = {'evaluations': session.archive.state('coordinator_admissions', 0)}
+                    report = session.incumbent
+                    result['candidate'] = publish(session, report) if report else None
+                if interrupt is not None:
+                    interrupt(child)
+                setup.clock.now += 1
+                return child._finish({**result, 'reconciled': True})
+    monkeypatch.setattr(Coordinator, 'run', run)
+    return calls, hooks
+
+
+@pytest.mark.parametrize('mode', ['no-llm', 'llm'])
+@pytest.mark.parametrize('failure', ['target-crash', 'other-crash', 'outcome-gap'])
+def test_synthesized_only_action_failure_retries_fresh_action_with_shared_budget(
+        worlds, tmp_path, monkeypatch, mode, failure):
+    from binradar.gpe_evaluation import NEUTRAL, Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        original = setup.actions[0].native
+        if failure != 'target-crash':
+            setup.actions[0].native = lambda spec, candidate: (original(spec, candidate)
+                if candidate.descriptor == NEUTRAL else
+                {'outcome': None if failure == 'outcome-gap' else Outcome('signal', 6)})
+        coordinator.search.update(mode=mode, fixed_first=False, provider_env='unused-provider.env')
+        assert coordinator._prepare()
+        assert not any(world.executions for world in setup.actions)
+        calls, hooks = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1]
+        assert [item[0] for item in hooks] == [0, 1]
+        assert result['candidate']['destination'] == 1 and result['status'] == 'evaluated'
+        assert result['candidate']['generation_id'] == setup.actions[1].generation.generation_id
+        assert result['candidate']['artifact']['path'] == str(setup.builds[1][1] / 'benign.brgpatched')
+        assert result['concrete_run'] == result['candidate']['concrete_run'] == str(coordinator.concrete_run)
+        assert result['budget']['evaluations'] == 2
+        assert result['budget']['evaluations'] == sum(
+            trial['result']['budget']['evaluations'] for trial in result['destination_search']['trials'])
+        assert result['budget']['evaluations'] <= coordinator.limits.max_evaluations
+        trials = result['destination_search']['trials']
+        assert trials[0]['limits']['max_evaluations'] == coordinator.limits.max_evaluations
+        assert trials[1]['limits']['max_evaluations'] == coordinator.limits.max_evaluations - 1
+        assert trials[0]['limits']['collect'] == coordinator.limits.collect
+        assert all(trial['limits']['end'] <= coordinator.limits.end for trial in trials)
+        assert len(setup.builds) == 2  # The unused third action is never built.
+        assert setup.actions[0].executions and setup.actions[1].executions
+        assert not setup.actions[2].executions
+        assert coordinator.processes == {}  # No second concrete or borrowed resident owner.
+        assert result['verified'] is False
+
+
+def test_missing_preflight_target_sample_does_not_spend_admissions_or_abort_full_search(
+        worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        monkeypatch.setattr(coordinator, '_destination_sample', lambda generation: [])
+        assert coordinator._prepare()
+        assert coordinator.journal.budget()['evaluations'] == 0
+        assert not any(world.executions for world in setup.actions)
+        # The full-search fixture supplies the now-available, independently
+        # warmed target. Only this evidence can support the eventual choice.
+        coordinator.search['fixed_first'] = False
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1] and result['candidate']['destination'] == 1
+        assert result['budget']['evaluations'] == 2
+
+
+def test_partial_fired_repair_with_required_outcome_gap_keeps_candidate(
+        worlds, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        for action in setup.actions:
+            action.admit(1, target=True)
+        setup.actions[0].native = lambda spec, candidate: {
+            'outcome': Outcome('normal', 128) if spec['id'] == 'system:1' else None}
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0] and result['candidate']['destination'] == 0
+        first = result['destination_search']['trials'][0]
+        qualification = result['candidate']['report']['qualification']
+        assert qualification['accepted'] and qualification['repairs'] == 1
+        assert qualification['required_gaps'] == 1 and first['result']['repaired']
+        assert result['budget']['evaluations'] == 1
+        assert result['coverage'] == 'partial' and result['verified'] is False
+        assert len(setup.builds) == 1
+
+
+def test_exhausted_synthesized_actions_retain_evaluation_without_claiming_repair(
+        worlds, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        for action in setup.actions:
+            action.native = lambda *_: {'outcome': Outcome('signal', 11)}
+        assert coordinator._prepare()
+        calls, hooks = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1, 2]
+        assert [item[0] for item in hooks] == [0, 1, 2]
+        assert result['status'] == 'evaluated' and result['candidate']['destination'] == 2
+        assert not result['candidate']['report']['qualification']['accepted']
+        assert result['verified'] is False
+        assert result['reason'] == 'destination-actions-exhausted'
+        assert result['budget']['evaluations'] == 3
+        assert all(not trial['result']['repaired'] for trial in result['destination_search']['trials'])
+
+
+@pytest.mark.parametrize('later', ['partial', 'no_candidate', 'infrastructure_error'])
+def test_later_failed_actions_cannot_erase_earlier_reconciled_candidate(
+        worlds, tmp_path, monkeypatch, later):
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        for action in setup.actions:
+            action.native = lambda *_: {'outcome': Outcome('signal', 11)}
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        finish = Coordinator._finish
+        def failed(child, result, **kwargs):
+            if child is not coordinator and child.generation.destination:
+                result = {**result, 'status': later, 'candidate': None,
+                          'reconciled': later == 'no_candidate', 'reason': 'later-action-unavailable'}
+            return finish(child, result, **kwargs)
+        monkeypatch.setattr(Coordinator, '_finish', failed)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1, 2]
+        assert result['candidate']['destination'] == result['destination_search']['result_index'] == 0
+        assert result['reconciled'] and not result['verified']
+        assert result['generation_id'] == setup.actions[0].generation.generation_id
+        first = json.loads((Path(result['destination_search']['trials'][0]['output']) / 'result.json').read_bytes())
+        assert result['final_epoch'] == first['final_epoch']
+        assert result['candidate'] == first['candidate'] and result['closure'] == first['closure']
+        assert result['budget']['evaluations'] == 3
+
+
+def test_exhausted_action_allowance_keeps_evaluated_candidate_and_runs_hook(
+        worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch, maximum=1) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        assert coordinator._prepare()
+        calls, hooks = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0] and result['budget']['evaluations'] == 1
+        assert result['status'] == 'evaluated' and result['candidate']['destination'] == 0
+        assert result['candidate']['report']['qualification']['target_failures'] == 1
+        assert result['reason'] == 'destination-search-budget-exhausted'
+        assert result['destination_search']['limited'] and result['verified'] is False
+        assert [item[0] for item in hooks] == [0]
+        assert len(setup.builds) == 1
+
+
+def test_guard_independent_preflight_stop_is_not_reexecuted_during_action_search(
+        worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch, normals=True) as setup:
+        coordinator = setup.coordinator
+        assert coordinator._prepare()
+        executions = [tuple(action.executions) for action in setup.actions]
+        calls, hooks = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1, 2] and result['candidate'] is None
+        assert [tuple(action.executions) for action in setup.actions] == executions
+        assert result['budget']['evaluations'] == 1
+
+
+def test_interrupted_full_action_search_resumes_same_admission_and_cumulative_limits(
+        worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch, maximum=4) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        assert coordinator._prepare()
+        stopped = []
+        def interrupt(child):
+            if not stopped:
+                stopped.append(child.limits)
+                raise KeyboardInterrupt
+        calls, hooks = controlled_action_searches(setup, monkeypatch, interrupt=interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            coordinator._coordinate_destinations()
+        first_executions = tuple(setup.actions[0].executions)
+        setup.clock.now += 2
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 0, 1]
+        assert tuple(setup.actions[0].executions) == first_executions
+        assert result['budget']['evaluations'] == 2
+        from dataclasses import asdict
+        assert result['destination_search']['trials'][0]['limits'] == asdict(stopped[0])
+        assert [item[0] for item in hooks] == [0, 1]
+
+
+def test_preflight_trap_remains_vetoed_by_later_search_on_same_generation(
+        worlds, tmp_path, monkeypatch):
+    import binradar.gpe_selection as selection
+    from binradar.general_patch import compile_patch
+    from taosc_llm.incremental.session import Session
+
+    from binradar.gpe_evaluation import NEUTRAL
+    guard = 'if (1 / rax == 1) goto error_handling;'
+    monkeypatch.setattr(selection, 'fixed_templates', lambda *args: (guard,))
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        original = setup.actions[0].native
+        setup.actions[0].native = lambda spec, candidate: (original(spec, candidate)
+            if candidate.descriptor == NEUTRAL else {'value': 0, 'outcome': None, 'capture': False})
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2])
+        setup.actions[0].native = original
+        state = coordinator.journal.get('destination_trials')
+        generation_id = setup.actions[0].generation.generation_id
+        assert state['trials'][0]['evaluations'][0]['decision']['traps'] == 1
+        vetoes = state['trap_vetoes'][generation_id]
+        world = setup.actions[0]
+        with Session(world.pool, epoch_id=world.pool.seal().epoch_id,
+                output=world.root / 'seeded-search', cache_dir=world.root / 'seeded-cache') as session:
+            result = session.search(mode='manual', statement=guard, timeout=5, trap_vetoes=vetoes)
+            assert result['candidate'] is None
+            assert session.evaluator.trap(compile_patch(guard, world.generation.plan))
+
+
+def test_fixed_accepted_first_action_does_not_prebuild_later_actions(worlds, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import NEUTRAL, Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        native = setup.actions[0].native
+        setup.actions[0].native = lambda spec, candidate: (native(spec, candidate)
+            if candidate.descriptor == NEUTRAL else {'outcome': Outcome('normal', 128)})
+        assert setup.coordinator._prepare()
+        assert len(setup.builds) == 1
+        calls, hooks = controlled_action_searches(setup, monkeypatch)
+        result = setup.coordinator._coordinate_destinations()
+        assert calls == [0] and len(setup.builds) == 1
+        assert [item[0] for item in hooks] == [0]
+        trial = result['destination_search']['trials'][0]
+        assert trial['limits']['max_evaluations'] == setup.coordinator.limits.max_evaluations - 1
+        assert trial['limits']['collect'] == setup.coordinator.limits.collect
+        assert result['candidate']['report']['qualification']['accepted']
+
+
+@pytest.mark.parametrize('boundary', ['collect', 'evaluations'])
+def test_middle_action_budget_cutoff_still_runs_paired_hook(worlds, tmp_path, monkeypatch, boundary):
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch,
+            maximum=2 if boundary == 'evaluations' else 16) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        for action in setup.actions:
+            action.native = lambda *_: {'outcome': Outcome('signal', 11)}
+        assert coordinator._prepare()
+        calls, hooks = controlled_action_searches(setup, monkeypatch)
+        hook = coordinator.post_reconcile_hook
+        def paired(child, result):
+            hook(child, result)
+            if boundary == 'collect' and child.generation.destination == 1:
+                setup.clock.now = coordinator.limits.collect
+        coordinator.post_reconcile_hook = paired
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1] and [item[0] for item in hooks] == [0, 1]
+        assert result['candidate']['destination'] == 1
+        assert result['destination_search']['limited'] and len(setup.builds) == 2
+
+
+def test_paired_repair_selects_same_middle_action_without_erasing_no_llm_evaluation(
+        worlds, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        for action in setup.actions:
+            action.native = lambda *_: {'outcome': Outcome('signal', 11)}
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        coordinator.post_reconcile_hook = lambda child, result: child.generation.destination == 1
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1] and len(setup.builds) == 2
+        assert result['destination_search']['selected'] == 1
+        assert result['candidate']['destination'] == 1
+        assert not result['candidate']['report']['qualification']['accepted']
+        assert not result['verified']
 
 
 @contextmanager

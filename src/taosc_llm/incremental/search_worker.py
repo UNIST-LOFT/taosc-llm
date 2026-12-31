@@ -112,15 +112,33 @@ class CoordinatedSession(Session):
             # Session.evaluate checks admission again. This reservation has
             # already been charged, so admit exactly this one call at the cap.
             self._reserved = True
+            started = time.monotonic()
+            self.evaluator.last_stats = {}
             try:
                 report = super().evaluate(statement, execute=True, origin=origin)
             finally:
                 self._reserved = False
+                cases = self.evaluator.last_stats.get('case_evaluations', 0)
+                if cases:
+                    cost = self.archive.state('case_cost', {'seconds': 0., 'cases': 0})
+                    cost['seconds'] += max(0., time.monotonic() - started)
+                    cost['cases'] += cases
+                    self.archive.set_state('case_cost', cost)
+            self.archive.set_state('cached_counts:' + candidate.id, {
+                domain: sum(row.domain == domain and row.outcome is not None and row.hits is not None
+                            for row in report.rows) for domain in ('system', 'function')})
             self._complete_reservation()
             self.emit('evaluated', self, report)
             return report
         self.boundary()
         return super().evaluate(statement, execute=False, origin=origin)
+
+    def _reconciliation_cost(self):
+        cost = self.archive.state('case_cost', {'seconds': 0., 'cases': 0})
+        return {'seconds_per_case': cost['seconds'] / cost['cases'] if cost['cases'] else 0.,
+                'cached_counts': [self.archive.state('cached_counts:' + candidate.id,
+                                                    {'system': 0, 'function': 0})
+                                  for candidate in self.archive.shortlist()]}
 
     def _admit_evaluation(self):
         self.boundary()
@@ -236,8 +254,10 @@ def main(argv=None):
                           'reports': current.archive.evaluations,
                           'spent_seconds': current.archive.state('spent_seconds', 0.0),
                           'incumbent': None if incumbent is None else incumbent.candidate.id,
+                          'incumbent_qualification': None if incumbent is None else incumbent.qualification,
                           'pending': current.archive.state('pending'),
-                          'recheck': current.archive.state('recheck'), 'verified': False}
+                          'recheck': current.archive.state('recheck'),
+                          'reconciliation_cost': current._reconciliation_cost(), 'verified': False}
                 if report is not None:
                     current.archive.set_state('coordinator_last_evaluation', {
                         'id': report.evaluation_id, 'candidate': report.candidate.id,

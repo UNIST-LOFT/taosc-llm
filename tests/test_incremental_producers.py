@@ -141,7 +141,7 @@ def _resolved_generation_plan(preparation, weakness=None):
 
 
 @pytest.mark.parametrize(('weakness', 'providers', 'statement'), [
-    ('CWE-805', {'heap': 'plt'}, 'if (heap_oob(mem[0])) goto error_handling;'),
+    ('CWE-805', {'heap': 'plt', 'projection': True}, 'if (heap_oob(mem[0])) goto error_handling;'),
     ('CWE-416', {'lifetime': True}, 'if (freed(mem[0])) goto error_handling;'),
     ('CWE-823', {'permissions': True}, 'if (access_denied(mem[0])) goto error_handling;'),
     ('CWE-369', {}, 'if (op[0] == 0) goto error_handling;'),
@@ -171,11 +171,18 @@ def test_generation_inputs_enable_only_weakness_capabilities(source, tmp_path, w
         if not enabled:
             with pytest.raises(ValueError):
                 compile_patch(f'if ({predicate}(mem[0])) goto error_handling;', plan)
-    assert not plan.projection and not plan.ranges
+    assert plan.projection == providers.get('projection', False)
+    assert not plan.ranges
+    projected = 'if (none(c, fits(c, rdi, 1))) goto error_handling;'
+    if plan.projection:
+        compile_patch(projected, plan)
+    else:
+        with pytest.raises(ValueError):
+            compile_patch(projected, plan)
 
 
 @pytest.mark.parametrize(('override', 'providers'), [
-    ('CWE-805', {'heap': 'plt'}),
+    ('CWE-805', {'heap': 'plt', 'projection': True}),
     ('CWE-416', {'lifetime': True}),
     ('CWE-823', {'permissions': True}),
     ('CWE-369', {}),
@@ -189,7 +196,7 @@ def test_generation_inputs_weakness_override_replaces_staged_providers(source, t
     preparation = Preparation(source, tmp_path / 'subject')
     preparation.stage_source()
     assert preparation.generation_inputs(override) == {'stack_size': 0, **providers}
-    assert preparation.generation_inputs() == {'stack_size': 0, 'heap': 'plt'}
+    assert preparation.generation_inputs() == {'stack_size': 0, 'heap': 'plt', 'projection': True}
     assert (preparation.workdir / 'weakness').read_text() == 'CWE-805\n'
     assert (source / 'weakness').read_text() == 'CWE-805\n'
 
@@ -241,7 +248,7 @@ def test_generation_inputs_resume_uses_frozen_metadata_not_live_init(source, tmp
     (source / 'stack-size').write_text('16\n')
     resumed = Preparation(source, tmp_path / 'subject')
     resumed.stage_source()
-    assert resumed.generation_inputs() == {'stack_size': 8192, 'heap': 'plt'}
+    assert resumed.generation_inputs() == {'stack_size': 8192, 'heap': 'plt', 'projection': True}
     assert resumed.generation_inputs('CWE-823') == {'stack_size': 8192, 'permissions': True}
     assert (source / 'weakness').read_text() == 'CWE-416\n'
     assert (source / 'stack-size').read_text() == '16\n'

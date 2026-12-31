@@ -21,7 +21,7 @@ from binradar import binradar_verifier as verifier
 from binradar import concrete_stream as concrete
 from binradar.binradar_capture import decompress_capture_bytes, read_compressed_capture
 from binradar.gpe_evaluation import (
-    BranchLog, Case, Evaluator, NEUTRAL, Oracle, Outcome, Selection, _identity,
+    BranchLog, Case, Evaluator, NEUTRAL, Oracle, Outcome, Selection, _identity, system_oracle,
 )
 from binradar.gpe_generation import _run_binding
 from binradar.gpe_replay import GPEReplayClient
@@ -75,7 +75,8 @@ class WarmRunner:
         self.pool = pool
         self.concrete_run = Path(concrete_run).resolve(strict=True)
         self.workers, self.timeout, self.memory_mb = workers, timeout, memory_mb
-        self.oracle, self.priority_ids = oracle, tuple(priority_ids)
+        self.oracle = system_oracle(pool.generation, oracle)
+        self.priority_ids = tuple(priority_ids)
         self._local = threading.local()
         self._futures = {}
         self._closed = False
@@ -239,8 +240,9 @@ class WarmRunner:
         record = result.recording
         log = record.branch_log if record is not None else None
         observed = record.outcome if record is not None else result.outcome
+        qasan = entry.case.oracle.kind == 'qasan-normal'
         neutral = {'alignment': 'normal' if classification == 'normal' else 'crash-outcome-only',
-                   'cross_engine_fault_identity': 'not-established',
+                   'cross_engine_fault_identity': 'same-engine' if qasan else 'not-established',
                    'outcome': _outcome(observed), 'oracle': asdict(entry.case.oracle),
                    'capture_available': record is not None and record.capture is not None,
                    'branches_complete': log is not None and log.complete,
@@ -254,18 +256,26 @@ class WarmRunner:
             if (record.completed and observed is not None and record.gap is None
                     and result.verdict in ('pass', 'fail')):
                 expected = 'normal' if classification == 'normal' else 'signal'
+                if qasan:
+                    expected = 'qasan-normal' if classification == 'normal' else 'qasan-crash'
                 if observed.kind != expected:
                     reason = 'neutral-outcome-category-drift'
+                elif qasan and classification == 'target_crash' and observed.value != entry.original['fault']:
+                    reason = 'neutral-fault-identity-drift'
                 elif log is not None and not log.branches:
                     reason = 'neutral-site-miss'
                 else:
                     state, reason = 'usable', None
+                    if qasan and classification == 'target_crash':
+                        neutral['alignment'] = 'exact-qasan-fault'
             else:
                 reason = record.gap or reason or 'incomplete-neutral-evidence'
                 if (record.capture is not None and record.capture
                         and (not log or not log.complete or 'incomplete' in reason
                              or 'truncat' in reason)):
                     state = 'truncated'
+        if qasan and state != 'usable':
+            neutral['alignment'] = 'unavailable'
         neutral['reason'] = reason
         return state, reason, neutral, result
 
