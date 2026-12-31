@@ -81,6 +81,7 @@ def test_tools_keep_gpe_polarity_and_do_not_execute():
     'if (obs[0] == 0) goto error_handling;',
     'if (false && freed(mem[0])) goto error_handling;',
     'if (none(c, fits(c, rdi, 1))) goto error_handling;',
+    'if (false && none(c, fits(c, r12, 8 * rdx))) goto error_handling;',
     'if (freed_range(rdi, 4)) goto error_handling;',
     'if (rax) goto error_handling;', 'rax == 0',
     'if (true) goto another_label;',
@@ -124,6 +125,9 @@ def test_nonportable_folded_address_cuts_are_rejected(statement):
     '(i64(rax) & i64(0x200001000)) == i64(0x200001000)',
     'rax * 4 < rbx', 'none(c, fits(c, rdi, rdx))',
     'freed_range(rdi, rdx)', 'valid(obs[0]) && obs[0] == 0',
+    'valid(obs[0]) && obs[0] > rdx / 8',
+    'valid(obs[0]) && obs[0] != 0 && (mul_overflow(8, obs[0]) || '
+    'none(c, fits(c, r12, 8 * obs[0])))',
 ])
 def test_masks_relations_and_declared_gpe_capabilities_are_not_address_cuts(expression):
     plan = Plan(projection=True, observation_count=1, ranges=(('rdi', 'rdx'),))

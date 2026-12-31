@@ -23,6 +23,9 @@ from .model import Candidate, Report, Row
 from .store import CaseEntry, EvidencePool
 
 
+_NO_LLM_ALGORITHM = 'gpe-beam-atoms-v3'
+
+
 class SearchLimit(EvaluationStopped):
     """No new evaluation may be admitted; completed evidence remains usable."""
 
@@ -477,7 +480,8 @@ class Session:
                         return
 
     def _begin_sweep(self, mode, weakness, fixed_first, max_atoms, beam_width):
-        key = _digest([self.epoch_id, mode, weakness, fixed_first, max_atoms, beam_width])
+        algorithm = _NO_LLM_ALGORITHM if mode == 'no-llm' else mode
+        key = _digest([self.epoch_id, mode, weakness, fixed_first, max_atoms, beam_width, algorithm])
         if key != self._sweep_key:
             self._sweep_key = key
             self._settled = set(self.archive._db.execute(
@@ -659,7 +663,7 @@ class Session:
                         self._admit_evaluation()
                         if self._proposal_frontier is None:
                             self._proposal_frontier = iter(proposals(self.generation.plan, self.samples(),
-                                observation_widths=tuple(slot['width'] for slot in self.generation.observation_slots),
+                                observation_slots=self.generation.observation_slots,
                                 max_atoms=max_atoms, beam_width=beam_width, deadline=lambda: self._deadline))
                         if self._next_proposal is None:
                             try:
@@ -749,7 +753,7 @@ class Session:
             "SELECT 1 FROM reports WHERE epoch_id=? AND mode='host' LIMIT 1",
             (self.epoch_id,)).fetchone() is None)
         policy = {'algorithm': ('fixed-templates-v1' if fixed_only else {
-                                'no-llm': 'gpe-beam-atoms-v1', 'llm': 'pi-gpe-v1',
+                                'no-llm': _NO_LLM_ALGORITHM, 'llm': 'pi-gpe-v1',
                                 'manual': 'manual-gpe-v1'}[mode]),
                   'staged_control_algorithm': 'stratified-v2', 'fixed_first': fixed_first,
                   'caps': {'max_evaluations': max_evaluations, 'max_atoms': max_atoms,

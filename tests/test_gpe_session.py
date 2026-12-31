@@ -410,6 +410,69 @@ def test_no_llm_uses_frozen_stack_observations_with_zero_raw_extent(worlds):
         assert [evaluate_program(program, hit) for hit in hits] == [int(case.scope == 'target')]
 
 
+@pytest.mark.parametrize('old_algorithm', ['gpe-beam-atoms-v1', 'gpe-beam-atoms-v2'])
+def test_scaled_search_uses_frozen_inventory_and_reopens_under_new_algorithm(worlds, old_algorithm):
+    plan = Plan(observation_count=3)
+    slots = (
+        {'id': 0, 'kind': 'heap_meta', 'meta_op': 'obj_size',
+         'root': {'kind': 'reg', 'reg': 'r12'}, 'offsets': [], 'width': 8, 'signed': False},
+        {'id': 1, 'kind': 'heap_meta', 'meta_op': 'obj_remaining',
+         'root': {'kind': 'reg', 'reg': 'r12'}, 'offsets': [], 'width': 8, 'signed': False},
+        {'id': 2, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+         'offsets': [16], 'width': 4, 'signed': False},
+    )
+    world = worlds(plan=plan, observation_slots=slots)
+    world.admit(target=True, observations=(100, 40, 6))
+    world.admit(observations=(100, 48, 6))
+    world.admit(observations=(100, 48, 0), observation_status=(0, 0, 2))
+    session = world.session()
+    guard = statement('valid(obs[2]) && valid(obs[1]) && obs[2] > obs[1] / 8')
+    from taosc_llm.incremental.model import Candidate
+    candidate = Candidate.create(session.pool, guard, 'no-llm')
+    # Old settled IDs must not settle the reordered frontier. v1 predates
+    # explicit algorithm identities in the traversal key; v2 includes one.
+    old_settings = [session.epoch_id, 'no-llm', None, False, 16, 2]
+    old_sweep = _digest(old_settings + ([old_algorithm] if old_algorithm.endswith('v2') else []))
+    with session.archive._db:
+        session.archive._db.execute('INSERT INTO proposal_traversal VALUES (?,?,?)',
+                                   (old_sweep, 'no-llm', candidate.id))
+    session.evaluate(statement('false'), origin='manual')
+    session.archive.set_state('spent_seconds', 3.0)
+    session.archive.set_state('search_policy', {'algorithm': old_algorithm})
+    executions = list(world.executions)
+    session.close()
+    session = world.session()
+    blocked = session.search(mode='no-llm', fixed_first=False, max_atoms=16,
+                             beam_width=2, max_evaluations=1, timeout=10)
+    assert blocked['reason'] == 'cumulative evaluation limit reached'
+    assert blocked['evaluations'] == 1 and world.executions == executions
+    assert blocked['spent_seconds'] >= 3.0
+    spent = blocked['spent_seconds']
+    blocked_time = session.search(mode='no-llm', fixed_first=False, max_atoms=16,
+                                  beam_width=2, max_evaluations=2, timeout=2)
+    assert blocked_time['reason'] == 'search admission deadline reached'
+    assert blocked_time['evaluations'] == 1 and world.executions == executions
+    result = session.search(mode='no-llm', fixed_first=False, max_atoms=16,
+                            beam_width=2, max_evaluations=2, timeout=10)
+    assert result['status'] == 'evaluated' and result['evaluations'] == 2
+    assert result['spent_seconds'] >= spent
+    assert result['search_policy']['algorithm'] == 'gpe-beam-atoms-v3'
+    assert session.incumbent.descriptor == compile_patch(guard, plan)
+    assert session.incumbent.qualification['accepted']
+    validate_publication(session, result['candidate'])
+    executions = list(world.executions)
+    spent = result['spent_seconds']
+    session.close()
+    resumed = world.session()
+    again = resumed.search(mode='no-llm', fixed_first=False, max_atoms=16,
+                           beam_width=2, max_evaluations=3, timeout=10)
+    assert again['reason'] == 'observed-epoch-optimum'
+    assert again['evaluations'] == 2 and world.executions == executions
+    assert again['spent_seconds'] >= spent
+    assert again['search_policy']['algorithm'] == 'gpe-beam-atoms-v3'
+    validate_publication(resumed, again['candidate'])
+
+
 def test_all_fixed_failures_still_allow_real_no_llm_refinement_and_publication(worlds):
     first, later = worlds(), worlds(destination=1)
     for world in (first, later):

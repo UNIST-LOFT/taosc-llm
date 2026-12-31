@@ -34,6 +34,26 @@ def frame(plan, *, registers=None, **kwargs):
     return Frame(plan, **values)
 
 
+def observation_slots(plan, widths):
+    return tuple({'id': index, 'kind': 'deref_chain',
+                  'root': {'kind': 'reg', 'reg': 'rsp'}, 'offsets': [16 + index * 8],
+                  'width': width, 'signed': bool(plan.signed_observations & (1 << index))}
+                 for index, width in enumerate(widths))
+
+
+def allocation_slots(*, offset=16, register='r12', projection=True):
+    plan = Plan(observation_count=3, projection=projection)
+    slots = (
+        {'id': 0, 'kind': 'heap_meta', 'meta_op': 'obj_size',
+         'root': {'kind': 'reg', 'reg': register}, 'offsets': [], 'width': 8, 'signed': False},
+        {'id': 1, 'kind': 'heap_meta', 'meta_op': 'obj_remaining',
+         'root': {'kind': 'reg', 'reg': register}, 'offsets': [], 'width': 8, 'signed': False},
+        {'id': 2, 'kind': 'deref_chain', 'root': {'kind': 'reg', 'reg': 'rsp'},
+         'offsets': [offset], 'width': 4, 'signed': False},
+    )
+    return plan, slots
+
+
 def test_mask_composition_retains_visited_traps_and_operand_order():
     # Exhaust the three-valued truth table; 2 must never become truthy.
     for left, right in product(range(3), repeat=2):
@@ -131,7 +151,8 @@ def test_observation_leaf_widths_preserve_unsigned_type_and_signed_mask(width):
     target = frame(plan, observations=(sign, _U64))
     normal = frame(plan, observations=(sign - 1, 1))
     output = list(proposals(plan, [('target', target), ('normal', normal)],
-                            observation_widths=(width, width), max_atoms=256, beam_width=2))
+                            observation_slots=observation_slots(plan, (width, width)),
+                            max_atoms=256, beam_width=2))
     negative = statement(f'sext(obs[0],{width * 8}) < 0')
     assert negative in output and statement('obs[1] < 0') in output
     assert predict(plan, negative, [target, normal]) == Prediction(1, 0, 2)
@@ -141,10 +162,22 @@ def test_observation_leaf_widths_preserve_unsigned_type_and_signed_mask(width):
 
 
 @pytest.mark.parametrize('count,widths', [(2, (4,)), (1, (4, 2)), (0, (4,))])
-def test_widths_must_account_for_exactly_the_frozen_observations(count, widths):
+def test_recipes_must_account_for_exactly_the_frozen_observations(count, widths):
     plan = Plan(observation_count=count)
-    with pytest.raises(ValueError, match='observation_widths'):
-        next(proposals(plan, [('target', frame(plan))], observation_widths=widths))
+    with pytest.raises(ValueError, match='observation_slots'):
+        next(proposals(plan, [('target', frame(plan))],
+                       observation_slots=observation_slots(plan, widths)))
+
+
+@pytest.mark.parametrize('change', [
+    {'signed': True}, {'signed': 0}, {'id': 1}, {'id': False}, {'width': 3}, {'width': True},
+])
+def test_recipe_types_and_signed_mask_must_match_the_frozen_plan(change):
+    plan = Plan(observation_count=1)
+    slots = observation_slots(plan, (4,))
+    slots = ({**slots[0], **change},)
+    with pytest.raises(ValueError, match='observation_slots'):
+        next(proposals(plan, [('target', frame(plan))], observation_slots=slots))
 
 
 def test_capability_absence_does_not_disable_scalar_search_or_invent_inputs():
@@ -227,13 +260,14 @@ def test_search_finds_disjunction_without_rewriting_error_edge_polarity():
     assert "||" in output[0]
 
 
-@pytest.mark.parametrize('observation_widths', [(), (4,)])
-def test_search_keeps_trapping_atom_for_safe_ordered_refinement(observation_widths):
+@pytest.mark.parametrize('widths', [None, (4,)])
+def test_search_keeps_trapping_atom_for_safe_ordered_refinement(widths):
     plan = Plan(observation_count=1)
     samples = [("target", frame(plan, observations=(0,))),
                ("normal", frame(plan, observation_status=(1,))),
                ("normal", frame(plan, observations=(7,)))]
-    output = list(proposals(plan, samples, observation_widths=observation_widths,
+    slots = None if widths is None else observation_slots(plan, widths)
+    output = list(proposals(plan, samples, observation_slots=slots,
                             max_atoms=96, beam_width=4))
     assert predict(plan, output[0], (hit for _, hit in samples)) == Prediction(1, 0, 3)
     assert statement("obs[0] == 0") in output  # raw atom traps on the middle hit
@@ -268,11 +302,20 @@ def test_deadline_leaves_a_proposal_ready_before_actual_evaluation_cutoff(monkey
 
 @pytest.mark.parametrize("arrival", [0.03, 0.06])
 @pytest.mark.parametrize("max_atoms", [1, 10000])
+@pytest.mark.parametrize('source', ['observation', 'operand', 'provider'])
+@pytest.mark.parametrize('host_sliced', [False, True])
 def test_slow_sample_keeps_completed_atom_without_work_after_preparation_cutoff(
-        monkeypatch, arrival, max_atoms):
-    plan = Plan(observation_count=1)
-    target = frame(plan, observations=(0,))
-    normal = frame(plan, observations=(7,))
+        monkeypatch, arrival, max_atoms, source, host_sliced):
+    plan, slots = allocation_slots(projection=False)
+    if source == 'operand':
+        plan = replace(plan, operands=(Operand('reg', width=4, index=2),))
+    elif source == 'provider':
+        plan = replace(plan, memory_count=1, heap_mask=1)
+    target = frame(plan, observations=(0, 40, 6),
+                   **({'heap': 1} if source == 'provider' else {}))
+    normal = frame(plan, observations=(7, 48, 6), operands=(7,) * len(plan.operands))
+    seed = {'observation': 'obs[0] == 0', 'operand': 'op[0] == 0',
+            'provider': 'heap_oob(mem[0])'}[source]
     clock = [0.0]
     consumed = []
     work_times = []
@@ -301,11 +344,19 @@ def test_slow_sample_keeps_completed_atom_without_work_after_preparation_cutoff(
         patch.setattr(gpe, "monotonic", lambda: clock[0])
         patch.setattr(gpe, "compile_patch", compile_candidate)
         patch.setattr(gpe, "evaluate_program", evaluate_candidate)
-        output = list(proposals(plan, samples(), max_atoms=max_atoms, deadline=0.05))
+        deadline = (lambda: 0.05) if host_sliced else 0.05
+        iterator = proposals(plan, samples(), observation_slots=slots,
+                             max_atoms=max_atoms, deadline=deadline)
+        if host_sliced:
+            output = [next(iterator)]
+            with pytest.raises(gpe.ProposalPreparationTimeout):
+                next(iterator)
+        else:
+            output = list(iterator)
     assert consumed == ["target", "normal", "late"]
     assert work_times and all(when < 0.025 for when in work_times)
-    if arrival < 0.05:
-        assert len(output) == 1
+    if host_sliced or arrival < 0.05:
+        assert output == [statement(seed)]
         assert predict(plan, output[0], [target, normal]) == Prediction(1, 0, 2)
     else:
         assert output == []
@@ -348,6 +399,211 @@ def test_proposals_follow_prediction_quality_not_discovery_order():
                           (1 & ~prediction.truth).bit_count(),
                           (prediction.truth & 4).bit_count()))
     assert qualities == sorted(qualities)
+
+
+@pytest.mark.parametrize('count,capacity,statuses,expected', [
+    (5, 40, (0, 0, 0), 0), (6, 40, (0, 0, 0), 1),
+    (0, 0, (0, 0, 0), 0), (_U64, _U64, (0, 0, 0), 1),
+    (_U64 // 8, _U64, (0, 0, 0), 0),
+    (50, 40, (0, 1, 0), 0), (50, 40, (0, 0, 2), 0),
+])
+def test_scaled_division_is_unsigned_overflow_free_and_status_guarded(count, capacity, statuses, expected):
+    plan, slots = allocation_slots()
+    slots = (*slots[:2], {**slots[2], 'width': 8})
+    atom = next(atom for atom in gpe._scaled_atoms(plan, slots)
+                if atom.hypothesis == 'remaining-capacity' and atom.scale == 8)
+    values = tuple(0 if status else value
+                   for value, status in zip((capacity, capacity, count), statuses))
+    hit = frame(plan, observations=values, observation_status=statuses)
+    assert predict(plan, statement(atom.expression), [hit]) == Prediction(expected, 0, 1)
+
+
+def test_scaled_bound_missing_status_is_not_a_known_unavailable_value():
+    plan, slots = allocation_slots(projection=False)
+    atom = next(atom for atom in gpe._scaled_atoms(plan, slots) if atom.scale == 8)
+    hit = frame(plan, observations=(40, 40, 50), observation_status=())
+    with pytest.raises(ValueError, match='missing captured'):
+        predict(plan, statement(atom.expression), [hit])
+
+
+@pytest.mark.parametrize('register', ['r12', 'r9'])
+def test_scaled_projection_uses_actual_pointer_and_keeps_total_size_weaker(register):
+    plan, slots = allocation_slots(register=register)
+    slots = (*slots[:2], {**slots[2], 'width': 8})
+    atoms = list(gpe._scaled_atoms(plan, slots))
+    projection = next(atom for atom in atoms if atom.hypothesis == 'projected-range' and atom.scale == 8)
+    remaining = next(atom for atom in atoms if atom.hypothesis == 'remaining-capacity' and atom.scale == 8)
+    total = next(atom for atom in atoms if atom.hypothesis == 'total-size-weaker' and atom.scale == 8)
+    objects = [(0, 0)] * 256
+    objects[255] = (100, 200)
+    hit = frame(plan, registers={register: 196}, observations=(100, 4, 1), projection=tuple(objects))
+    assert f'fits(c, {register},' in projection.expression
+    assert predict(plan, statement(projection.expression), [hit]) == Prediction(1, 0, 1)
+    assert predict(plan, statement(remaining.expression), [hit]) == Prediction(1, 0, 1)
+    assert predict(plan, statement(total.expression), [hit]) == Prediction(0, 0, 1)
+    # Zero is not a range violation, even when no object can witness the pointer.
+    zero = replace(hit, observations=(100, 4, 0), projection=((0, 0),) * 256)
+    invalid = replace(zero, observation_status=(0, 0, 1))
+    overflow = replace(hit, observations=(_U64, _U64, _U64), projection=None)
+    assert predict(plan, statement(projection.expression), [zero, invalid, overflow]) == Prediction(4, 0, 3)
+    # Exactly the remaining capacity is allowed by both independent hypotheses.
+    equal = replace(hit, observations=(100, 8, 1), regs=tuple(192 if i == gpe._REGISTERS.index(register)
+                                                         else value for i, value in enumerate(hit.regs)))
+    assert predict(plan, statement(projection.expression), [equal]) == Prediction(0, 0, 1)
+
+
+@pytest.mark.parametrize('offsets', [[0], [8, 0], [8, 16, 0]])
+def test_multihop_bound_does_not_project_the_register_at_the_start_of_the_chain(offsets):
+    plan, slots = allocation_slots()
+    slots = tuple({**slot, 'offsets': offsets} if slot['kind'] == 'heap_meta' else slot for slot in slots)
+    atoms = list(gpe._scaled_atoms(plan, slots))
+    assert {atom.hypothesis for atom in atoms} == {'remaining-capacity', 'total-size-weaker'}
+    assert {atom.scale for atom in atoms} == {1, 2, 4, 8}
+
+
+def test_missing_projection_omits_only_projection_and_private_toggle_preserves_ordinary_search():
+    plan, slots = allocation_slots(projection=False)
+    samples = [('target', frame(plan, observations=(100, 40, 50))),
+               ('normal', frame(plan, observations=(100, 40, 1)))]
+    atoms = list(gpe._scaled_atoms(plan, slots))
+    scaled = list(proposals(plan, samples, observation_slots=slots, max_atoms=16, beam_width=2))
+    ordinary = list(proposals(plan, samples, observation_slots=slots, _scaled_bounds=False,
+                              max_atoms=16, beam_width=2))
+    assert not any(atom.hypothesis == 'projected-range' for atom in atoms)
+    bound = statement(next(atom.expression for atom in atoms if atom.scale == 8
+                           and atom.hypothesis == 'remaining-capacity'))
+    assert bound in scaled and bound not in ordinary
+    assert ordinary == list(proposals(plan, samples, max_atoms=16, beam_width=2))
+    assert predict(plan, bound, [hit for _, hit in samples]) == Prediction(1, 0, 2)
+
+
+def test_scaled_inventory_prioritizes_direct_rsp_counts_and_short_bounds_with_distinct_budget():
+    plan = Plan(observation_count=14, signed_observations=1 << 2, projection=True)
+    _, basic = allocation_slots()
+    slots = [dict(basic[0], id=0, offsets=[8, 16]),
+             dict(basic[2], id=1, root={'kind': 'reg', 'reg': 'rbp'}),
+             dict(basic[2], id=2, signed=True),
+             dict(basic[1], id=3, meta_op='is_live'),
+             dict(basic[2], id=4),
+             dict(basic[2], id=5, kind='reg', root={'kind': 'reg', 'reg': 'r12'}, offsets=[])]
+    slots.extend(dict(basic[1], id=index, offsets=[] if index == 13 else [index * 8])
+                 for index in range(6, 14))
+    atoms = list(gpe._scaled_atoms(plan, tuple(slots)))
+    assert len(atoms) == len({atom.descriptor for atom in atoms}) == 32
+    assert [(atom.count_slot, atom.bound_slot, atom.scale) for atom in atoms[:4]] == [
+        (4, 13, scale) for scale in (1, 2, 4, 8)]
+    assert all(atom.count_slot not in (0, 2, 3, 5) for atom in atoms)
+    scale_one = atoms[0]
+    assert scale_one.descriptor == compile_patch(statement(
+        'valid(obs[4]) && valid(obs[13]) && obs[4] > obs[13]'), plan)
+    assert ' / 1' not in scale_one.expression
+
+
+def test_scaled_diagonals_reach_second_buffer_before_count_aliases_or_deep_bounds():
+    _, basic = allocation_slots()
+    plan = Plan(observation_count=11, projection=True)
+    slots = (
+        dict(basic[1], id=0, root={'kind': 'reg', 'reg': 'r13'}),
+        dict(basic[1], id=1, root={'kind': 'reg', 'reg': 'r13'}, width=4),
+        dict(basic[1], id=2),
+        dict(basic[1], id=3, root={'kind': 'reg', 'reg': 'r15'}, offsets=[8]),
+        dict(basic[0], id=4),
+        dict(basic[2], id=5),
+        dict(basic[2], id=6, width=8),
+        dict(basic[2], id=7, offsets=[32]),
+        dict(basic[2], id=8, offsets=[48]),
+        dict(basic[2], id=9, offsets=[64]),
+        dict(basic[2], id=10, kind='reg', root={'kind': 'reg', 'reg': 'rcx'}, offsets=[]),
+    )
+    atoms = list(gpe._scaled_atoms(plan, slots))
+    assert len(atoms) == len({atom.descriptor for atom in atoms}) == 32
+    assert {atom.count_slot for atom in atoms} == {5, 7}
+    assert not any(atom.bound_slot in (3, 4) for atom in atoms)
+    objects = ((100, 140), (1000, 1100)) + ((0, 0),) * 254
+    target = frame(plan, registers={'r12': 100, 'r13': 1000}, projection=objects,
+                   observations=(100, 100, 40, 100, 100, 6, 6, 0, 0, 0, 0))
+    normal = replace(target, observations=(100, 100, 48, 100, 100, 6, 6, 0, 0, 0, 0),
+                     projection=((100, 148),) + objects[1:])
+    output = list(proposals(plan, [('target', target), ('normal', normal)],
+                            observation_slots=slots, max_atoms=64, beam_width=2))
+    for hypothesis in ('remaining-capacity', 'projected-range'):
+        actual = next(atom for atom in atoms if atom.count_slot == 5 and atom.bound_slot == 2
+                      and atom.scale == 8 and atom.hypothesis == hypothesis)
+        guard = statement(actual.expression)
+        assert predict(plan, guard, [target, normal]) == Prediction(1, 0, 2)
+        assert guard in output
+
+
+@pytest.mark.parametrize('source', ['operand', 'provider'])
+def test_reduced_scaled_budget_keeps_ordinary_seed_and_both_scale_eight_hypotheses(source):
+    plan, slots = allocation_slots()
+    if source == 'operand':
+        plan = replace(plan, operands=(Operand('reg', width=4, index=2),))
+        seed = statement('op[0] == 0')
+    else:
+        plan = replace(plan, memory_count=1, heap_mask=1)
+        seed = statement('heap_oob(mem[0])')
+    target = frame(plan, registers={'r12': 100}, observations=(100, 40, 6),
+                   projection=((100, 140),) + ((0, 0),) * 255,
+                   **({'heap': 1} if source == 'provider' else {}))
+    normal = replace(target, observations=(100, 48, 6),
+                     operands=(7,) * len(plan.operands), heap=0 if plan.heap_mask else None,
+                     projection=((100, 148),) + ((0, 0),) * 255)
+    samples = [('target', target), ('normal', normal)]
+    assert list(proposals(plan, samples, observation_slots=slots, max_atoms=1)) == [seed]
+    output = list(proposals(plan, samples, observation_slots=slots, max_atoms=16, beam_width=2))
+    assert seed in output
+    for atom in gpe._scaled_atoms(plan, slots):
+        if atom.bound_slot == 1 and atom.scale == 8:
+            assert statement(atom.expression) in output
+
+
+def test_other_unsigned_scalars_use_only_residual_budget_and_scaled_atoms_share_the_cap(monkeypatch):
+    _, basic = allocation_slots(projection=False)
+    plan = Plan(observation_count=4)
+    slots = (*basic, dict(basic[2], id=3, kind='reg',
+                          root={'kind': 'reg', 'reg': 'rcx'}, offsets=[]))
+    inventory = list(gpe._scaled_atoms(plan, slots))
+    assert [atom.count_slot for atom in inventory] == [2] * 8 + [3] * 8
+    assert {atom.scale for atom in inventory if atom.count_slot == 3} == {1, 2, 4, 8}
+    decoded = []
+    decode = gpe.decode_program
+
+    def counted(descriptor, frozen_plan):
+        decoded.append(descriptor)
+        return decode(descriptor, frozen_plan)
+
+    monkeypatch.setattr(gpe, 'decode_program', counted)
+    list(proposals(plan, [('target', frame(plan, observations=(100, 40, 50, 50)))],
+                   observation_slots=slots, max_atoms=9, beam_width=2))
+    assert len(decoded) == len(set(decoded)) == 9
+    assert set(decoded) & {atom.descriptor for atom in inventory} == {
+        atom.descriptor for atom in inventory[:4]}
+
+
+@pytest.mark.parametrize('subject,offset,normal_count', [
+    ('42489565', 16, None), ('42518516', 32, 50), ('42491698', 16, 1),
+])
+@pytest.mark.parametrize('max_atoms,beam_width', [(1024, 12), (16, 2)])
+def test_recorded_shape_fixtures_reach_scale_eight_without_claiming_normal_separation(
+        subject, offset, normal_count, max_atoms, beam_width):
+    # Controlled scalar/projection parity only, not archived frames or repair evidence.
+    plan, slots = allocation_slots(offset=offset)
+    objects = [(0, 0)] * 256
+    objects[255] = (100, 140)
+    target = frame(plan, registers={'r12': 100}, observations=(40, 40, 50), projection=tuple(objects))
+    samples = [('target', target)]
+    if normal_count is not None:
+        samples.append(('normal', replace(target, observations=(40, 40, normal_count))))
+    guards = list(proposals(plan, samples, observation_slots=slots,
+                            max_atoms=max_atoms, beam_width=beam_width))
+    guard = statement('valid(obs[2]) && valid(obs[1]) && obs[2] > obs[1] / 8')
+    assert guard in guards, subject
+    expected = 3 if normal_count == 50 else 1
+    assert predict(plan, guard, [hit for _, hit in samples]) == Prediction(expected, 0, len(samples))
+    if normal_count == 50:
+        assert all(predict(plan, proposal, [target, samples[1][1]]).truth in (0, 3)
+                   for proposal in guards)
 
 
 def test_invalid_label_or_foreign_plan_is_not_a_negative_sample():

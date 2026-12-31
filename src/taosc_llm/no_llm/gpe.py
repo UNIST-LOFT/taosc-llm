@@ -8,7 +8,7 @@ from an earlier epoch are never permanently excluded.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import zip_longest
+from itertools import groupby, zip_longest
 from time import monotonic
 from typing import Callable, Iterable, Iterator
 
@@ -90,9 +90,127 @@ class _Candidate:
     nodes: int = 1
 
 
+@dataclass(frozen=True, slots=True)
+class _ScaledAtom:
+    expression: str
+    descriptor: bytes
+    hypothesis: str
+    count_slot: int
+    bound_slot: int
+    scale: int
+
+
+def _observation_widths(plan: Plan, observation_slots) -> tuple[int, ...]:
+    if observation_slots is None:
+        return ()
+    if len(observation_slots) != plan.observation_count:
+        raise ValueError('observation_slots must match the frozen observation count')
+    signed_mask = 0
+    for index, slot in enumerate(observation_slots):
+        if (type(slot.get('id')) is not int or slot['id'] != index
+                or type(slot.get('width')) is not int or slot['width'] not in (1, 2, 4, 8)
+                or type(slot.get('signed')) is not bool):
+            raise ValueError('observation_slots require ordered IDs, widths and explicit signedness')
+        signed_mask |= int(slot['signed']) << index
+    if signed_mask != plan.signed_observations:
+        raise ValueError('observation_slots disagree with the frozen signed mask')
+    return tuple(slot['width'] for slot in observation_slots)
+
+
+def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
+    """Bounded internal inventory; labels describe hypotheses, not runtime facts."""
+    if observation_slots is None:
+        return
+    bounds = [slot for slot in observation_slots if slot['kind'] == 'heap_meta'
+              and slot.get('meta_op') in ('obj_remaining', 'obj_size') and not slot['signed']]
+
+    def bound_priority(slot):
+        return (slot['meta_op'] != 'obj_remaining',
+                len(slot.get('offsets', ())),
+                slot.get('root', {}).get('kind') != 'reg')
+
+    bounds.sort(key=lambda slot: (*bound_priority(slot), slot['id']))
+
+    def scalar_count(slot):
+        if (slot['signed'] or slot['kind'] not in ('reg', 'global', 'deref_chain')
+                or slot.get('semantic_kind') not in (None, 'scalar', 'size_or_index')):
+            return False
+        # A value also used as the pointer of an admitted bound is not a count.
+        for bound in bounds:
+            if slot.get('root') != bound.get('root'):
+                continue
+            offsets = slot.get('offsets', ())
+            if ((slot['kind'] == 'reg' and not bound.get('offsets'))
+                    or (slot['kind'] == 'deref_chain' and offsets == bound.get('offsets'))):
+                return False
+        return True
+
+    counts = [(slot['kind'] == 'deref_chain'
+               and slot.get('root') == {'kind': 'reg', 'reg': 'rsp'}
+               and len(slot.get('offsets', ())) == 1, slot)
+              for slot in observation_slots if scalar_count(slot)]
+    def distinct_paths_first(slots):
+        paths, distinct, aliases = [], [], []
+        for slot in slots:
+            # Width variants stay eligible, but do not monopolize early pairs.
+            path = (slot['kind'], slot.get('root'), slot.get('offsets', ()))
+            if path in paths:
+                aliases.append(slot)
+            else:
+                paths.append(path)
+                distinct.append(slot)
+        return distinct + aliases
+
+    def pairs():
+        # Finish direct RSP hypotheses before weaker scalar sources. Within
+        # each bound tier, diagonals advance both counts and bounds instead of
+        # exhausting the entire scaled budget on the first bound.
+        for preferred in (True, False):
+            ordered_counts = distinct_paths_first(
+                count for direct, count in counts if direct == preferred)
+            if not ordered_counts:
+                continue
+            for _, tier in groupby(bounds, key=bound_priority):
+                ordered_bounds = distinct_paths_first(tier)
+                for diagonal in range(len(ordered_counts) + len(ordered_bounds) - 1):
+                    start = max(0, diagonal - len(ordered_bounds) + 1)
+                    stop = min(diagonal + 1, len(ordered_counts))
+                    for index in range(start, stop):
+                        yield ordered_counts[index], ordered_bounds[diagonal - index]
+
+    seen = set()
+    for count, bound in pairs():
+        source, capacity = f"obs[{count['id']}]", f"obs[{bound['id']}]"
+        hypothesis = ('remaining-capacity' if bound['meta_op'] == 'obj_remaining'
+                      else 'total-size-weaker')
+        root = bound.get('root', {})
+        pointer = (root.get('reg') if plan.projection and root.get('kind') == 'reg'
+                   and not bound.get('offsets') else None)
+        # Complete each four-scale hypothesis before visiting bound aliases.
+        for projected in (False, True):
+            if projected and pointer is None:
+                continue
+            for scale in (1, 2, 4, 8):
+                if projected:
+                    fits = f"none(c, fits(c, {pointer}, {source}))" if scale == 1 else (
+                        f"(mul_overflow({scale}, {source}) || "
+                        f"none(c, fits(c, {pointer}, {scale} * {source})))")
+                    expression = f"valid({source}) && {source} != 0 && {fits}"
+                else:
+                    limit = capacity if scale == 1 else f"{capacity} / {scale}"
+                    expression = f"valid({source}) && valid({capacity}) && {source} > {limit}"
+                descriptor = compile_patch(_statement(expression), plan)
+                if descriptor in seen:
+                    continue
+                seen.add(descriptor)
+                yield _ScaledAtom(expression, descriptor,
+                                  'projected-range' if projected else hypothesis,
+                                  count['id'], bound['id'], scale)
+                if len(seen) == 32:
+                    return
+
+
 def _scalars(plan: Plan, observation_widths: tuple[int, ...]) -> list[_Scalar]:
-    if observation_widths and len(observation_widths) != plan.observation_count:
-        raise ValueError('observation_widths must match the frozen observation count')
     # Decoded inputs and observations precede generic registers at small budgets.
     result = [_Scalar(f"op[{i}]", status=True, bits=operand.width * 8)
               for i, operand in enumerate(plan.operands)]
@@ -243,19 +361,41 @@ def _atoms(plan: Plan, frames: tuple[Frame, ...], scalars: list[_Scalar]) -> Ite
     yield from projection
 
 
+def _interleaved_atoms(plan, frames, scalars, observation_slots, scaled_bounds):
+    ordinary = iter(_atoms(plan, frames, scalars))
+    if scaled_bounds:
+        scaled = iter(_scaled_atoms(plan, observation_slots))
+        while True:
+            for _ in range(4):
+                expression = next(ordinary, None)
+                if expression is not None:
+                    yield expression
+            for _ in range(4):
+                atom = next(scaled, None)
+                if atom is None:
+                    yield from ordinary
+                    return
+                yield atom
+    else:
+        yield from ordinary
+
+
 class ProposalPreparationTimeout(TimeoutError):
     """Host-sliced proposal preparation hit its slice cutoff before completing."""
 
 
 def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
-              observation_widths: tuple[int, ...] = (),
+              observation_slots: tuple[dict, ...] | None = None,
+              _scaled_bounds: bool = True,
               max_atoms: int = 1024, beam_width: int = 12,
               deadline: float | Callable[[], float | None] | None = None) -> Iterator[str]:
     """Yield full statements in deterministic predicted-quality order.
 
-    ``observation_widths`` supplies the frozen slots' byte widths in slot order;
-    an empty tuple leaves metadata-free observations at their 64-bit codec width.
-    Width hints affect explicit sign extension, never the plan's signed types.
+    ``observation_slots`` is the admitted ordered recipe inventory. Its exact
+    count and signed mask must match the frozen plan. Widths govern explicit sign
+    extension; unsigned scalar/bound recipes offer guarded scales 1, 2, 4 and 8.
+    None retains metadata-free observations at their 64-bit codec width. The
+    internal ``_scaled_bounds=False`` arm suppresses only the scaled stream.
     Retain at most 64 priority hits and ``max_atoms`` distinct leaf/quantifier
     descriptors. Ordered depth-three Boolean search uses a diverse beam, but
     keeps *all* atoms as possible components, including trap-prone ones. Nothing
@@ -279,7 +419,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         if host_sliced:
             raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
-    scalars = _scalars(plan, observation_widths)
+    scalars = _scalars(plan, _observation_widths(plan, observation_slots))
     preparation_end = None if initial_deadline is None else now + (initial_deadline - now) / 2
     truncated = False
 
@@ -313,8 +453,11 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
             # Keep one completely predicted atom before another capture fetch
             # can consume the rest of the preparation interval.
             if seed_program is None:
-                seed_expression = next(_atoms(plan, (frame,), scalars))
-                seed_descriptor = compile_patch(_statement(seed_expression), plan)
+                seed = next(_interleaved_atoms(plan, (frame,), scalars,
+                                               observation_slots, _scaled_bounds))
+                seed_expression = seed.expression if isinstance(seed, _ScaledAtom) else seed
+                seed_descriptor = (seed.descriptor if isinstance(seed, _ScaledAtom)
+                                   else compile_patch(_statement(seed_expression), plan))
                 seed_program = decode_program(seed_descriptor, plan)
             if expired():
                 break
@@ -353,13 +496,14 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
                 candidate.nodes, len(candidate.descriptor), candidate.expression)
 
     descriptors: set[bytes] = {candidate.descriptor for candidate in atoms}
-    for expression in _atoms(plan, frames, scalars):
+    for atom in _interleaved_atoms(plan, frames, scalars, observation_slots, _scaled_bounds):
         if expired() or len(atoms) >= max_atoms:
             break
+        expression = atom.expression if isinstance(atom, _ScaledAtom) else atom
         if expression == seed_expression:
             continue
-        statement = _statement(expression)
-        descriptor = compile_patch(statement, plan)
+        descriptor = (atom.descriptor if isinstance(atom, _ScaledAtom)
+                      else compile_patch(_statement(expression), plan))
         if descriptor in descriptors:
             continue
         program = decode_program(descriptor, plan)
