@@ -168,15 +168,57 @@ def _epoch(payload: str) -> Epoch:
                  data['poc_case_id'], tuple(map(MappingProxyType, data['exclusions'])), payload)
 
 
+def _load_frozen_view(value, base: Path):
+    """Resolve a pinned reference without ever substituting its physical run."""
+    from binradar.frozen_corpus import FrozenView, load_view
+    if isinstance(value, FrozenView):
+        current = load_view(value.path, verify_inputs=False)
+        if current.binding != value.binding or current.run_binding != value.run_binding:
+            raise ValueError('frozen view changed after admission')
+        return current
+    if not isinstance(value, dict):
+        return load_view(Path(value), verify_inputs=False)
+    path = (base / value['path']).resolve(strict=True)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != value['sha256']:
+        raise ValueError('frozen view receipt checksum mismatch')
+    view = load_view(path, verify_inputs=False)
+    if (view.binding['view_id'] != value['view_id']
+            or view.binding['input_digest'] != value['input_digest']):
+        raise ValueError('frozen view reference binding mismatch')
+    return view
+
+
 class EvidencePool:
     def __init__(self, root: Path, generation: Generation, *, create=False,
                  overwrite=False, readonly=False, concrete_run: Path | None = None,
-                 threaded=False, execution_policy=None):
+                 threaded=False, execution_policy=None, frozen_view=None):
         if readonly and (create or overwrite):
             raise ValueError('read-only pool cannot create or overwrite')
         self.root = Path(root).resolve()
         self.generation = generation
         self.generation_id = generation.generation_id
+        self.frozen_view = None
+        reference = generation.manifest.get('frozen_view')
+        selection = generation.manifest.get('frozen_inputs')
+        if reference is not None or selection is not None:
+            if reference is None or selection is None:
+                raise ValueError('generation lacks its exact frozen view binding')
+            self.frozen_view = _load_frozen_view(
+                reference if frozen_view is None else frozen_view, generation.artifact.parent)
+            if self.frozen_view.reference(generation.artifact.parent) != reference:
+                raise ValueError('generation frozen view reference mismatch')
+            if self.frozen_view.binding != selection:
+                raise ValueError('generation frozen view binding mismatch')
+            if self.frozen_view.run_binding != generation.manifest['run']:
+                raise ValueError('generation frozen physical source mismatch')
+            if concrete_run is not None and Path(concrete_run).resolve() != self.frozen_view.run:
+                raise ValueError('pool concrete source differs from frozen view')
+            self._protect(self.frozen_view.source)
+            self._protect(self.frozen_view.path)
+            self._protect(self.frozen_view.inventory_path)
+        elif frozen_view is not None:
+            raise ValueError('pool frozen view requires a bound generation')
+        self._frozen_rows = None
         self.readonly = readonly
         self._connection = None
         self._writer = None
@@ -204,6 +246,13 @@ class EvidencePool:
                     with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as old:
                         for (path,) in old.execute('SELECT path FROM protected_paths'):
                             self._protect(Path(path))
+                        saved_view = old.execute(
+                            "SELECT value_json FROM metadata WHERE name='frozen_view'").fetchone()
+                        if saved_view is not None:
+                            reference = json.loads(saved_view[0])
+                            self._protect((self.root / reference['path']).resolve())
+                            view = _load_frozen_view(reference, self.root)
+                            self._protect(view.inventory_path)
                 shutil.rmtree(self.root)
             if not database.exists():
                 if readonly or not (create or overwrite):
@@ -243,11 +292,16 @@ class EvidencePool:
                         'gpe_version': 1, 'brgc_version': 1, 'selector_version': 1}
             if self.execution_policy is not None:
                 identity['execution_policy'] = self.execution_policy
+            if self.frozen_view is not None:
+                identity['frozen_inputs'] = self.frozen_view.binding
             if new:
                 self._initialize(identity)
             elif previous != identity:
                 raise ValueError('incompatible evidence pool generation/context/semantics')
             if not readonly:
+                if self.frozen_view is not None:
+                    connection.executemany('INSERT OR IGNORE INTO protected_paths VALUES(?)',
+                        ((str(path),) for path in (self.frozen_view.path, self.frozen_view.inventory_path)))
                 connection.execute('CREATE INDEX IF NOT EXISTS case_pending_label ON cases('
                     "domain,state,json_extract(original_json,'$.classification'),position,case_id)")
             # One metadata aggregate on open; ordinary updates maintain deltas.
@@ -330,7 +384,7 @@ class EvidencePool:
             CREATE TABLE metadata (name TEXT PRIMARY KEY, value_json TEXT NOT NULL);
             CREATE TABLE protected_paths (path TEXT PRIMARY KEY);
             CREATE TABLE cases (
-                case_id TEXT PRIMARY KEY, identity TEXT NOT NULL UNIQUE,
+                case_id TEXT PRIMARY KEY, identity TEXT NOT NULL,
                 domain TEXT NOT NULL CHECK(domain IN ('SYSTEM','FUNCTION')),
                 case_json TEXT NOT NULL, original_json TEXT NOT NULL,
                 position INTEGER NOT NULL, representative INTEGER NOT NULL,
@@ -356,6 +410,59 @@ class EvidencePool:
         self._connection.execute('INSERT INTO pool_info(id,identity_json) VALUES(1,?)',
                                  (_json(identity),))
         self._connection.commit()
+
+    def _identity_unique_indexes(self):
+        return {row[1] for row in self._connection.execute('PRAGMA index_list(cases)')
+                if row[2] and [column[2] for column in self._connection.execute(
+                    'PRAGMA index_info(' + '"' + row[1].replace('"', '""') + '"' + ')')] == ['identity']}
+
+    def _share_case_identity(self, prepared):
+        # Old pools made execution/cache identity unique, conflating separate
+        # original IDs with equal payloads. Upgrade only when such an obligation
+        # is actually admitted; read-only and ordinary old pools stay untouched.
+        if not hasattr(self, '_unique_identity_indexes'):
+            self._unique_identity_indexes = self._identity_unique_indexes()
+        if not self._unique_identity_indexes:
+            return
+        seen = {}
+        for row in prepared:
+            duplicate = (row[1] in seen and seen[row[1]] != row[0]) or self._connection.execute(
+                'SELECT 1 FROM cases WHERE identity=? AND case_id<>? LIMIT 1',
+                (row[1], row[0])).fetchone() is not None
+            if duplicate:
+                break
+            seen[row[1]] = row[0]
+        else:
+            return
+        connection = self._connection
+        indexes = [row[1] for row in connection.execute(
+            "SELECT name,sql FROM sqlite_master WHERE type='index' AND tbl_name='cases'")
+            if row[1] is not None and row[0] not in self._unique_identity_indexes]
+        # Keep child foreign keys pointing at the same final table name. Copy,
+        # swap and index recreation are atomic; no observations/epochs are lost.
+        connection.execute('PRAGMA foreign_keys=OFF')
+        try:
+            connection.execute('BEGIN IMMEDIATE')
+            connection.execute('''CREATE TABLE cases_shared_identity (
+                case_id TEXT PRIMARY KEY, identity TEXT NOT NULL,
+                domain TEXT NOT NULL CHECK(domain IN ('SYSTEM','FUNCTION')),
+                case_json TEXT NOT NULL, original_json TEXT NOT NULL,
+                position INTEGER NOT NULL, representative INTEGER NOT NULL,
+                state TEXT NOT NULL, reason TEXT, evidence_id TEXT, neutral_json TEXT)''')
+            connection.execute('INSERT INTO cases_shared_identity('
+                'rowid,case_id,identity,domain,case_json,original_json,position,representative,'
+                'state,reason,evidence_id,neutral_json) SELECT rowid,* FROM cases')
+            connection.execute('DROP TABLE cases')
+            connection.execute('ALTER TABLE cases_shared_identity RENAME TO cases')
+            for statement in indexes:
+                connection.execute(statement)
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        finally:
+            connection.execute('PRAGMA foreign_keys=ON')
+        self._unique_identity_indexes = set()
 
     @staticmethod
     def _empty_counts():
@@ -495,6 +602,15 @@ class EvidencePool:
                 valid_id = isinstance(case_id, str) and case_id.startswith('system:') and len(case_id) > 7
                 if case.input_path is None or case.input_sha256 is None:
                     raise ValueError('SYSTEM case lacks admitted input identity')
+                if self.frozen_view is not None:
+                    if self._frozen_rows is None:
+                        self._frozen_rows = {f"system:{row['id']}": row for row in self.frozen_view.rows}
+                    selected = self._frozen_rows.get(case_id)
+                    producer = entry['original'].get('producer_row', {})
+                    if (selected is None or case.input_path != selected['path']
+                            or case.input_sha256 != selected['sha256']
+                            or any(producer.get(key) != selected[key] for key in ('id', 'sha256', 'original'))):
+                        raise ValueError('SYSTEM case lies outside exact frozen view')
             elif case.kind == 'FUNCTION':
                 valid_id = (case.resident_id is not None and case.mutation_id is not None
                             and case_id == f'function:{case.resident_id}:{case.mutation_id}')
@@ -515,6 +631,7 @@ class EvidencePool:
             prepared.append((case_id, case.identity, case.kind, _json(case_to_dict(case)),
                              _json(entry['original']), entry['order'], int(entry['representative']),
                              str(protected), entry['original'].get('classification')))
+        self._share_case_identity(prepared)
         inserted = []
         try:
             with self._transaction():
@@ -866,6 +983,11 @@ class EvidencePool:
     def verify(self) -> dict:
         """Explicitly read/hash all stored payloads; never imply FINAL verification."""
         errors = []
+        if self.frozen_view is not None:
+            try:
+                self.frozen_view.validate(audit=True)
+            except (OSError, ValueError) as error:
+                errors.append('frozen view: ' + str(error))
         for row in self._connection.execute('PRAGMA integrity_check'):
             if row[0] != 'ok':
                 errors.append(row[0])

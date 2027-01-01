@@ -59,7 +59,7 @@ class WarmRunner:
 
     def __init__(self, pool: EvidencePool, concrete_run: Path, *, workers=4,
                  timeout=60, memory_mb=6144, oracle=Oracle(), priority_ids=(), deadline=None,
-                 execution_deadline=None, soft_deadline=None, execution_policy=None):
+                 execution_deadline=None, soft_deadline=None, execution_policy=None, frozen_view=None):
         if deadline is not None and not math.isfinite(deadline):
             raise ValueError('warm admission deadline must be finite')
         if execution_deadline is not None and not math.isfinite(execution_deadline):
@@ -78,6 +78,19 @@ class WarmRunner:
         pool.assert_valid()
         self.pool = pool
         self.concrete_run = Path(concrete_run).resolve(strict=True)
+        self.frozen_view = pool.frozen_view
+        if frozen_view is not None:
+            from .store import _load_frozen_view
+            supplied = _load_frozen_view(frozen_view, pool.root)
+            if self.frozen_view is None or supplied.binding != self.frozen_view.binding:
+                raise ValueError('warm frozen view differs from evidence pool')
+        if self.frozen_view is not None and self.concrete_run != self.frozen_view.run:
+            raise ValueError('warm concrete source differs from frozen view')
+        self._frozen_admitted = False
+        if self.frozen_view is not None:
+            self._active_lock = threading.Lock()
+            self._active_workers = 0
+            self._active_seconds = 0.0
         self.workers, self.timeout, self.memory_mb = workers, timeout, memory_mb
         self.oracle = system_oracle(pool.generation, oracle)
         self.priority_ids = tuple(priority_ids)
@@ -110,6 +123,17 @@ class WarmRunner:
         # Ordinary startup needs counts only. Historical original rows are read
         # solely to restore an admitted streaming cursor (also after a failed write).
         self._legacy = False
+        if self.frozen_view is not None:
+            self.frozen_view.validate(verify_inputs=False)
+            saved = self.pool.metadata('frozen_inputs')
+            number = sum(self._counts.values())
+            if saved is not None:
+                if saved != self.frozen_view.binding or number != self.frozen_view.summary['offered_count']:
+                    raise concrete.ConcreteError('saved frozen SYSTEM inventory differs from selected view')
+                self._frozen_admitted = True
+            elif number:
+                raise concrete.ConcreteError('frozen warm restore lacks selected inventory binding')
+            return
         reader = concrete.ConcreteReader(self.concrete_run)
         boundary = self.pool.metadata('concrete_boundary')
         if boundary is not None:
@@ -152,36 +176,42 @@ class WarmRunner:
         """Admit only published rows, atomically with their small cursor metadata."""
         self._require_open()
         try:
-            if self._reader is None:
-                self._restore_reader()
-            if self._legacy:
-                # Completed legacy runs are immutable and admitted once. The
-                # lightweight generation binding checks identity, not corpus bytes.
-                self._check_legacy()
-                return []
-            rows = self._reader.poll()
-            identity, boundary = self._reader.identity, self._reader.boundary
-            if boundary is None:
-                # A legacy run has no watermark. Probe only its bounded terminal
-                # trailer until strict completed admission is actually possible.
-                manifest = self.concrete_run / 'minimizer.sbsv'
-                if not manifest.is_file():
+            if self.frozen_view is not None:
+                if self._frozen_admitted:
                     return []
-                with manifest.open('rb') as stream:
-                    stream.seek(max(0, manifest.stat().st_size - 4096))
-                    tail = stream.read().splitlines(keepends=True)
-                if not tail or concrete._TERMINAL.fullmatch(tail[-1].decode('utf-8')) is None:
-                    return []
-                source, boundary = _run_binding(self.concrete_run)
-                self._check_source(source)
-                identity = source['identity']
-                rows, reason = concrete.completed_rows(
-                    self.concrete_run, int(identity['patch_location'], 16), check_inputs=True)
-                boundary = {**boundary, 'terminal_reason': reason}
-                self._legacy = True
+                view = self.frozen_view
+                view.validate(verify_inputs=False)
+                self._check_source(view.run_binding)
+                rows, identity, boundary = view.rows, view.identity, view.boundary
             else:
-                self._check_source({'run_id': boundary['run_id'], 'identity': identity,
-                                    'execution': boundary.get('execution')})
+                if self._reader is None:
+                    self._restore_reader()
+                if self._legacy:
+                    # Completed legacy runs are immutable and admitted once.
+                    self._check_legacy()
+                    return []
+                rows = self._reader.poll()
+                identity, boundary = self._reader.identity, self._reader.boundary
+                if boundary is None:
+                    # Only a strict terminal trailer authorizes legacy admission.
+                    manifest = self.concrete_run / 'minimizer.sbsv'
+                    if not manifest.is_file():
+                        return []
+                    with manifest.open('rb') as stream:
+                        stream.seek(max(0, manifest.stat().st_size - 4096))
+                        tail = stream.read().splitlines(keepends=True)
+                    if not tail or concrete._TERMINAL.fullmatch(tail[-1].decode('utf-8')) is None:
+                        return []
+                    source, boundary = _run_binding(self.concrete_run)
+                    self._check_source(source)
+                    identity = source['identity']
+                    rows, reason = concrete.completed_rows(
+                        self.concrete_run, int(identity['patch_location'], 16), check_inputs=True)
+                    boundary = {**boundary, 'terminal_reason': reason}
+                    self._legacy = True
+                else:
+                    self._check_source({'run_id': boundary['run_id'], 'identity': identity,
+                                        'execution': boundary.get('execution')})
             previous = self.pool.metadata('concrete_boundary')
             # Publication timestamps do not advance the authenticated prefix or
             # its terminal evidence. Do not open an empty ingest transaction.
@@ -190,24 +220,31 @@ class WarmRunner:
                     == {key: value for key, value in previous.items() if key != 'published_at'}):
                 return []
             target = self.pool.metadata('concrete_target_fault')
-            representative_id = self._representative_id
-            # Legacy IDs need not be contiguous or representative-first. Find
-            # the immutable target before classifying the same admitted batch.
+            representative_id = (f'system:{self.frozen_view.representative_id}'
+                                 if self.frozen_view is not None else self._representative_id)
+            # Original IDs and payload identities are independent. Duplicate PoC
+            # bytes remain obligations, but only the authenticated ID represents it.
             for row in rows:
                 if row['sha256'] == identity['poc']['sha256']:
                     fault = verifier.concrete_fault_addr_from_row(row['original'])
                     if not fault or target is not None and target != fault:
                         raise concrete.ConcreteError('representative lacks a consistent concrete target')
-                    target, representative_id = fault, f"system:{row['id']}"
+                    target = fault
+                    if representative_id is None:
+                        representative_id = f"system:{row['id']}"
             if rows and target is None:
                 raise concrete.ConcreteError('committed source lacks its representative target')
             entries = []
-            for row in rows:
+            position = sum(self._counts.values())
+            for ordinal, row in enumerate(rows, position):
+                if self.frozen_view is not None:
+                    self.frozen_view.validate_row(row)
                 fault = verifier.concrete_fault_addr_from_row(row['original'])
                 classification = ('normal' if row['original']['exit'] == 'ok' else
                                   'target_crash' if fault == target else 'other_crash')
                 producer_row = {**row, 'path': row['path'].name,
-                                'input_version': _version(row['path'])}
+                                'input_version': row['input_version'] if self.frozen_view is not None
+                                                 else _version(row['path'])}
                 case = self.pool.evaluator.system_case(
                     row['path'], oracle=self.oracle, timeout=self.timeout, memory_mb=self.memory_mb,
                     admitted_sha256=row['sha256'])
@@ -215,15 +252,19 @@ class WarmRunner:
                                 'original': {'producer_row': producer_row,
                                              'classification': classification, 'fault': fault,
                                              'oracle': row['original']['concrete-oracle']},
-                                'order': row['id'],
-                                'representative': row['sha256'] == identity['poc']['sha256']})
+                                'order': ordinal,
+                                'representative': f"system:{row['id']}" == representative_id})
             inserted = self.pool.admit_cases(entries, metadata={
                 'concrete_identity': identity, 'concrete_boundary': boundary,
                 'concrete_run': str(self.concrete_run), 'concrete_target_fault': target,
                 'concrete_representative_id': representative_id,
                 'concrete_legacy_version': _version(self.concrete_run / 'minimizer.sbsv')
                 if self._legacy else None,
+                **({'frozen_inputs': self.frozen_view.binding,
+                    'frozen_view': self.frozen_view.reference(self.pool.root),
+                    'input_supply_closed': True} if self.frozen_view is not None else {}),
             })
+            self._frozen_admitted = self.frozen_view is not None
             self._representative_id = representative_id
             self._counts['pending'] = self._counts.get('pending', 0) + len(inserted)
             return inserted
@@ -235,6 +276,21 @@ class WarmRunner:
             if isinstance(exc, concrete.ConcreteError) and not _operational_error(exc):
                 self.pool.invalidate(str(exc))
             raise
+
+    def _timed_execute(self, entry):
+        # Union of worker intervals: exclude queueing, idle polling and time
+        # spent searching after the SYSTEM backlog has drained.
+        with self._active_lock:
+            if not self._active_workers:
+                self._active_since = time.monotonic()
+            self._active_workers += 1
+        try:
+            return self._execute(entry)
+        finally:
+            with self._active_lock:
+                self._active_workers -= 1
+                if not self._active_workers:
+                    self._active_seconds += time.monotonic() - self._active_since
 
     def _execute(self, entry):
         classification = entry.original['classification']
@@ -346,7 +402,8 @@ class WarmRunner:
             if self._expired():
                 self._cutoff(entries[index:])
                 return
-            self._futures[self._executor.submit(self._execute, entry)] = entry
+            execute = self._timed_execute if self.frozen_view is not None else self._execute
+            self._futures[self._executor.submit(execute, entry)] = entry
             self._counts['pending'] -= 1
             self._counts['started'] = self._counts.get('started', 0) + 1
 
@@ -387,7 +444,7 @@ class WarmRunner:
         self._require_open()
         self._collect()
         self.ingest()
-        follow = follow and not (self._legacy or self._reader.closed)
+        follow = follow and not (self.frozen_view is not None or self._legacy or self._reader.closed)
         next_poll = time.monotonic() + 0.25
         while True:
             if cutoff or self._expired():
@@ -410,7 +467,7 @@ class WarmRunner:
                 time.sleep(delay)
             if follow and (self._expired() or time.monotonic() >= next_poll):
                 self.ingest()
-                follow = not (self._legacy or self._reader.closed)
+                follow = not (self.frozen_view is not None or self._legacy or self._reader.closed)
                 next_poll = time.monotonic() + 0.25
         return self.summary(details=True)
 
@@ -422,10 +479,14 @@ class WarmRunner:
                                  ('usable', 'truncated', 'unavailable')),
                 'in_flight': len(self._futures), 'workers': self.workers,
                 'cursor': boundary,
+                'input_supply_closed': self.frozen_view is not None or (boundary is not None and boundary.get('terminal_reason') is not None),
+                **({'input_mode': 'frozen', 'frozen_inputs': self.frozen_view.summary}
+                   if self.frozen_view is not None else {}),
                 'collection_closed': boundary is not None and boundary.get('terminal_reason') is not None,
                 'collection_successful': boundary is not None and boundary.get('terminal_reason')
                                         in ('done', 'wall-time-reached'),
                 'closure_reason': boundary.get('terminal_reason') if boundary else None,
+                **({'active_seconds': self._active_seconds} if self.frozen_view is not None and self._closed else {}),
                 'cutoff_reason': self._cutoff_reason,
                 **({'unstarted': [{'case_id': row[0], 'classification': json.loads(row[1])['classification']}
                     for row in self.pool._connection.execute("SELECT case_id,original_json FROM cases "

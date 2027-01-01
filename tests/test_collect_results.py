@@ -2285,8 +2285,10 @@ def test_gpe_original_neutral_details_preserve_identity_and_no_legacy_metrics(tm
     assert report['case_rows'] == [] and report['branch_comparable'] is None
     summary = collect_report(RunSpec('subject', root), cases=False)
     assert summary['gpe_case_details'] is None and summary['gpe_case_details_available'] is True
-    assert 'original' not in summary['gpe_case_rows'][0]
-    assert summary['gpe_case_rows'][0]['outcome'] == 'normal'
+    assert summary['gpe_case_rows'] is None
+    assert 'rows' not in summary['saved_metadata']['report']
+    assert 'case_details' not in summary['saved_metadata']
+    assert summary['gpe_summary']['domains']['system']['known_outcomes'] > 0
     publication['case_details']['rows'][0]['evidence_id'] = 'another-observation'
     save(root / 'candidate.json', publication)
     invalid = collect_report(RunSpec('subject', root), cases=True)
@@ -2333,3 +2335,92 @@ def test_gpe_terminal_metadata_cannot_dispatch_an_incidental_legacy_runner(tmp_p
     assert report['collection_error'] is None and report['mode'] == 'gpe'
     assert report['candidate_role'] == 'selected'
     assert all(path.is_relative_to(root) for path in report['dependencies'])
+
+
+@pytest.mark.parametrize('status', ['no_candidate', 'infrastructure_error'])
+def test_frozen_saved_collector_uses_only_small_saved_metadata(tmp_path, status):
+    root = tmp_path / 'saved'
+    summary = {'view_id': 'a' * 64, 'input_digest': 'b' * 64, 'source_binding': 'c' * 64,
+               'time_basis': 'minimizer-result-ms-v1', 'cutoff_ms': 0,
+               'offered_count': 1, 'excluded_count': 8, 'source': '/never-opened/source',
+               'source_cost': {'elapsed_seconds': 7200}}
+    record = saved_gpe_subject(status=status)
+    record.update(input_mode='frozen', frozen_inputs=summary, budget_scope='frozen-consumer',
+                  frozen_view={'path': 'missing/frozen-view.json', 'sha256': 'd' * 64},
+                  input_supply={'closed': True, 'offered_count': 1},
+                  input_scope={'system': {'states': {'usable': 0, 'unavailable': 1}},
+                               'function': {'usable': 2}},
+                  timing={'consumer_elapsed_seconds': 7.5})
+    source = save(root / 'result.json', record)
+    row = collect_report(RunSpec('subject', root))
+    assert row['collection_error'] is None and row['frozen_inputs'] == summary
+    assert row['budget_scope'] == 'frozen-consumer'
+    assert row['input_scope']['function']['usable'] == 2
+    assert 'provider_slot_wait_seconds' not in row['timing']
+    assert row['dependencies'] == (source,) and not row['verified']
+    output = io.StringIO()
+    write_output(output, 'tsv', [row])
+    parsed, = csv.DictReader(io.StringIO(output.getvalue()), delimiter='\t')
+    assert json.loads(parsed['frozen_inputs'])['cutoff_ms'] == 0
+    assert json.loads(parsed['input_scope'])['system']['states']['unavailable'] == 1
+
+
+@pytest.mark.parametrize('campaign_mode', [False, True])
+def test_collection_receipt_collector_never_parses_candidates(tmp_path, monkeypatch, campaign_mode):
+    import binradar.gpe_collection as projection
+    source = tmp_path / 'subject/source'
+    receipt = {'format': 'gpe-frozen-corpus-v1', 'subject': 'subject', 'status': 'failed',
+               'parent_complete': False, 'retained_counts': {'normal': 2, 'target_crash': 1},
+               'limits': {'collect_timeout_requested': 7200, 'collect_timeout_effective': 30}}
+    path = save(source / 'frozen-corpus.json', receipt)
+    root = source
+    if campaign_mode:
+        root = tmp_path / 'campaign'
+        save(root / 'manifest.json', {'subjects': ['subject', 'missing'], 'workflow': 'gpe',
+                                     'collect_only': True, 'input_mode': 'collection'})
+        save(root / 'state.json', {'subjects': {'subject': {'br-gen-con': {
+            'status': 'failed', 'collection_receipt': '../subject/source/frozen-corpus.json',
+            'collection_receipt_sha256': hashlib.sha256(path.read_bytes()).hexdigest()}}}})
+    monkeypatch.setattr(projection, 'project_saved', lambda *a, **kw: pytest.fail('candidate parser used'))
+    row = collect_report(RunSpec('subject', root))
+    assert row['collection_error'] is None and row['mode'] == 'collection'
+    records = row['evidence_rows'] if campaign_mode else [row]
+    assert all(item['evidence_stage'] == 'collection' and not item.get('verified')
+               and not item.get('candidate_id') for item in records)
+    if campaign_mode:
+        assert {item['subject'] for item in records} == {'subject', 'missing'}
+        selected = next(item for item in records if item['subject'] == 'subject')
+    else:
+        selected = row
+    assert selected['collection_status'] == 'failed'
+    assert selected['frozen_corpus']['retained_counts']['normal'] == 2
+
+
+def test_frozen_collector_keeps_pre_receipt_failure_and_missing_subject(tmp_path):
+    root = tmp_path / 'campaign'
+    save(root / 'manifest.json', {'subjects': ['failed', 'missing'], 'workflow': 'gpe',
+                                 'input_mode': 'frozen'})
+    save(root / 'state.json', {'subjects': {'failed': {'gpe-llm': {
+        'status': 'failed', 'attempt_id': 'retry-B', 'error': 'failed before receipt',
+        'input_mode': 'frozen', 'frozen_inputs': {'offered_count': 3}}}}})
+    row = collect_report(RunSpec('campaign', root))
+    assert row['collection_error'] is None
+    saved = {item['subject']: item for item in row['evidence_rows']}
+    assert saved['failed']['collection_error'] == 'failed before receipt'
+    assert saved['failed']['attempt_id'] == 'retry-B'
+    assert saved['missing']['collection_error'] == 'No pinned frozen attempt evidence for declared subject'
+    assert all(not item['verified'] and not item['matched'] for item in saved.values())
+
+
+def test_collection_discovery_keeps_failed_source_without_numbered_runs(tmp_path):
+    source = tmp_path / 'subject/source'
+    save(source / 'frozen-corpus.json', {'format': 'gpe-frozen-corpus-v1',
+         'subject': 'subject', 'status': 'failed', 'retained_counts': {'normal': 2}})
+    experiment = tmp_path / 'exp.list'
+    experiment.write_text('subject\n')
+    spec, = discover_runs(experiment, workdir='source')
+    assert spec.directory == source and spec.problem is None
+    row, = collect_all([spec])
+    assert row['mode'] == 'collection' and row['collection_status'] == 'failed'
+    assert row['frozen_corpus']['retained_counts'] == {'normal': 2}
+    assert row['candidate_role'] == 'none' and not row['verified']

@@ -56,9 +56,17 @@ def _completed_diagnostic(collection):
 
 
 def admit_generated_plan(source: Path, output: Path, *, allow_k0=False,
-                         original_target=False, original_sha256=None, patch_location=None):
+                         original_target=False, original_sha256=None, patch_location=None,
+                         frozen_view=None):
     """Preserve the diagnostic; publish a distinct admitted plan and receipt."""
     plan = _read_json(source)
+    view = None
+    if frozen_view is not None:
+        from binradar.gpe_generation import validate_frozen_plan
+        view = validate_frozen_plan(plan, frozen_view, base=source.parent)
+        plan = {**plan, 'frozen_view': view.reference(output.parent)}
+    elif 'frozen_view' in plan or 'frozen_inputs' in plan:
+        raise ValueError('frozen observation plan requires its frozen view')
     status = plan.get('analysis_status')
     fallback = status not in ('ok', 'no_additional_separating_slot')
     if fallback:
@@ -83,4 +91,6 @@ def admit_generated_plan(source: Path, output: Path, *, allow_k0=False,
             'k0_fallback': fallback, 'scope': 'SYSTEM' if fallback else 'SYSTEM+FUNCTION',
             'reason': status if fallback else None, 'slots': len(plan['slots']),
             'concrete_snapshot': plan.get('concrete_snapshot'),
-            'corpus_inventory': plan.get('corpus_inventory')}
+            'corpus_inventory': plan.get('corpus_inventory'),
+            **({'frozen_view': plan['frozen_view'], 'frozen_inputs': view.binding}
+               if view is not None else {})}

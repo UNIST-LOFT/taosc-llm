@@ -237,7 +237,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     root = args.control
     binding = json.loads((root / 'binding.json').read_bytes())
-    generation = load_generation(Path(binding['generation']), Path(binding['concrete_run']))
+    view = None
+    if binding.get('frozen_view') is not None:
+        from .store import _load_frozen_view
+        view = _load_frozen_view(binding['frozen_view'], root)
+        if view.binding != binding.get('frozen_inputs'):
+            raise ValueError('worker frozen view binding mismatch')
+    generation = load_generation(Path(binding['generation']), Path(binding['concrete_run']),
+        **({'frozen_view': view} if view is not None else {}))
+    if (generation.manifest.get('frozen_view') is not None) != (view is not None):
+        raise ValueError('worker lacks exact frozen view reference')
     cancelled = False
 
     def cancel(*_):
@@ -251,7 +260,8 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, terminate)
     handled = None
     with ExitStack() as stack:
-        pool = stack.enter_context(EvidencePool(Path(binding['pool']), generation, readonly=True))
+        pool = stack.enter_context(EvidencePool(Path(binding['pool']), generation, readonly=True,
+            **({'frozen_view': view} if view is not None else {})))
         session = None
         while True:
             path = root / 'request.json'

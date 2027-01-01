@@ -48,6 +48,25 @@ def _atomic(path: Path, data: bytes) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def rebase_publication(record: dict, source: Path, target: Path) -> dict:
+    """Rebase file locators when embedding a publication; never edit its owner."""
+    result = dict(record)
+    for name in ('artifact', 'generation_manifest', 'candidate_manifest', 'frozen_view'):
+        if name in result:
+            reference = dict(result[name])
+            reference['path'] = os.path.relpath((source / reference['path']).resolve(), target)
+            result[name] = reference
+    if result.get('concrete_run') is not None:
+        result['concrete_run'] = os.path.relpath((source / result['concrete_run']).resolve(), target)
+    if result.get('frozen_inputs') is not None:
+        summary = dict(result['frozen_inputs'])
+        for name in ('source', 'concrete_run'):
+            if summary.get(name) is not None:
+                summary[name] = os.path.relpath((source / summary[name]).resolve(), target)
+        result['frozen_inputs'] = summary
+    return result
+
+
 def _generation(session) -> dict:
     generation = session.generation
     manifest = generation.manifest
@@ -206,6 +225,15 @@ def _record(session, report: Report, *, origins=None, include_details=True) -> t
     concrete_run = session.pool.metadata('concrete_run')
     if concrete_run is not None:
         record['concrete_run'] = concrete_run
+    view = session.pool.frozen_view
+    if view is not None:
+        view.validate(verify_inputs=False)
+        if (view.binding != frozen.get('frozen_inputs')
+                or view.reference(session.generation.artifact.parent) != frozen.get('frozen_view')):
+            raise ValueError('publication frozen view differs from generation')
+        record.update(input_mode='frozen', budget_scope='frozen-consumer',
+            frozen_view=view.reference(session.output), frozen_inputs=view.summary)
+        record = rebase_publication(record, session.output, session.output)
     return record, manifest, selector
 
 

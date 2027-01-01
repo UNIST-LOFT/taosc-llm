@@ -98,6 +98,11 @@ def argument_policy(args):
     if args.preparation is not None:
         saved = SharedPreparation(args.preparation).load()['execution_policy']
         return _prepared_policy(saved, options)
+    frozen = getattr(args, 'frozen_view', None)
+    if frozen is not None:
+        from binradar.frozen_corpus import load_view
+        from binradar.gpe_policy import resolve_frozen_policy
+        return resolve_frozen_policy(load_view(frozen, verify_inputs=False).source, options)
     return resolve_execution_policy(args.source, options=options)
 
 
@@ -107,9 +112,17 @@ def admit_plan(preparation, *, allow_k0=False):
     from ..generated_plan import admit_generated_plan
     from binradar.gpe_generation import _run_binding
     from binradar.native_exec import cached_sha256
-    binding, boundary = _run_binding(preparation.concrete)
+    view = getattr(preparation, 'frozen_view', None)
+    if view is None:
+        binding, boundary = _run_binding(preparation.concrete)
+    else:
+        view.validate(verify_inputs=False)
+        binding, boundary = view.run_binding, view.boundary
     identity = binding['identity']
     plan = json.loads(preparation.plan.read_bytes())
+    if view is not None:
+        from binradar.gpe_generation import validate_frozen_plan
+        validate_frozen_plan(plan, view, base=preparation.plan.parent)
     snapshot = plan.get('concrete_snapshot')
     if snapshot is not None and (snapshot.get('identity') != identity or
             snapshot.get('boundary', {}).get('run_id') != boundary.get('run_id')):
@@ -118,15 +131,19 @@ def admit_plan(preparation, *, allow_k0=False):
     if allow_k0 and plan.get('analysis_status') not in ('ok', 'no_additional_separating_slot'):
         # The planner already authenticated ordinary inputs. Diagnostic fallback
         # additionally needs an actual original target, not another corpus audit.
-        reader = ConcreteReader(preparation.concrete)
-        rows = reader._poll(check_inputs=False)
+        if view is not None:
+            rows = view.rows
+        else:
+            reader = ConcreteReader(preparation.concrete)
+            rows = reader._poll(check_inputs=False)
         original_target = any(row['sha256'] == identity['poc']['sha256']
             and concrete_fault_addr_from_row(row['original'])
             and cached_sha256(row['path']) == row['sha256'] for row in rows)
     return admit_generated_plan(preparation.plan,
         preparation.plan.with_name('admitted-observation-plan.json'), allow_k0=allow_k0,
         original_target=original_target, original_sha256=identity['original_sha256'],
-        patch_location=int(identity['patch_location'], 16))
+        patch_location=int(identity['patch_location'], 16),
+        **({'frozen_view': view} if view is not None else {}))
 
 
 @contextmanager
@@ -397,7 +414,7 @@ def run_preparation(coord):
                     'run': binding, 'boundary': boundary, 'plan': str(plan.relative_to(root)),
                     'plan_sha256': hashlib.sha256(plan.read_bytes()).hexdigest(),
                     'admission': admission, 'execution_policy': coord.execution_policy,
-                    'actions': _destinations(coord.preparation.workdir / 'destinations'),
+                    'actions': _destinations(coord.preparation.input_source / 'destinations'),
                     'schedule': {'requested': coord.limits.__dict__ if hasattr(coord.limits, '__dict__') else
                         {key: getattr(coord.limits, key) for key in coord.limits.__slots__},
                         'deadlines': coord.journal.deadlines}}

@@ -390,7 +390,7 @@ def _child_timeout(value):
 class Preparation:
     """Disjoint private workdir, evidence outputs and per-stage execution scratch."""
 
-    def __init__(self, source: Path, output: Path, *, execution_policy=None):
+    def __init__(self, source: Path, output: Path, *, execution_policy=None, frozen_view=None):
         from binradar.gpe_policy import validate_execution_policy
         self.execution_policy = (None if execution_policy is None
                                  else validate_execution_policy(execution_policy))
@@ -399,15 +399,58 @@ class Preparation:
         if self.output.is_relative_to(self.source) or self.source.is_relative_to(self.output):
             raise ValueError('subject output overlaps immutable init source')
         self.workdir = self.output / 'workdir'
-        self.concrete = self.output / 'concrete'
+        self.frozen_view = frozen_view
+        if frozen_view is not None:
+            frozen_view.validate(verify_inputs=False)
+            if self.source != frozen_view.source:
+                raise ValueError('preparation differs from frozen init source')
+        self.concrete = self.output / 'concrete' if frozen_view is None else frozen_view.run
         self.plan = self.output / 'planning' / 'observation-plan.json'
         self.generation = self.output / 'generation'
         self.resident = self.output / 'resident'
         self.logs = self.output / 'logs'
         self.scratch = self.output / 'scratch'
 
+    @property
+    def input_source(self) -> Path:
+        """Immutable init for frozen consumers; staged init for live producers."""
+        if self.frozen_view is not None:
+            return self.frozen_view.source
+        return self.workdir
+
+    def _configuration(self, environment: dict) -> dict:
+        from binradar.binradar_setup import load_env
+        frozen_path = next((path for path in (self.source / 'work' / 'config.env',
+            self.source / 'config.env') if path.is_file()), None)
+        config = {**environment, **(load_env(frozen_path) if frozen_path else {})}
+        if self.frozen_view is not None:
+            from binradar.frozen_corpus import collection_receipt
+            receipt = collection_receipt(self.source)
+            if receipt is not None:
+                config.update(receipt.get('consumer_settings', {}))
+        else:
+            config.update((key, value) for key, value in os.environ.items()
+                          if key.startswith('BINRADAR_OBS_'))
+        # The captured invocation owns input identity, not stale subject paths.
+        for key in ('BINARY', 'POC_DIR', 'POC_INPUT', 'TEST_CMD', 'PATCH_LOC'):
+            if key in environment:
+                config[key] = environment[key]
+        if self.frozen_view is not None:
+            for key in ('POC_DIR', 'POC_INPUT'):
+                config[key] = str(self.input_source / config[key])
+        if self.execution_policy is not None:
+            from binradar.gpe_policy import _FIELDS
+            for field, (key, _) in _FIELDS.items():
+                if key is not None:
+                    value = self.execution_policy['effective'][field]
+                    if value is None:
+                        config.pop(key, None)
+                    else:
+                        config[key] = str(int(value)) if type(value) is bool else str(value)
+        return config
+
     def stage_source(self) -> Path:
-        """Copy common init bytes atomically; never include previous out/cache trees."""
+        """Publish private config; only live producers copy init execution bytes."""
         from binradar.binradar_setup import load_env
         from binradar.patch_selection import _copy_tree
 
@@ -424,67 +467,55 @@ class Preparation:
             except BlockingIOError as error:
                 raise ProcessOwnershipError('preparation has an active writer') from error
             marker = {'schema_version': 1, 'source': str(self.source)}
+            if self.frozen_view is not None:
+                marker['frozen_inputs'] = self.frozen_view.binding
             if self.workdir.exists():
                 saved = self.workdir / '.preparation.json'
                 if not saved.is_file() or json.loads(saved.read_text()) != marker:
                     raise ProcessOwnershipError('incomplete or foreign preparation; retain it as a gap')
                 return self.workdir
             environment = load_env(self.source / 'generate-concrete.env')
-            binary = environment['BINARY']
-            if Path(binary).name != binary or binary in ('.', '..'):
-                raise ValueError('init BINARY must be a basename')
-            paths = [Path(environment[key]) for key in ('POC_DIR', 'POC_INPUT')]
-            if any(path.is_absolute() or '..' in path.parts or path == Path('.') for path in paths):
-                raise ValueError('init PoC paths must stay inside the private workdir')
+            config = self._configuration(environment)
+            if self.frozen_view is None:
+                binary = environment['BINARY']
+                if Path(binary).name != binary or binary in ('.', '..'):
+                    raise ValueError('init BINARY must be a basename')
+                paths = [Path(environment[key]) for key in ('POC_DIR', 'POC_INPUT')]
+                if any(path.is_absolute() or '..' in path.parts or path == Path('.') for path in paths):
+                    raise ValueError('init PoC paths must stay inside the private workdir')
             with tempfile.TemporaryDirectory(prefix='.prepare-', dir=self.output) as temporary:
                 private = Path(temporary) / 'workdir'
                 private.mkdir(mode=0o700)
-                for name in ('args', 'poc', 'weakness', 'patch-format', 'patch-location',
-                             'destinations', 'generate-concrete.env', f'{binary}.orig'):
-                    path = self.source / name
-                    if path.is_file():
-                        shutil.copy2(path, private / name)
-                    elif name in ('patch-location', 'destinations', 'generate-concrete.env', f'{binary}.orig'):
-                        raise FileNotFoundError(path)
-                # Keep subject controls which original-only setup intentionally
-                # strips (notably BINRADAR_OBS_*), but always stage the captured
-                # invocation/input identity rather than stale external paths.
                 from binradar.binradar_setup import save_env
-                frozen_path = next((path for path in (self.source / 'work' / 'config.env',
-                    self.source / 'config.env') if path.is_file()), None)
-                config = {**environment, **(load_env(frozen_path) if frozen_path else {})}
-                for key in ('BINARY', 'POC_DIR', 'POC_INPUT', 'TEST_CMD', 'PATCH_LOC'):
-                    if key in environment:
-                        config[key] = environment[key]
-                config.update((key, value) for key, value in os.environ.items()
-                              if key.startswith('BINRADAR_OBS_'))
-                if self.execution_policy is not None:
-                    from binradar.gpe_policy import _FIELDS
-                    effective = self.execution_policy['effective']
-                    for field, (key, _) in _FIELDS.items():
-                        if key is not None:
-                            value = effective[field]
-                            if value is None:
-                                config.pop(key, None)
-                            else:
-                                config[key] = str(int(value)) if type(value) is bool else str(value)
                 save_env(config, private / 'config.env')
-                directory, poc = paths
-                _copy_tree(self.source / directory, private / directory)
-                if not (private / poc).exists():
-                    (private / poc).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(self.source / poc, private / poc)
-                if (self.source / 'trace').is_dir():
-                    _copy_tree(self.source / 'trace', private / 'trace')
+                if self.frozen_view is None:
+                    for name in ('args', 'poc', 'weakness', 'patch-format', 'patch-location',
+                                 'destinations', 'generate-concrete.env', f'{binary}.orig'):
+                        path = self.source / name
+                        if path.is_file():
+                            shutil.copy2(path, private / name)
+                        elif name in ('patch-location', 'destinations', 'generate-concrete.env', f'{binary}.orig'):
+                            raise FileNotFoundError(path)
+                    directory, poc = paths
+                    _copy_tree(self.source / directory, private / directory)
+                    if not (private / poc).exists():
+                        (private / poc).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(self.source / poc, private / poc)
+                    if (self.source / 'trace').is_dir():
+                        _copy_tree(self.source / 'trace', private / 'trace')
                 _publish(private / '.preparation.json', marker)
                 private.replace(self.workdir)
         return self.workdir
 
     def setup_argv(self) -> list[str]:
+        if self.frozen_view is not None:
+            raise ValueError('frozen input consumption cannot run concrete setup')
         return _python('binradar.binradar_setup', '--generate-concrete',
                        '-c', self.workdir, '-w', self.workdir)
 
     def concrete_argv(self, timeout, child_timeout=None) -> list[str]:
+        if self.frozen_view is not None:
+            raise ValueError('frozen input consumption cannot launch concrete production')
         argv = _python('binradar.cli', '--generate-concrete', '-w', self.workdir,
                        '--output', self.concrete, '--timeout', math.ceil(_positive(timeout, 'timeout')))
         if child_timeout is not None:
@@ -493,15 +524,21 @@ class Preparation:
 
     def plan_argv(self, timeout, *, subject_timeout=None, max_wait=300) -> list[str]:
         from binradar.binradar_setup import load_env
-        environment = load_env(self.workdir / 'generate-concrete.env')
+        source = self.input_source
+        environment = load_env(source / 'generate-concrete.env')
         # Stream mode authenticates the committed qasan-main-v2 representative.
         # A legacy raw tracer PC is neither that oracle nor its address domain.
         argv = _python('binradar.plan_observations', '--stream', '--config', self.workdir / 'config.env',
-                       '--binary', self.workdir / (environment['BINARY'] + '.orig'),
-                       '--patch-location', (self.workdir / 'patch-location').read_text().strip(),
+                       '--binary', source / (environment['BINARY'] + '.orig'),
+                       '--patch-location', (source / 'patch-location').read_text().strip(),
                        '--concrete-run', self.concrete, '--output-dir', self.plan.parent,
                        '--timeout', _positive(timeout, 'planning timeout'),
                        '--wait-timeout', _positive(max_wait, 'planning wait'))
+        if self.frozen_view is not None:
+            argv.remove('--stream')
+            position = argv.index('--wait-timeout')
+            del argv[position:position + 2]
+            argv += ['--frozen-view', str(self.frozen_view.path)]
         if subject_timeout is not None:
             argv += ['--subject-timeout', str(_positive(subject_timeout, 'subject timeout'))]
         return argv
@@ -510,7 +547,7 @@ class Preparation:
         """Resolve the providers for the frozen subject weakness."""
         inputs = {}
         if weakness is None:
-            path = self.workdir / 'weakness'
+            path = self.input_source / 'weakness'
             weakness = path.read_text().strip() if path.exists() else None
         if weakness == 'CWE-805':
             inputs.update(heap='plt', projection=True)
@@ -532,9 +569,11 @@ class Preparation:
         plan = self.plan if observation_plan is None else Path(observation_plan).resolve()
         if not plan.is_file():
             raise ValueError('generation requires the completed frozen observation plan')
-        argv = _python('binradar.binradar_setup', '--generate-gpe', '-w', self.workdir,
+        argv = _python('binradar.binradar_setup', '--generate-gpe', '-w', self.input_source,
                        '--concrete-run', self.concrete, '--output', self.generation,
                        '--observation-plan', plan)
+        if self.frozen_view is not None:
+            argv += ['--frozen-view', str(self.frozen_view.path)]
         if self.execution_policy is not None:
             argv += ['--execution-policy', str(self.output / 'execution-policy.json')]
         for key, value in (('destination', hex(destination) if destination is not None else None),
@@ -555,7 +594,7 @@ class Preparation:
         receipt = self.output / 'generation-fallback.json'
         if receipt.exists() and json.loads(receipt.read_bytes())['artifact'] == str(self.generation):
             return None  # A provider refusal never authorizes a retry chain.
-        inputs = fresh_generation_fallback(generation, self.workdir)
+        inputs = fresh_generation_fallback(generation, self.input_source)
         if inputs is None:
             return None
         previous = self.generation
@@ -575,7 +614,9 @@ class Preparation:
         concrete_run = self.concrete if concrete_run is None else Path(concrete_run).resolve()
         # Prebuilt-generation callers need no concrete setup/staging step. The
         # resident reads init bytes and copies all mutable execution state itself.
-        source = self.workdir if self.workdir.is_dir() else self.source
+        source = self.input_source
+        if self.frozen_view is None and not source.is_dir():
+            source = self.source
         if child_timeout is None:
             child_timeout = (60 if self.execution_policy is None
                              else self.execution_policy['effective']['child_timeout'])
@@ -599,6 +640,17 @@ class Preparation:
         cwd = self.scratch / name
         cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
         environment = dict(os.environ)
+        if self.frozen_view is not None:
+            from binradar.binradar_setup import load_env
+            config_path = self.workdir / 'config.env'
+            config = (load_env(config_path) if config_path.is_file() else
+                      self._configuration(load_env(self.input_source / 'generate-concrete.env')))
+            settings = ('BRCACHE_MAX_CAPTURE_BYTES', 'TAOSC_LLM_MOUNT_NAMESPACE')
+            for key in tuple(environment):
+                if key.startswith('BINRADAR_OBS_') or key in settings:
+                    environment.pop(key)
+            environment.update((key, value) for key, value in config.items()
+                if key.startswith('BINRADAR_OBS_') or key in settings)
         if self.execution_policy is not None:
             from binradar.gpe_policy import _FIELDS
             for field, (key, _) in _FIELDS.items():

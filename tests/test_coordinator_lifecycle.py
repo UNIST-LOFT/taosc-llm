@@ -182,6 +182,26 @@ def test_lazy_preparation_touches_only_requested_action_and_never_changes_select
             assert coordinator.generation_path == selected and len(setup.builds) == 2
 
 
+def test_late_destination_build_uses_remaining_phase_not_an_arbitrary_quarter(worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        assert coordinator._prepare()
+        setup.clock.now = 60.0  # Twenty seconds remain in this fixture's collect phase.
+        def stage(name, argv, timeout):
+            if name == 'destination-build-1':
+                if timeout < 6.0:
+                    coordinator.gaps[name] = 'stage-deadline'
+                    return False
+                assert timeout <= coordinator.journal.remaining('collect')
+                setup.clock.now += 6.0
+            return setup.stage(name, argv, timeout)
+        monkeypatch.setattr(coordinator, '_stage', stage)
+        assert coordinator._prepare_destinations(setup.plan, [0, 1, 2], start_index=1)
+        second = coordinator.journal.get('destination_trials')['trials'][1]
+        assert second['status'] == 'complete' and 'reason' not in second
+
+
 @pytest.mark.parametrize('failure', ['normal-fire', 'zero-vector', 'missing-capture'])
 def test_automatic_guard_stop_requires_authenticated_decisive_activity(
         worlds, tmp_path, monkeypatch, failure):

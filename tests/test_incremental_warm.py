@@ -28,7 +28,7 @@ def _sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _row(index, payload, *, normal=False, fault=0x1234):
+def _row(index, payload, *, normal=False, fault=0x1234, time_ms=1):
     return (f'[testcase] [original-result] [id {index}] [file {index}_input] '
             f'[input-sha256 {_sha(payload)}] [version 4] [exit {"ok" if normal else "crash"}] '
             '[patch-loc 401a82] [func-entry 4018c0] [patch-hit 1] [func-hit 1] '
@@ -39,7 +39,7 @@ def _row(index, payload, *, normal=False, fault=0x1234):
             '[stacktrace []] [concrete-oracle qasan-main-v2] '
             f'[concrete-fault-valid {str(not normal).lower()}] '
             f'[raw-fault-addr {0 if normal else fault:x}] '
-            f'[concrete-fault-source {"unavailable" if normal else "native"}] [time 1]\n').encode()
+            f'[concrete-fault-source {"unavailable" if normal else "native"}] [time {time_ms}]\n').encode()
 
 
 def _generation(root, run):
@@ -133,10 +133,10 @@ def world(tmp_path, monkeypatch):
     control = ControlledExecution(monkeypatch)
     runners = []
 
-    def commit(index, *, normal=False, fault=0x1234):
+    def commit(index, *, normal=False, fault=0x1234, time_ms=1):
         payload = POC if index == 0 else f'controlled input {index}'.encode()
         (run / 'minimized' / f'{index}_input').write_bytes(payload)
-        row = _row(index, payload, normal=normal, fault=fault)
+        row = _row(index, payload, normal=normal, fault=fault, time_ms=time_ms)
         with (run / 'minimizer.sbsv').open('ab') as stream:
             stream.write(row)
         writer.append(row)

@@ -139,9 +139,10 @@ def _select(args):
             except (OSError, ValueError, KeyError) as error:
                 gaps.append({**trial, 'reason': 'generation-unavailable', 'detail': str(error)})
                 continue
-            identity = (generation.manifest['run'], generation.manifest['site']['address'])
+            identity = (generation.manifest['run'], generation.manifest['site']['address'],
+                        generation.manifest.get('frozen_inputs'))
             if subject is not None and identity != subject:
-                raise ValueError('destination trials require the same original run and instruction')
+                raise ValueError('destination trials require the same original run, instruction and frozen view')
             subject = identity
             trial.update(generation_id=generation.generation_id, destination=generation.destination)
             try:
@@ -207,6 +208,10 @@ def _select(args):
             options['max_evaluations'] = selected.archive.evaluations + max(0, args.max_evaluations - used)
             options['timeout'] = max(1e-9, selected.archive.state('spent_seconds', 0.0) + max(0, args.timeout - total_spent))
             result = selected.search(**options, fixed_first=False)
+        if (result.get('candidate') or {}).get('input_mode') == 'frozen':
+            from .publication import rebase_publication
+            owner = winner.output if winner is not None else selected.output
+            result = {**result, 'candidate': rebase_publication(result['candidate'], owner, output)}
         for row in trials:
             row['trial_index'] = order[row['generation_id']]
         result['trials'] = sorted(trials + gaps, key=lambda row: row['trial_index'])

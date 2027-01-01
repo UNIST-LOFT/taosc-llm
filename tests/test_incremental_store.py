@@ -106,9 +106,13 @@ def test_admission_conflicts_are_atomic_and_duplicates_are_idempotent(pool, tmp_
         pool.admit_cases([second, changed], metadata={'cursor': {'seq': 2}})
     assert [entry.case_id for entry in pool.cases()] == [first['case_id']]
     assert pool.metadata('cursor') == {'seq': 1}
-    # Different public IDs cannot silently alias a C input/oracle identity.
-    with pytest.raises(ValueError, match='conflicting case identity'):
-        pool.admit_cases([{**first, 'case_id': 'system:alias', 'representative': False}])
+    # Original IDs are obligations, not execution-cache keys. Repeated payloads
+    # may reuse execution identity without sharing their admission/warm state.
+    alias = {**first, 'case_id': 'system:alias', 'representative': False}
+    assert pool.admit_cases([alias]) == ['system:alias']
+    assert pool.case('system:alias').case.identity == pool.case(first['case_id']).case.identity
+    assert pool.case('system:alias').state == 'pending'
+    assert pool.admit_cases([alias]) == []
     foreign = replace(first['case'], context='foreign-context')
     with pytest.raises(ValueError, match='generation/context'):
         pool.admit_cases([{**second, 'case': foreign}])

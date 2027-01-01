@@ -55,6 +55,9 @@ GPE_FIELDS = (
     "identity_status", "recorded_verdict", "metadata_conflicts", "verification_id", "corpus_identity",
     "held_out_identity", "held_out_inputs", "synthesis_execution_policy", "deadline_monotonic",
     "verification_contract", "required_domains", "disabled_domains",
+    "input_mode", "frozen_view", "frozen_inputs", "budget_scope", "source_cost",
+    "input_supply", "input_scope", "system_scope", "function_scope", "timing",
+    "verify_frozen_tail", "frozen_tail", "collection_receipt", "frozen_corpus",
 )
 COLUMNS = ROW_FIELDS + METRIC_FIELDS + GPE_FIELDS
 _COMPACT_COLUMNS = (
@@ -138,6 +141,9 @@ def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
             if not directory.is_dir() and not (include_gpe and sibling.is_dir()):
                 found.append(RunSpec(label, directory, "missing_workdir",
                                      f"workdir not found: {directory}"))
+                continue
+            if (directory / 'frozen-corpus.json').is_file():
+                found.append(RunSpec(label, directory))
                 continue
             # Only explicit experiment/GPE discovery adds another workdir's
             # immutable attempts to the selected workdir's numbered runs.
@@ -547,6 +553,12 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, re
     root = spec.directory
     record_path = root / "run.json"
     try:
+        if (root / 'frozen-corpus.json').is_file():
+            from binradar.gpe_collection import project_collection
+            saved_path = root / 'frozen-corpus.json'
+            row.update(project_collection(_read_json(saved_path, dependencies)),
+                       collection_receipt=str(saved_path))
+            return row
         if (root / 'attempt.json').is_file() or (root / 'summary.json').is_file():
             from binradar.gpe_collection import project_saved
             saved_path = root / ('attempt.json' if (root / 'attempt.json').is_file() else 'summary.json')
@@ -565,9 +577,47 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, re
             manifest = _read_json(root / 'manifest.json', dependencies)
             state = _read_json(root / 'state.json', dependencies)
             evidence_rows = []
+            if manifest.get('collect_only'):
+                from binradar.gpe_collection import project_collection
+                for subject in manifest.get('subjects', []):
+                    cell = state.get('subjects', {}).get(subject, {}).get('br-gen-con', {})
+                    try:
+                        locator = cell.get('collection_receipt')
+                        if locator:
+                            path = resolve_saved_path(locator, root, relocate=relocate)
+                            raw = _consult(path, dependencies).read_bytes()
+                            if hashlib.sha256(raw).hexdigest() != cell.get('collection_receipt_sha256'):
+                                raise ValueError('campaign collection receipt checksum mismatch')
+                            saved = _decode(raw, path)
+                        else:
+                            saved = cell.get('frozen_corpus') or {'format': 'gpe-frozen-corpus-v1',
+                                                               'status': cell.get('status', 'missing')}
+                        item = project_collection(saved)
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        item = {'mode': 'collection', 'input_mode': 'collection',
+                                'evidence_stage': 'collection', 'collection_error': str(exc),
+                                'candidate_role': 'none', 'verified': False, 'final_observed': False}
+                    evidence_rows.append({**item, 'subject': subject, 'campaign_id': root.name})
+                row.update(mode='collection', workflow='gpe-collection', input_mode='collection',
+                           evidence_rows=evidence_rows, verified=False, final_observed=False,
+                           verification_status='not_run')
+                return row
             for subject, stages in state.get('subjects', {}).items():
                 consulted = set()
                 for stage, cell in stages.items():
+                    if (cell.get('status') in ('failed', 'cancelled', 'interrupted', 'error')
+                            and not cell.get('attempt_receipt')
+                            and not verification_summary_expected(cell)):
+                        evidence_rows.append({'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
+                            'attempt_id': cell.get('attempt_id'), 'stage': stage,
+                            'arm': {'gpe-no-llm': 'no-llm', 'gpe-llm': 'llm'}.get(stage),
+                            'evidence_stage': 'final' if stage == 'gpe-verify' else
+                                              'synthesis' if stage.startswith('gpe-') and stage != 'gpe-prepare' else 'preparation',
+                            'synthesis_status': cell['status'], 'candidate_role': 'none',
+                            'collection_error': cell.get('error') or cell.get('reason') or f"{stage} {cell['status']}",
+                            'coverage': 'unavailable', 'verified': False, 'final_observed': False,
+                            'matched': False, 'pairing_key': None,
+                            **{key: cell[key] for key in ('input_mode', 'frozen_inputs', 'budget_scope') if key in cell}})
                     for key in ('attempt_receipt', 'verification_summary'):
                         if key == 'verification_summary' and not verification_summary_expected(cell):
                             continue
@@ -599,6 +649,14 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, re
                                                   'collection_error': str(exc), 'verified': False})
             if manifest.get('workflow') != 'gpe' and not evidence_rows:
                 raise ValueError('campaign has no pinned GPE attempts')
+            if manifest.get('input_mode') == 'frozen':
+                present = {item['subject'] for item in evidence_rows}
+                evidence_rows.extend({'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
+                    'input_mode': 'frozen', 'evidence_stage': 'synthesis',
+                    'collection_error': 'No pinned frozen attempt evidence for declared subject',
+                    'candidate_role': 'none', 'coverage': 'unavailable', 'verified': False,
+                    'final_observed': False, 'matched': False, 'pairing_key': None}
+                    for subject in manifest.get('subjects', []) if subject not in present)
             row.update(mode='gpe', workflow='gpe-campaign', evidence_rows=merge_saved_rows(evidence_rows))
             return row
         if record_path.is_file() and not any((root / name).is_file() for name in
@@ -790,7 +848,8 @@ def collect_all(specs: list[RunSpec], jobs: int = 1) -> list[dict]:
         else:
             for child in children:
                 expanded = {**row, **child, 'evidence_rows': None, 'paired_arms': None}
-                expanded['collection_status'] = 'collection_error' if expanded.get('collection_error') else 'collected'
+                if expanded.get('mode') != 'collection':
+                    expanded['collection_status'] = 'collection_error' if expanded.get('collection_error') else 'collected'
                 rows.append(expanded)
     if any(row.get('attempt_id') for row in rows):
         from binradar.gpe_collection import merge_saved_rows
@@ -845,7 +904,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--run-prefix", help="default post-patch-single for --mode single, taosc-llm-out otherwise")
     parser.add_argument("--runs", choices=("all", "latest"), default="latest",
                         help="latest means highest numeric run, including failed runs")
-    parser.add_argument("--mode", choices=("all", *_MODES, "gpe"), default="all")
+    parser.add_argument("--mode", choices=("all", *_MODES, "gpe", "collection"), default="all")
     parser.add_argument("--format", choices=("log", "csv", "tsv", "json"), default="log")
     parser.add_argument("--verbose", choices=("compact", "full"), default="full",
                         help="output columns: full (default) or compact target/regression metrics")
