@@ -903,6 +903,26 @@ def test_missing_runner_record_keeps_recoverable_candidate_and_reports_lifecycle
     assert row["target_status"] == "target_absent"
 
 
+def test_saved_journal_symlinks_keep_payload_digest_checks(tmp_path):
+    from taosc_llm.collect_results import _journal_result
+    root = tmp_path / 'journal'
+    reference = store(root, {'status': 'saved'})
+    segments = root / 'segments'
+    segments.mkdir()
+    source = root / 'segment.jsonl'
+    source.write_text(json.dumps(event('result', {'result': reference})) + '\n')
+    (segments / '00000001.jsonl').symlink_to('../segment.jsonl')
+    payload = root / reference['path']
+    saved = root / 'saved.json'
+    payload.rename(saved)
+    payload.symlink_to('../saved.json')
+    projected, _ = _journal_result(root)
+    assert projected == {'status': 'saved'}
+    saved.write_text('{}')
+    with pytest.raises(ValueError, match='checksum mismatch'):
+        _journal_result(root)
+
+
 def test_negative_jobs_is_usage_error():
     with pytest.raises(SystemExit) as raised:
         main(["--jobs", "-1"])
@@ -934,6 +954,19 @@ def selected_single(root, *, schema_version=5, observations=None):
                                "verified": False, "binradar_verification": "not_run"}
     save(root / "patch-selection.json", selected)
     return selected
+
+
+@pytest.mark.parametrize('name', ['fixture.brpatched', 'evaluation.json'])
+def test_saved_single_symlinks_keep_digest_authenticated_identity(tmp_path, name):
+    root = tmp_path / 'selection'
+    selected_single(root)
+    target = root / (name + '.saved')
+    (root / name).rename(target)
+    (root / name).symlink_to(target.name)
+    assert collect(root)['collection_error'] is None
+    target.write_bytes(b'changed archived bytes')
+    row = collect(root)
+    assert 'checksum mismatch' in row['collection_error'] and not row.get('verified')
 
 
 @pytest.mark.parametrize("schema_version", [2, 3, 4, 5])
@@ -1438,6 +1471,24 @@ def test_saved_gpe_reports_keep_native_summary_semantics_and_distinct_identity(
     if subject:
         assert row['lifecycle'] == 'finished' and row['reconciled'] is True
         assert row['budget']['evaluations'] == 4 and row['closure']['exclusions'] == int(excluded)
+
+
+def test_saved_gpe_additive_diagnostics_preserve_required_publication_checks(tmp_path):
+    record = saved_gpe_publication()
+    record['summary']['diagnostics'] = {'search_attempts': 4}
+    record['summary']['domains']['system']['diagnostic_observations'] = 7
+    root = tmp_path / 'saved'
+    save(root / 'candidate.json', record)
+    row = collect(root)
+    assert row['collection_error'] is None and row['candidate_role'] == 'selected'
+    assert row['gpe_summary']['diagnostics'] == {'search_attempts': 4}
+    record['summary']['domains']['system']['repairs'] = 2
+    save(root / 'candidate.json', record)
+    assert 'disagrees' in collect(root)['collection_error']
+    record['summary']['domains']['system']['repairs'] = 1
+    record['report']['scope_digest'] = 'wrong-scope'
+    save(root / 'candidate.json', record)
+    assert 'scope_digest mismatch' in collect(root)['collection_error']
 
 
 @pytest.mark.parametrize('status,reconciled', [('partial', False), ('evaluated', False),

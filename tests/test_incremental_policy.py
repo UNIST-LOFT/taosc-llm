@@ -27,7 +27,7 @@ def diagnostic(tmp_path, status='missing_target_crash', *, collection='complete'
 
 @pytest.mark.parametrize('reason', [
     'initialization-shadow-capacity', 'window_overflow', 'native_reference_unavailable',
-    'patch-not-reached', 'missing_target_crash', 'trace_capacity_exhausted',
+    'patch-not-reached', 'missing_target_crash', 'trace_capacity_exhausted', 'object-metadata-capacity',
 ])
 def test_completed_diagnostic_requires_explicit_fallback_and_preserves_original(tmp_path, reason):
     source, original = diagnostic(tmp_path, reason)
@@ -97,7 +97,7 @@ def test_allowed_summary_cannot_hide_failed_required_execution(tmp_path, locatio
 
 
 @pytest.mark.parametrize('reason', [
-    'initialization_shadow_capacity', 'window_overflow', 'trace_capacity_exhausted',
+    'initialization_shadow_capacity', 'window_overflow', 'trace_capacity_exhausted', 'object_metadata_capacity',
     'patch_not_reached', 'fault_reference_unavailable', 'fault_reference_mismatch', 'non_target_signal',
 ])
 def test_completed_nonfatal_diagnostics_keep_actual_exclusion_reasons(tmp_path, reason):
@@ -189,7 +189,7 @@ def test_shared_generation_uses_plan_without_stack_helper(world, monkeypatch, co
         return SimpleNamespace(poll=lambda: 0)
     monkeypatch.setattr(shared.Preparation, 'start', start)
     monkeypatch.setattr(shared, 'load_generation', lambda path, run:
-        SimpleNamespace(generation_id='a' * 64, destination=0))
+        SimpleNamespace(generation_id='a' * 64, destination=0, manifest={}))
     artifact = prepared.generation(0, deadline=time.monotonic() + 1)
     assert prepared.generation(0, deadline=time.monotonic() + 1) == artifact
     assert [name for name, _ in calls] == ['build']
@@ -450,7 +450,7 @@ def test_shared_failed_build_retries_privately_but_never_over_active_writer(worl
     monkeypatch.setattr(shared.Preparation, 'start', start)
     monkeypatch.setattr(shared.OwnedProcess, 'writer_active', lambda record: active.value)
     monkeypatch.setattr(shared, 'load_generation', lambda path, run:
-        SimpleNamespace(generation_id='a' * 64, destination=0))
+        SimpleNamespace(generation_id='a' * 64, destination=0, manifest={}))
     with pytest.raises(ValueError, match='build exited 7'):
         prepared.generation(0, deadline=time.monotonic() + 1)
     active.value = True
@@ -595,9 +595,10 @@ def test_shared_owner_records_actual_producer_and_cleanup_closure(world, monkeyp
     def stop(deadline):
         if closure == 'timeout':
             raise TimeoutError('concrete cleanup deadline')
+        if code.value is None:
+            stop_signal(None)
         return code.value
-    coord.processes['concrete'] = SimpleNamespace(poll=lambda: code.value,
-        send_signal=stop_signal, stop=stop)
+    coord.processes['concrete'] = SimpleNamespace(poll=lambda: code.value, stop=stop)
     coord.owned_names.add('concrete')
     monkeypatch.setattr(coord, '_restore_processes', lambda: None)
     monkeypatch.setattr(coord, '_stage', lambda *args: True)
@@ -779,7 +780,7 @@ def test_shared_generation_timeout_reaps_and_allows_private_retry(world, monkeyp
     monkeypatch.setattr(shared.Preparation, 'start', start)
     monkeypatch.setattr(shared.OwnedProcess, 'writer_active', lambda record: False)
     monkeypatch.setattr(shared, 'load_generation', lambda path, run:
-        SimpleNamespace(generation_id='a' * 64, destination=0))
+        SimpleNamespace(generation_id='a' * 64, destination=0, manifest={}))
     with pytest.raises(TimeoutError, match='build deadline'):
         prepared.generation(0, deadline=1.01)
     assert stops[0][0] == pytest.approx(3.01)
@@ -792,6 +793,9 @@ def test_shared_generation_timeout_reaps_and_allows_private_retry(world, monkeyp
 @pytest.mark.parametrize('terminal', [False, True])
 def test_shared_owner_loss_is_refreshed_during_consumer_run(world, monkeypatch, terminal):
     from taosc_llm.incremental import preparation as shared
+    from types import SimpleNamespace
+    clock = [100.]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     prepared = _shared_preparation(world, status='ready')
     owner = Coordinator(world.root / 'consumer-live', preparation=prepared.manifest)
     owner._refresh_preparation_gaps()
@@ -801,10 +805,14 @@ def test_shared_owner_loss_is_refreshed_during_consumer_run(world, monkeypatch, 
     if terminal:
         world.writer.close('done')
     owner._refresh_preparation_gaps()
+    assert not owner.gaps
+    clock[0] += 1.
+    owner._refresh_preparation_gaps()
     assert ('concrete' in owner.gaps) is not terminal
     value.update(status='partial', gaps={'concrete': 'producer-failed'},
         cleanup_gaps={'owner': 'bounded cleanup incomplete'})
     prepared.manifest.write_text(json.dumps(value))
+    clock[0] += 1.
     owner._refresh_preparation_gaps()
     assert owner.gaps['preparation'] == 'shared-preparation-partial'
     assert owner.gaps['preparation:concrete'] == 'producer-failed'

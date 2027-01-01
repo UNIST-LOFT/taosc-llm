@@ -26,6 +26,15 @@ class ProcessOwnershipError(RuntimeError):
     """An existing producer cannot safely be started again or reattached."""
 
 
+def _add_note(error: BaseException, note: str) -> None:
+    """Keep secondary cleanup diagnostics on Python 3.10 as well as 3.11+."""
+    notes = getattr(error, '__notes__', None)
+    if notes is None:
+        notes = []
+        error.__notes__ = notes
+    notes.append(note)
+
+
 def _identity(pid: int, *, parent: int | None = None) -> dict | None:
     state = _stat(pid)
     if state is None or parent is not None and state[0] != parent:
@@ -96,11 +105,14 @@ class OwnedProcess:
             result.name, result.argv, result.cwd, result.log = name, list(map(str, argv)), cwd, log
             result._lock, result._owner = lock, owner
             result._terminal = {'path': str(owner.with_name(owner.name + '.terminal.json')),
+                                'control_path': str(owner.with_name(owner.name + '.control.json')),
                                 'token': uuid.uuid4().hex}
             result._job = None
             result._guardian_fd = result._command_fd = None
             result._closed = False
-            result._supervisor = Supervisor(.2, held_fds=(lock.fileno(),))
+            # The fallback grace covers an unannounced owner disconnect only.
+            # Explicit stop requests carry their own absolute escalation time.
+            result._supervisor = Supervisor(1., held_fds=(lock.fileno(),))
             result._job = result._supervisor.start(
                 result.argv, cwd=cwd, stdout=log,
                 stderr=log.with_name(log.name + '.stderr'), env=env, name=name,
@@ -114,17 +126,22 @@ class OwnedProcess:
             result._command_fd = _started_descriptor(result._command, parent=guardian_pid)
             _publish(owner, result.record())
             return result
-        except BaseException:
+        except BaseException as error:
             try:
                 if 'result' in locals():
                     # start() can fail after creating its guardian but before
                     # returning a Job. The supervisor still owns that tree.
                     result._supervisor.close()
+            except BaseException as cleanup_error:
+                _add_note(error, f'producer cleanup failed: {type(cleanup_error).__name__}: {cleanup_error}')
             finally:
-                if 'result' in locals():
-                    result._release()
-                else:
-                    lock.close()
+                try:
+                    if 'result' in locals():
+                        result._release()
+                    else:
+                        lock.close()
+                except BaseException as release_error:
+                    _add_note(error, f'producer release failed: {type(release_error).__name__}: {release_error}')
             raise
 
     @classmethod
@@ -235,6 +252,54 @@ class OwnedProcess:
             except ProcessLookupError:
                 pass
 
+    def request_stop(self, deadline, cooperative=True) -> None:
+        """Begin idempotent shutdown without waiting; later requests only tighten it."""
+        if not math.isfinite(deadline):
+            raise ValueError('stop requires a finite monotonic deadline')
+        if self._closed:
+            return
+        if self._job is not None and self._job.process.poll() is not None:
+            self.poll()  # Drain/authenticate terminal status before releasing ownership.
+            return
+        now = time.monotonic()
+        remaining = max(0., deadline - now)
+        force_at = deadline - min(1., remaining / 4) if cooperative and remaining else now
+        original = None
+        try:
+            if self._terminal is not None and self._terminal.get('control_path'):
+                path = Path(self._terminal['control_path'])
+                if path.exists():
+                    previous = json.loads(path.read_bytes())
+                    if previous.get('token') == self._terminal['token']:
+                        force_at = min(force_at, previous['force_at'])
+                _publish(path, {'token': self._terminal['token'], 'force_at': force_at})
+            if self._job is not None:
+                self._job._channel.send({'stop': True, 'force': not cooperative or remaining == 0,
+                                         'force_at': force_at})
+        except (OSError, ValueError) as error:
+            if isinstance(error, (BrokenPipeError, ConnectionResetError)) and self._job is not None:
+                # A natural exit can close the request direction immediately
+                # after the nonblocking exit check. Drain its terminal event
+                # before closing the response direction; poll still raises any
+                # genuine status/protocol failure instead of hiding it.
+                self.poll()
+                if self._job._done and not self._job._survivors:
+                    return
+            original = error
+            if self._job is not None:
+                self._job._channel.connection.close()
+        # A reattached owner has no channel. SIGINT is an idempotent wakeup,
+        # not a second interrupt to the command's watermark publication.
+        if self._job is None or original is not None:
+            if self._guardian_fd is not None:
+                try:
+                    signal.pidfd_send_signal(self._guardian_fd,
+                                            signal.SIGINT if cooperative else signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        if original is not None:
+            raise original
+
     def stop(self, deadline, cooperative=True) -> int:
         """Request stop before waiting, then force bounded kill/reap of descendants.
 
@@ -245,42 +310,50 @@ class OwnedProcess:
             raise ValueError('stop requires a finite monotonic deadline')
         if self._closed:
             return self.poll()
-        remaining = max(0., deadline - time.monotonic())
-        force_at = time.monotonic() + remaining / 2 if cooperative else time.monotonic()
-        # The guardian signals every owned descendant once per escalation.
-        # Signalling the leader here as well can interrupt its SIGINT cleanup.
-        if self._job is not None:
+        now = time.monotonic()
+        remaining = max(0., deadline - now)
+        # Leave a bounded part of the supplied budget for forced kill/reap,
+        # rather than truncating every cooperative terminal write at 0.2s.
+        force_at = deadline - min(1., remaining / 4) if cooperative else now
+        original = None
+
+        def request(force=False):
+            nonlocal original
             try:
-                self._job._channel.send({'stop': True, 'force': not cooperative})
-            except OSError:
-                pass  # EOF already requests guardian cleanup.
-        else:
-            try:
-                signal.pidfd_send_signal(self._guardian_fd, signal.SIGINT)
-            except ProcessLookupError:
-                return self.poll()
-        forced = False
+                self.request_stop(deadline, cooperative=not force)
+            except BaseException as error:
+                if original is None:
+                    original = error
+
+        request(force=not cooperative or remaining == 0)
+        forced = not cooperative or remaining == 0
         while True:
-            code = self.poll()
-            if code is not None:
-                return code
+            if original is None:
+                try:
+                    code = self.poll()
+                    if code is not None:
+                        return code
+                except BaseException as error:
+                    original = error
+            if original is not None:
+                # Status is diagnostic, not the authority for whether this
+                # guardian has exited. Reap independently and retain the first
+                # failure even if a valid terminal receipt eventually arrives.
+                exited = (self._job.process.poll() is not None if self._job is not None
+                          else bool(select.select([self._guardian_fd], [], [], 0)[0]))
+                if exited:
+                    self._release()
+                    raise original
             now = time.monotonic()
-            if not forced and now >= force_at:
-                if self._job is not None:
-                    try:
-                        self._job._channel.send({'force': True})
-                    except OSError:
-                        pass
-                else:
-                    try:
-                        signal.pidfd_send_signal(self._guardian_fd, signal.SIGTERM)
-                    except ProcessLookupError:
-                        return self.poll()
+            if not forced and (original is not None or now >= force_at):
+                request(force=True)
                 forced = True
             if now >= deadline:
-                raise TimeoutError(f'{self.name}: bounded cleanup has not reaped the guardian')
-            # Startup can observe an already-reaped guardian before pidfd_open.
-            # The local Job still owns its status channel and Popen reaping.
+                error = TimeoutError(f'{self.name}: bounded cleanup has not reaped the guardian')
+                if original is not None:
+                    _add_note(original, str(error))
+                    raise original
+                raise error
             descriptors = [] if self._guardian_fd is None else [self._guardian_fd]
             select.select(descriptors, [], [], min(.02, deadline - now))
 
@@ -318,7 +391,9 @@ class Preparation:
     """Disjoint private workdir, evidence outputs and per-stage execution scratch."""
 
     def __init__(self, source: Path, output: Path, *, execution_policy=None):
-        self.execution_policy = execution_policy
+        from binradar.gpe_policy import validate_execution_policy
+        self.execution_policy = (None if execution_policy is None
+                                 else validate_execution_policy(execution_policy))
         self.source = Path(source).resolve(strict=True)
         self.output = Path(output).resolve()
         if self.output.is_relative_to(self.source) or self.source.is_relative_to(self.output):
@@ -371,16 +446,29 @@ class Preparation:
                         shutil.copy2(path, private / name)
                     elif name in ('patch-location', 'destinations', 'generate-concrete.env', f'{binary}.orig'):
                         raise FileNotFoundError(path)
-                # Setup consumes config.env, not generate-concrete.env. Bind
-                # it to the same frozen paths/argv whose inputs we just copied.
-                shutil.copy2(self.source / 'generate-concrete.env', private / 'config.env')
+                # Keep subject controls which original-only setup intentionally
+                # strips (notably BINRADAR_OBS_*), but always stage the captured
+                # invocation/input identity rather than stale external paths.
+                from binradar.binradar_setup import save_env
+                frozen_path = next((path for path in (self.source / 'work' / 'config.env',
+                    self.source / 'config.env') if path.is_file()), None)
+                config = {**environment, **(load_env(frozen_path) if frozen_path else {})}
+                for key in ('BINARY', 'POC_DIR', 'POC_INPUT', 'TEST_CMD', 'PATCH_LOC'):
+                    if key in environment:
+                        config[key] = environment[key]
+                config.update((key, value) for key, value in os.environ.items()
+                              if key.startswith('BINRADAR_OBS_'))
                 if self.execution_policy is not None:
-                    from binradar.binradar_setup import save_env
-                    config = load_env(private / 'config.env')
+                    from binradar.gpe_policy import _FIELDS
                     effective = self.execution_policy['effective']
-                    config.update(BINRADAR_QEMU_EXEC_TIMEOUT=str(effective['case_timeout']),
-                                  BINRADAR_QEMU_MEMORY_MB=str(effective['memory_mb']))
-                    save_env(config, private / 'config.env')
+                    for field, (key, _) in _FIELDS.items():
+                        if key is not None:
+                            value = effective[field]
+                            if value is None:
+                                config.pop(key, None)
+                            else:
+                                config[key] = str(int(value)) if type(value) is bool else str(value)
+                save_env(config, private / 'config.env')
                 directory, poc = paths
                 _copy_tree(self.source / directory, private / directory)
                 if not (private / poc).exists():
@@ -403,23 +491,17 @@ class Preparation:
             argv += ['--forkserver-child-timeout', str(_child_timeout(child_timeout))]
         return argv
 
-    def plan_argv(self, timeout, *, subject_timeout=None, max_wait=300,
-                  fault_reference=None) -> list[str]:
+    def plan_argv(self, timeout, *, subject_timeout=None, max_wait=300) -> list[str]:
         from binradar.binradar_setup import load_env
         environment = load_env(self.workdir / 'generate-concrete.env')
-        if fault_reference is None:
-            path = self.workdir / 'trace' / 'crash.address'
-            text = path.read_text().strip() if path.exists() else ''
-            if text:
-                fault_reference = int(text, 16)
+        # Stream mode authenticates the committed qasan-main-v2 representative.
+        # A legacy raw tracer PC is neither that oracle nor its address domain.
         argv = _python('binradar.plan_observations', '--stream', '--config', self.workdir / 'config.env',
                        '--binary', self.workdir / (environment['BINARY'] + '.orig'),
                        '--patch-location', (self.workdir / 'patch-location').read_text().strip(),
                        '--concrete-run', self.concrete, '--output-dir', self.plan.parent,
                        '--timeout', _positive(timeout, 'planning timeout'),
                        '--wait-timeout', _positive(max_wait, 'planning wait'))
-        if fault_reference is not None:
-            argv += ['--fault-reference', hex(fault_reference)]
         if subject_timeout is not None:
             argv += ['--subject-timeout', str(_positive(subject_timeout, 'subject timeout'))]
         return argv
@@ -466,18 +548,43 @@ class Preparation:
                 argv.append('--' + key)
         return argv
 
-    def resident_argv(self, timeout, child_timeout, *, attempts=0, entrypoint=None,
+    def generation_fallback_argv(self, generation, *, observation_plan=None) -> list[str] | None:
+        """Select a new output only for a completed, recorded provider refusal."""
+        from dataclasses import asdict
+        from binradar.gpe_generation import fresh_generation_fallback
+        receipt = self.output / 'generation-fallback.json'
+        if receipt.exists() and json.loads(receipt.read_bytes())['artifact'] == str(self.generation):
+            return None  # A provider refusal never authorizes a retry chain.
+        inputs = fresh_generation_fallback(generation, self.workdir)
+        if inputs is None:
+            return None
+        previous = self.generation
+        self.generation = previous.with_name(previous.name + '-allocator-fallback')
+        _publish(self.output / 'generation-fallback.json', {
+            'source_generation_id': generation.generation_id,
+            'source_artifact': str(previous), 'artifact': str(self.generation),
+            'allocator_availability': generation.manifest['providers']['allocator_availability'],
+            'requested_inputs': asdict(inputs)})
+        return self.generation_argv(generation.destination, observation_plan=observation_plan,
+            **{key: getattr(inputs, key) for key in ('registers_only', 'heap', 'projection',
+                'lifetime', 'lifetime_source', 'permissions', 'quarantine_bytes')})
+
+    def resident_argv(self, timeout, child_timeout=None, *, attempts=0, entrypoint=None,
                       generation=None, concrete_run=None) -> list[str]:
         generation = self.generation if generation is None else Path(generation).resolve()
         concrete_run = self.concrete if concrete_run is None else Path(concrete_run).resolve()
         # Prebuilt-generation callers need no concrete setup/staging step. The
         # resident reads init bytes and copies all mutable execution state itself.
         source = self.workdir if self.workdir.is_dir() else self.source
+        if child_timeout is None:
+            child_timeout = (60 if self.execution_policy is None
+                             else self.execution_policy['effective']['child_timeout'])
         argv = _python('binradar.gpe_replay', '--generation', generation,
                        '--source', source, '--concrete-run', concrete_run,
                        '--output', self.resident, '--timeout', _positive(timeout, 'resident timeout'),
                        '--child-timeout', _child_timeout(child_timeout), '--attempts', attempts)
         if self.execution_policy is not None:
+            argv += ['--execution-policy', str(self.output / 'execution-policy.json')]
             effective = self.execution_policy['effective']
             if effective['mount_namespace']:
                 argv.append('--mount-namespace')
@@ -492,6 +599,16 @@ class Preparation:
         cwd = self.scratch / name
         cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
         environment = dict(os.environ)
+        if self.execution_policy is not None:
+            from binradar.gpe_policy import _FIELDS
+            for field, (key, _) in _FIELDS.items():
+                if key is None:
+                    continue
+                value = self.execution_policy['effective'][field]
+                if value is None:
+                    environment.pop(key, None)
+                else:
+                    environment[key] = str(int(value)) if type(value) is bool else str(value)
         # A private cwd must not hide either editable source checkout.
         import binradar
         from binradar import paths

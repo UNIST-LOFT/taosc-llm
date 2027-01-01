@@ -276,7 +276,8 @@ def test_interrupted_host_admission_and_partial_cache_survive_resume(worlds):
     output, cache = world.root / 'coordinated', world.root / 'coordinated-cache'
     request = {'id': 'test', 'kind': 'search', 'epoch_id': epoch.epoch_id,
                'deadline': time.monotonic() + 5, 'max_evaluations': 1, 'search': {'mode': 'no-llm'}}
-    with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id, output=output, cache_dir=cache) as session:
+    with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id, output=output,
+                            cache_dir=cache, workers=1) as session:
         session.configure(request, lambda *_: None, lambda: False)
         initial = session.evaluator._save_case
         def stop_after_first(*args):
@@ -288,12 +289,15 @@ def test_interrupted_host_admission_and_partial_cache_survive_resume(worlds):
             session.evaluate('if (rax == 1) goto error_handling;')
         assert session.archive.state('coordinator_admissions') == 1
         assert session.archive.evaluations == 0
-    with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id, output=output, cache_dir=cache) as session:
+        assert [case_id for case_id, _ in world.executions] == ['system:1']
+    with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id, output=output,
+                            cache_dir=cache, workers=1) as session:
         session.configure(request, lambda *_: None, lambda: False)
         assert session.archive.state('pending') is not None
         result = session.evaluate('if (rax == 1) goto error_handling;')
         assert session.archive.state('coordinator_admissions') == 1
         assert len(result.rows) == 2
+        assert [case_id for case_id, _ in world.executions] == ['system:1']
         with pytest.raises(SearchLimit, match='cumulative'):
             session.evaluate('if (rax == 2) goto error_handling;')
 
@@ -503,31 +507,58 @@ int main(void) { encounter(); return 0; }
             _assert_live_native_coordinator(tmp_path, monkeypatch, generation, source, run, writer,
                                             addresses['encounter'])
             return
+        import threading
+        from binradar.binradar_replay import ReplayServer
+
         resident_output = tmp_path / 'resident'
-        with resident(generation, source, run, resident_output, timeout=10, child_timeout=1,
-                      attempts=4, entrypoint=addresses['encounter']) as active:
-            assert active.inventory['mutation_ids']
-            output = tmp_path / 'subject'
-            coordinator = Coordinator(output, generation=generation.artifact.parent, concrete_run=run,
-                resident_run=resident_output, limits=Limits(end=10, collect=6, search=8, drain=1, cleanup=1),
-                policy=POLICY, case_timeout=1, slice_seconds=.5,
-                search={'mode': 'no-llm', 'weakness': 'CWE-617'})
-            with ThreadPoolExecutor(max_workers=2) as workers:
+        baseline_committed, resume_generation = threading.Event(), threading.Event()
+        owner = {}
+        generate = ReplayServer.run_generation_attempt
+
+        def pause_after_baseline(service, tracer):
+            summary = generate(service, tracer)
+            if summary.attempt == 1:
+                assert not service._mutation_ids
+                owner['service'] = service
+                baseline_committed.set()
+                assert resume_generation.wait(8), 'native baseline fixture was not released'
+            return summary
+
+        monkeypatch.setattr(ReplayServer, 'run_generation_attempt', pause_after_baseline)
+
+        def produce():
+            with resident(generation, source, run, resident_output, timeout=10, child_timeout=1,
+                          attempts=4, entrypoint=addresses['encounter']) as active:
+                assert active.inventory['mutation_ids']
+                active.serve()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            producing = workers.submit(produce)
+            try:
+                assert baseline_committed.wait(5), 'native baseline was not committed'
+                assert not (resident_output / 'gpe-run.json').exists()
+                output = tmp_path / 'subject'
+                coordinator = Coordinator(output, generation=generation.artifact.parent, concrete_run=run,
+                    resident_run=resident_output, limits=Limits(end=10, collect=6, search=8, drain=1, cleanup=1),
+                    policy=POLICY, case_timeout=1, slice_seconds=.5,
+                    search={'mode': 'no-llm', 'weakness': 'CWE-617'})
                 future = workers.submit(coordinator.run)
                 first = wait_for(lambda: state(output, 'first_evaluation'))
                 assert not first['resident_ready'] and first['concrete_running']
-                service = workers.submit(active.serve)
-                try:
-                    wait_for(lambda: state(output, 'function_import'))
-                    close_original(writer, run)
-                    result = future.result(timeout=10)
-                    assert result['status'] == 'evaluated', result
-                    assert result['candidate']['epoch_id'] == result['final_epoch']
-                    domains = {row['domain'] for row in result['candidate']['report']['rows']}
-                    assert domains == {'system', 'function'}
-                    with sqlite3.connect(output / 'coordinator.sqlite3') as db:
-                        assert db.execute('SELECT COUNT(*) FROM epochs').fetchone()[0] >= 2
-                    assert result['verified'] is False
-                finally:
-                    active.service.request_shutdown()
-                    service.result(timeout=3)
+                assert not state(output, 'function_import')
+                resume_generation.set()
+                wait_for(lambda: state(output, 'function_import'))
+                close_original(writer, run)
+                result = future.result(timeout=10)
+                assert result['status'] == 'evaluated', result
+                assert result['candidate']['epoch_id'] == result['final_epoch']
+                domains = {row['domain'] for row in result['candidate']['report']['rows']}
+                assert domains == {'system', 'function'}
+                with sqlite3.connect(output / 'coordinator.sqlite3') as db:
+                    assert db.execute('SELECT COUNT(*) FROM epochs').fetchone()[0] >= 2
+                assert result['verified'] is False
+            finally:
+                resume_generation.set()
+                if 'service' in owner:
+                    owner['service'].request_shutdown()
+                producing.result(timeout=5)

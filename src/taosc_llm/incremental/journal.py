@@ -29,6 +29,17 @@ def _json(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
 
+def _identity_binding(identity):
+    if identity.get('format') != 'gpe-subject-v2':
+        return identity
+    binding = {key: value for key, value in identity.items() if key not in
+               ('workers', 'slice_seconds', 'policy', 'planner_timeout', 'post_reconcile_reserve')}
+    if 'execution_policy' in binding:
+        from binradar.gpe_policy import execution_identity
+        binding['execution_policy'] = execution_identity(binding['execution_policy'])
+    return binding
+
+
 def _nonnegative(value, name):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
         raise ValueError(f'{name} must be finite and nonnegative')
@@ -80,7 +91,7 @@ def _host_binding():
 
 
 class Journal:
-    def __init__(self, root, identity, limits=Limits(), *, overwrite=False,
+    def __init__(self, root, identity, limits=Limits(), *, overwrite=False, extend_budget=False,
                  protected_paths=(), clock=time.monotonic, wall_clock=time.time):
         if not isinstance(identity, dict):
             raise TypeError('journal identity must be a dict')
@@ -93,6 +104,7 @@ class Journal:
         self._host = _host_binding()
         self._closed = False
         self._db = self._lock = None
+        self._values = {'metadata': {}, 'state': {}}
         self._protected = sorted({str(Path(path).resolve()) for path in protected_paths})
         self._check_paths(self._protected)
         try:
@@ -133,6 +145,7 @@ class Journal:
                 CREATE TABLE IF NOT EXISTS processes (
                     id TEXT PRIMARY KEY, binding TEXT NOT NULL, state TEXT NOT NULL);
             ''')
+            amendment = None
             old = self._metadata('identity')
             if old is None:
                 now, wall = self._read_clocks()
@@ -147,10 +160,14 @@ class Journal:
             else:
                 if self._metadata('version') != VERSION:
                     raise JournalError('incompatible coordinator semantic version')
-                if _json(old) != _json(self.identity):
+                if _json(_identity_binding(old)) != _json(_identity_binding(self.identity)):
                     raise JournalError('incompatible coordinator identity/generation')
-                if _json(self._metadata('limits')) != _json(asdict(limits)):
-                    raise JournalError('incompatible coordinator limits/configuration')
+                saved_limits = self._metadata('limits')
+                if saved_limits != asdict(limits):
+                    if (not extend_budget or self.completed or limits.end <= saved_limits['end']
+                            or limits.max_evaluations < saved_limits['max_evaluations']):
+                        raise JournalError('incompatible coordinator limits/configuration; active budget extension requires --extend-budget')
+                    amendment = saved_limits
                 if self.completed:
                     self._anchor = self._metadata('clock')
                 else:
@@ -159,9 +176,32 @@ class Journal:
                         self._put('metadata', 'clock', self._anchor)
                         self._put('metadata', 'protected_paths', self._protected)
             self._last_monotonic = self._anchor['monotonic']
+            if amendment is not None:
+                self._extend_limits(amendment)
+            if old is not None and old != self.identity and not self.completed:
+                self.checkpoint({'resume_configuration': self.identity}, event='scheduling-updated')
         except BaseException:
             self._release()
             raise
+
+    def _extend_limits(self, previous):
+        delta = self.limits.end - previous['end']
+        with self._transaction('budget-extended', {'previous': previous, 'requested': asdict(self.limits)}):
+            self._put('metadata', 'limits', asdict(self.limits))
+            hard_end = self.get('hard_end', previous['end']) + delta
+            self._put('state', 'hard_end', min(self.limits.end, hard_end))
+            effective = self.get('effective_limits')
+            if effective is not None:
+                effective.update({key: min(getattr(self.limits, key), effective[key] + delta)
+                                  for key in ('end', 'collect', 'search')})
+                effective.update(drain=self.limits.drain, cleanup=self.limits.cleanup,
+                                 max_evaluations=self.limits.max_evaluations)
+                self._put('state', 'effective_limits', effective)
+            reserve = self.get('reconciliation_reserve')
+            if reserve is not None:
+                reserve.update({key: min(getattr(self.limits, key), reserve[key] + delta)
+                                for key in ('collect', 'search') if key in reserve})
+                self._put('state', 'reconciliation_reserve', reserve)
 
     def _check_paths(self, paths):
         for value in paths:
@@ -213,13 +253,21 @@ class Journal:
         if self.completed:
             raise JournalError('completed coordinator journal is immutable')
 
+    def _value(self, table, key, default=None):
+        cache = self._values[table]
+        if key not in cache:
+            row = self._db.execute(f'SELECT value FROM {table} WHERE key=?', (key,)).fetchone()
+            cache[key] = None if row is None else row[0]
+        return default if cache[key] is None else json.loads(cache[key])
+
     def _metadata(self, key):
-        row = self._db.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()
-        return None if row is None else json.loads(row[0])
+        return self._value('metadata', key)
 
     def _put(self, table, key, value):
+        encoded = _json(value)
         self._db.execute(f'INSERT INTO {table} VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                         (key, _json(value)))
+                         (key, encoded))
+        self._values[table][key] = encoded
 
     def _event(self, event, detail, elapsed):
         if not isinstance(event, str) or not event:
@@ -231,15 +279,19 @@ class Journal:
     def _transaction(self, event, detail=None, *, point=None):
         self._ensure_mutable()
         point = self._timepoint() if point is None else point
-        with self._db:
-            yield point['elapsed']
-            self._put('metadata', 'clock', point)
-            self._event(event, detail, point['elapsed'])
+        try:
+            with self._db:
+                yield point['elapsed']
+                self._put('metadata', 'clock', point)
+                self._event(event, detail, point['elapsed'])
+        except BaseException:
+            for cache in self._values.values():
+                cache.clear()
+            raise
 
     def get(self, key, default=None):
         self._ensure_open()
-        row = self._db.execute('SELECT value FROM state WHERE key=?', (key,)).fetchone()
-        return default if row is None else json.loads(row[0])
+        return self._value('state', key, default)
 
     def set(self, key, value):
         self.checkpoint({key: value})
@@ -315,8 +367,9 @@ class Journal:
             raise ValueError('unknown subject deadline boundary')
         effective = self.get('effective_limits')
         limit = getattr(self.limits, boundary) if effective is None else effective[boundary]
-        return min(limit, self.get('hard_end', self.limits.end),
-                   self.get('reconciliation_reserve', {}).get(boundary, limit))
+        phase_pause = self.get('paired_seconds', 0.0) if boundary != 'end' else 0.0
+        return min(limit + phase_pause, self.get('hard_end', self.limits.end),
+                   self.get('reconciliation_reserve', {}).get(boundary, limit) + phase_pause)
 
     def deadline(self, boundary='end'):
         point = self._timepoint()

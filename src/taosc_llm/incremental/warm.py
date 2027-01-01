@@ -81,6 +81,7 @@ class WarmRunner:
         self.workers, self.timeout, self.memory_mb = workers, timeout, memory_mb
         self.oracle = system_oracle(pool.generation, oracle)
         self.priority_ids = tuple(priority_ids)
+        self._next_label = 'normal'
         self._local = threading.local()
         self._evaluators = []
         self._futures = {}
@@ -181,7 +182,12 @@ class WarmRunner:
             else:
                 self._check_source({'run_id': boundary['run_id'], 'identity': identity,
                                     'execution': boundary.get('execution')})
-            if boundary == self.pool.metadata('concrete_boundary'):
+            previous = self.pool.metadata('concrete_boundary')
+            # Publication timestamps do not advance the authenticated prefix or
+            # its terminal evidence. Do not open an empty ingest transaction.
+            if (previous is not None and not rows
+                    and {key: value for key, value in boundary.items() if key != 'published_at'}
+                    == {key: value for key, value in previous.items() if key != 'published_at'}):
                 return []
             target = self.pool.metadata('concrete_target_fault')
             representative_id = self._representative_id
@@ -359,7 +365,14 @@ class WarmRunner:
                 entries = self.pool.claim_pending(1, priority_ids=(self._representative_id,))
                 self._submit(entries)
                 return
-        self._submit(self.pool.claim_pending(slots, priority_ids=self.priority_ids))
+        entries = self.pool.claim_pending(slots, priority_ids=self.priority_ids,
+                                          next_label=self._next_label)
+        for entry in entries:
+            if not entry.representative and entry.case_id not in self.priority_ids:
+                label = entry.original.get('classification')
+                if label in ('normal', 'target_crash'):
+                    self._next_label = 'target_crash' if label == 'normal' else 'normal'
+        self._submit(entries)
 
     def pump(self, *, ingest=True) -> dict:
         self._require_open()
@@ -659,8 +672,8 @@ def _function_batches(pool, resident_run, endpoint, *, timeout, deadline, ready=
     timeout = float(timeout)
     resident_run, endpoint = Path(resident_run).resolve(strict=True), Path(endpoint).resolve(strict=True)
     if ready is None:
-        transport_timeout = timeout if deadline is None else min(timeout, max(.001, deadline - time.monotonic()))
-        client = GPEReplayClient(endpoint, pool.generation, timeout=transport_timeout)
+        client = GPEReplayClient(endpoint, pool.generation, timeout=timeout,
+                                 deadline_monotonic=lambda: deadline)
         status = client.status()
         inventory = client.inventory()
     else:

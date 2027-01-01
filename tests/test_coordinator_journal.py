@@ -33,6 +33,85 @@ def clock(monkeypatch):
     return Clock()
 
 
+def test_resume_changes_scheduling_without_rebinding_execution(tmp_path, clock):
+    from binradar.gpe_policy import resolve_execution_policy
+    policy = resolve_execution_policy(None, environ={})
+    identity = {'format': 'gpe-subject-v2', 'generation_id': 'same',
+                'workers': 1, 'slice_seconds': 30, 'policy': {'first_cases': 32},
+                'execution_policy': policy}
+    root = tmp_path / 'subject'
+    with clock.open(root, identity) as journal:
+        journal.set('cursor', {'sequence': 7})
+        assert journal.reserve('pending', kind='search', evaluations=1)
+    changed = json.loads(json.dumps(identity))
+    changed.update(workers=8, slice_seconds=60, policy={'first_cases': 8})
+    changed['execution_policy']['origins']['case_timeout'] = 'option'
+    with clock.open(root, changed) as resumed:
+        assert resumed.get('cursor') == {'sequence': 7}
+        assert resumed.budget()['evaluations'] == 1
+        assert resumed.get('resume_configuration')['workers'] == 8
+    changed['execution_policy'] = resolve_execution_policy(None, options={'case_timeout': 180}, environ={})
+    with pytest.raises(JournalError, match='identity/generation'):
+        clock.open(root, changed)
+
+
+@pytest.mark.parametrize('shortened', [False, True])
+def test_explicit_budget_extension_preserves_spent_and_downtime(tmp_path, clock, shortened):
+    root = tmp_path / 'subject'
+    with clock.open(root) as journal:
+        if shortened:
+            journal.tighten_remaining(40)
+        assert journal.reserve('pending', kind='search', evaluations=1, search_seconds=5)
+        clock.advance(20)
+    clock.advance(90)
+    extended = replace(LIMITS, end=200, collect=160, search=180)
+    with clock.open(root, limits=extended, extend_budget=True) as resumed:
+        assert resumed.elapsed() == 110
+        assert resumed.budget()['evaluations'] == 1
+        assert resumed.budget()['search_seconds'] == 5
+        assert resumed.deadline('end') == (1140 if shortened else 1200)
+        assert len([event for event in resumed.events() if event['event'] == 'budget-extended']) == 1
+    with clock.open(root, limits=extended) as resumed:
+        assert resumed.elapsed() == 110 and resumed.pending()[0]['id'] == 'pending'
+    with clock.open(root, limits=extended) as resumed:
+        resumed.complete({'status': 'partial', 'verified': False})
+    with pytest.raises(JournalError, match='limits/configuration'):
+        clock.open(root, limits=replace(extended, end=300), extend_budget=True)
+
+
+def test_cached_journal_values_remain_detached_and_rollback_safe(tmp_path, clock):
+    with clock.open(tmp_path / 'subject') as journal:
+        journal.set('payload', {'ids': [1]})
+        journal.budget()
+        journal.deadlines
+        statements = []
+        journal._db.set_trace_callback(statements.append)
+        for _ in range(20):
+            journal.get('payload')['ids'].append(2)
+            journal.budget()
+            journal.deadlines
+        assert journal.get('payload') == {'ids': [1]}
+        assert not any(sql.startswith('SELECT') for sql in statements)
+        with pytest.raises(RuntimeError, match='rollback'):
+            with journal._transaction('failed'):
+                journal._put('state', 'payload', {'ids': [9]})
+                raise RuntimeError('rollback')
+        assert journal.get('payload') == {'ids': [1]}
+
+
+def test_paired_time_preserves_first_arm_allowance_not_subject_deadline(tmp_path, clock):
+    with clock.open(tmp_path / 'subject') as journal:
+        hard_end = journal.deadline('end')
+        clock.advance(50)
+        journal.set('paired_seconds', 40)
+        assert journal.remaining('collect') == 50
+        assert journal.remaining('search') == 50
+        assert journal.deadline('end') == hard_end
+        clock.advance(50)
+        assert journal.remaining('end') == 0
+        assert not journal.reserve('late', kind='search')
+
+
 def test_restart_retains_interrupted_reservations_and_downtime(tmp_path, clock):
     root = tmp_path / 'subject'
     with pytest.raises(InterruptedError):
@@ -140,14 +219,23 @@ def test_completed_resume_returns_frozen_detached_final_result(tmp_path, clock):
         detached = resumed.final_result
         detached['cases'].append('late-case')
         assert resumed.final_result == result
+        events = resumed.events()
         assert resumed.complete(result) == result
+        assert resumed.tighten_remaining(0) == LIMITS
         for mutate in (lambda: resumed.set('cursor', {'committed': 9}),
+                       lambda: resumed.append('late-cleanup'),
                        lambda: resumed.transition_epoch('epoch-2'),
+                       lambda: resumed.complete_epoch('epoch-1'),
                        lambda: resumed.reserve('new', kind='search'),
+                       lambda: resumed.finish('absent'),
                        lambda: resumed.record_process('resident', {'pid': 2}),
+                       lambda: resumed.update_process('resident', {'status': 'stopped'}),
                        lambda: resumed.complete({**result, 'cases': ['case-1', 'late-case']})):
             with pytest.raises(JournalError, match='immutable'):
                 mutate()
+        assert resumed.events() == events and resumed.final_result == result
+    with clock.open(root) as resumed:
+        assert resumed.events() == events and resumed.final_result == result
     with pytest.raises(JournalError, match='identity/generation'):
         clock.open(root, {**IDENTITY, 'corpus': 'larger-corpus'})
 

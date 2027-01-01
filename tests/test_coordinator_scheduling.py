@@ -92,7 +92,7 @@ def test_closed_backlog_uses_growth_policy_not_per_completion_seals(native_world
     result = Coordinator(output, generation=generation, concrete_run=run, system_only=True,
         limits=LIMITS, policy=policy, workers=1, case_timeout=.5, poll_interval=.005,
         slice_seconds=.5, search={'mode': 'manual', 'statement': 'if (true) goto error_handling;'}).run()
-    assert result['status'] == 'evaluated', result
+    assert result['status'] == 'evaluated', result.get('reason')
     assert len(result['candidate']['report']['rows']) == 34
     with sqlite3.connect(output / 'coordinator.sqlite3') as db:
         seals = db.execute('SELECT COUNT(*) FROM epochs').fetchone()[0]

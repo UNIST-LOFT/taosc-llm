@@ -126,6 +126,242 @@ def qasan_cases(pool, tmp_path, monkeypatch):
     return SimpleNamespace(admit=admit_case, calls=calls, failures=failures)
 
 
+def test_candidate_workers_are_bounded_private_and_keep_sqlite_on_owner(pool, tmp_path, executions, monkeypatch):
+    import threading
+    for index in range(6):
+        admit(pool, tmp_path, index)
+    epoch = pool.seal()
+    owner = threading.get_ident()
+    barrier = threading.Barrier(3)
+    lock = threading.Lock()
+    engines, query_threads = {}, []
+    active = maximum = 0
+    execute = Evaluator._execute_system
+
+    def concurrent(engine, case, candidate):
+        nonlocal active, maximum
+        thread = threading.get_ident()
+        with lock:
+            engines.setdefault(thread, set()).add(id(engine))
+            active += 1
+            maximum = max(maximum, active)
+        try:
+            barrier.wait(timeout=5)
+            return execute(engine, case, candidate)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(Evaluator, '_execute_system', concurrent)
+    with EpochEvaluator(pool, tmp_path / 'workers', workers=3) as evaluator:
+        evaluator._cache.db.set_trace_callback(lambda _: query_threads.append(threading.get_ident()))
+        report = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        assert report['summary']['pass'] == 6 and len(executions) == 6
+        assert [row['case_id'] for row in report['cases']] == [f'system:{i}' for i in range(6)]
+        assert maximum == 3 and active == 0
+        assert len(engines) == 3 and all(len(values) == 1 for values in engines.values())
+        assert len(set.union(*engines.values())) == 3
+        assert owner not in engines and set(query_threads) == {owner}
+
+
+def test_system_and_cold_engines_follow_refreshed_callable_deadlines(pool, tmp_path, executions, monkeypatch):
+    import time
+    admit(pool, tmp_path, 0)
+    epoch = pool.seal()
+    current = [time.monotonic() + 30]
+    observed = []
+    execute = Evaluator._execute_system
+
+    def deadline_bound(engine, case, candidate):
+        assert callable(engine.execution_deadline)
+        observed.append(engine.execution_deadline())
+        return execute(engine, case, candidate)
+
+    monkeypatch.setattr(Evaluator, '_execute_system', deadline_bound)
+    with EpochEvaluator(pool, tmp_path / 'deadlines', execution_deadline=lambda: current[0]) as evaluator:
+        first = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        current[0] += 30
+        second = evaluator.evaluate(epoch.epoch_id, statement('true'), cold=True)
+        assert first == second
+        assert observed == [current[0] - 30, current[0]]
+        evaluator.execution_deadline = current[0] + 30
+        assert evaluator._evaluator.execution_deadline() == current[0] + 30
+
+
+def test_boundary_cancellation_joins_started_native_workers(pool, tmp_path, monkeypatch):
+    import threading
+    import time
+    for index in range(3):
+        admit(pool, tmp_path, index)
+    epoch = pool.seal()
+    current = [None]
+    release, joined = threading.Event(), threading.Event()
+    admissions = 0
+
+    def execute(engine, case, candidate):
+        try:
+            assert release.wait(5)
+            assert callable(engine.execution_deadline)
+            assert engine.execution_deadline() <= time.monotonic()
+            return Evaluation('unavailable', 'executed', 'execution-deadline')
+        finally:
+            joined.set()
+
+    def boundary():
+        nonlocal admissions
+        admissions += 1
+        if admissions == 2:
+            current[0] = time.monotonic()
+            release.set()
+            raise EvaluationStopped('operation cancelled')
+
+    monkeypatch.setattr(Evaluator, '_execute_system', execute)
+    with EpochEvaluator(pool, tmp_path / 'cancel', execution_deadline=lambda: current[0]) as evaluator:
+        evaluator.check_admission = boundary
+        with pytest.raises(EvaluationStopped, match='operation cancelled'):
+            evaluator.evaluate(epoch.epoch_id, statement('true'))
+        assert joined.is_set()
+        assert evaluator._progress.position == 1
+        assert not evaluator._worker_engines
+
+
+def test_function_resident_connection_keeps_dynamic_operation_deadline(pool, tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from test_incremental_store import finish_usable, function_entry
+    current = [time.monotonic() + 30]
+    observed, constructors = [], []
+
+    class Resident:
+        def __init__(self, endpoint, generation, *, timeout, deadline_monotonic):
+            assert callable(deadline_monotonic)
+            self.deadline = deadline_monotonic
+            constructors.append(self)
+
+        def inventory(self):
+            observed.append(self.deadline())
+            return SimpleNamespace(resident_id='resident-a', execution_sha256='c' * 64)
+
+        def evaluate(self, patches, *, mutation_ids):
+            observed.append(self.deadline())
+            return [{'mutation': mutation, 'source': 'executed', 'outcome': 'normal', 'capture': None}
+                    for mutation in mutation_ids] + [{'type': 'done'}]
+
+    monkeypatch.setattr('binradar.gpe_replay.GPEReplayClient', Resident)
+    with EpochEvaluator(pool, tmp_path / 'function-deadlines',
+                        execution_deadline=lambda: current[0]) as evaluator:
+        for mutation in (1, 2):
+            entry = function_entry(pool, tmp_path, mutation_id=mutation, order=mutation)
+            pool.admit_cases([entry])
+            finish_usable(pool, entry, iteration=mutation)
+            epoch = pool.seal()
+            current[0] += 30
+            before = len(observed)
+            report = evaluator.evaluate(epoch.epoch_id, statement('true'))
+            assert report['summary']['pass'] == mutation
+            assert observed[before:] and set(observed[before:]) == {current[0]}
+        assert len(constructors) == 1
+
+
+def test_fixed_normal_fire_stops_with_explicit_remaining_scope(pool, tmp_path, monkeypatch):
+    for index in range(3):
+        admit(pool, tmp_path, index)
+    epoch = pool.seal()
+    calls = []
+
+    def incomplete_fire(engine, case, candidate):
+        calls.append(case.identity)
+        record = engine.recording(case, candidate, capture=None,
+            branch_log=BranchLog(candidate, (1,), False), completed=False, outcome=None, gap='timeout')
+        return Evaluation('unavailable', 'executed', 'timeout', recording=record)
+
+    monkeypatch.setattr(Evaluator, '_execute_system', incomplete_fire)
+    with EpochEvaluator(pool, tmp_path / 'fixed-fire', workers=1) as evaluator:
+        report = evaluator.evaluate(epoch.epoch_id, statement('true'), stop_on_fixed_rejection=True)
+        assert len(calls) == 1 and report['summary']['admitted'] == 3
+        assert report['summary']['unavailable'] == 3 and report['coverage'] == 'partial'
+        assert evaluator.activity(report['cases'][0])['fired']
+        assert [row['reason'] for row in report['cases'][1:]] == ['unexecuted-after-fixed-normal-fire'] * 2
+
+
+def test_fixed_complete_target_nonfire_stops_even_without_outcome(pool, tmp_path, qasan_cases, monkeypatch):
+    for index in range(3):
+        qasan_cases.admit(index)
+    epoch = pool.seal()
+    calls = []
+
+    def missing_outcome(engine, case, candidate):
+        calls.append(case.identity)
+        frame = Frame(engine.generation.plan, id=candidate.id, branch=0, regs=(0,) * 16)
+        record = engine.recording(case, candidate, capture=encode_capture(engine.binding, [frame]),
+            branch_log=BranchLog(candidate, (0,), True), completed=False, outcome=None)
+        return replace(engine.compare(case, candidate, record), source='executed')
+
+    monkeypatch.setattr(Evaluator, '_execute_system', missing_outcome)
+    with EpochEvaluator(pool, tmp_path / 'fixed-zero', workers=1) as evaluator:
+        report = evaluator.evaluate(epoch.epoch_id, statement('rax == 1'), stop_on_fixed_rejection=True)
+        assert len(calls) == 1 and report['summary']['admitted'] == 3
+        assert evaluator.activity(report['cases'][0]) == {'hits': 1, 'fired': False, 'trapped': False}
+        assert [row['reason'] for row in report['cases'][1:]] == ['unexecuted-after-fixed-target-nonfire'] * 2
+
+
+def test_resumed_fixed_assessment_keeps_prior_complete_target_nonfire(pool, tmp_path, qasan_cases, monkeypatch):
+    for index in range(3):
+        qasan_cases.admit(index)
+    epoch = pool.seal()
+    cache = tmp_path / 'resume-fixed'
+    with EpochEvaluator(pool, cache) as evaluator:
+        evaluator.assessment_id = 'fixed-stop'
+        evaluator.check_admission = lambda: None
+        completed = evaluator._completed_case
+
+        def interrupt(progress, index, entries):
+            completed(progress, index, entries)
+            raise EvaluationStopped('suspend after decisive evidence')
+
+        monkeypatch.setattr(evaluator, '_completed_case', interrupt)
+        with pytest.raises(EvaluationStopped, match='decisive evidence'):
+            evaluator.evaluate(epoch.epoch_id, statement('false'), stop_on_fixed_rejection=True)
+    with EpochEvaluator(pool, cache) as evaluator:
+        evaluator.assessment_id = 'fixed-stop'
+        evaluator.check_admission = lambda: None
+        report = evaluator.evaluate(epoch.epoch_id, statement('false'), stop_on_fixed_rejection=True)
+        assert report['summary']['fail'] == 1 and report['summary']['unavailable'] == 2
+        assert [row['reason'] for row in report['cases'][1:]] == ['unexecuted-after-fixed-target-nonfire'] * 2
+        assert qasan_cases.calls == []
+
+
+def test_non_neutral_complete_vectors_reuse_after_reopen_but_never_past_divergence(pool, tmp_path, monkeypatch):
+    admit(pool, tmp_path, 0, value=0)
+    epoch = pool.seal()
+    calls = []
+
+    def execute(engine, case, candidate):
+        calls.append(case.identity)
+        frames = [Frame(engine.generation.plan, id=candidate.id, branch=1,
+                        regs=(value,) + (0,) * 15) for value in (1, 2) * 40]
+        record = engine.recording(case, candidate, capture=encode_capture(engine.binding, frames),
+            branch_log=BranchLog(candidate, (1,) * len(frames), True), completed=True,
+            outcome=Outcome('normal', 128))
+        return replace(engine.compare(case, candidate, record), source='executed')
+
+    monkeypatch.setattr(Evaluator, '_execute_system', execute)
+    with EpochEvaluator(pool, tmp_path / 'vector-cache') as evaluator:
+        first = evaluator.evaluate(epoch.epoch_id, statement('true'))
+    with EpochEvaluator(pool, tmp_path / 'vector-cache') as evaluator:
+        # Both guards must diverge from the neutral rax=0 vector. An alias
+        # that stays neutral correctly reuses its outcome instead of this run.
+        alias = evaluator.evaluate(epoch.epoch_id, statement('rax != 3'), execute=False)
+        assert alias['summary']['pass'] == 1 and len(calls) == 1
+        assert alias['cases'][0]['recording_fingerprint'] == first['cases'][0]['recording_fingerprint']
+        assert evaluator.activity(alias['cases'][0]) == {'hits': 80, 'fired': True, 'trapped': False}
+        divergent = evaluator.evaluate(epoch.epoch_id, statement('rax == 0 || 1 / (rax - 2) == 1'), execute=False)
+        assert divergent['summary']['unavailable'] == 1 and divergent['summary']['rejected'] == 0
+        assert divergent['cases'][0]['first_divergence'] == 0
+        assert divergent['candidate_admission']['trap_witness'] is None
+        assert len(calls) == 1
+
+
 def test_fixed_decision_cache_cannot_supply_full_capture_or_cross_descriptors(pool, tmp_path, qasan_cases):
     qasan_cases.admit(0)
     epoch = pool.seal()
@@ -142,9 +378,9 @@ def test_fixed_decision_cache_cannot_supply_full_capture_or_cross_descriptors(po
         assert not evaluator.last_stats['case_cache_hits'] and not evaluator.last_stats['report_cache_hit']
         assert full['cases'][0]['recording_fingerprint'] != fixed['cases'][0]['recording_fingerprint']
         offline = evaluator.evaluate(epoch.epoch_id, statement('rax != 0'), execute=False)
-        assert offline['summary']['unavailable'] == 1
+        assert offline['summary']['pass'] == 1
         evaluator.evaluate(epoch.epoch_id, statement('rax != 0'), capture=False)
-        assert qasan_cases.calls == [(0, False), (0, True), (0, False)]
+        assert qasan_cases.calls == [(0, False), (0, True)]
         qasan_cases.admit(1)
         expanded = pool.seal()
         evaluator.evaluate(expanded.epoch_id, statement('rax == 1'), capture=False)
@@ -182,13 +418,13 @@ def test_decision_assessment_resume_pins_capture_policy(pool, tmp_path, qasan_ca
         if qasan_cases.calls:
             raise EvaluationStopped('one completed fixed case')
 
-    with EpochEvaluator(pool, cache) as evaluator:
+    with EpochEvaluator(pool, cache, workers=1) as evaluator:
         evaluator.assessment_id = 'fixed-admission'
         evaluator.check_admission = boundary
         with pytest.raises(EvaluationStopped, match='completed fixed case'):
             evaluator.evaluate(epoch.epoch_id, statement('true'), capture=False)
     assert qasan_cases.calls == [(0, False)]
-    with EpochEvaluator(pool, cache) as evaluator:
+    with EpochEvaluator(pool, cache, workers=1) as evaluator:
         evaluator.assessment_id = 'fixed-admission'
         evaluator.check_admission = lambda: None
         with pytest.raises(ValueError, match='assessment identity mismatch'):
@@ -219,11 +455,12 @@ def test_100_to_300_only_evaluates_delta_and_matches_cold(pool, tmp_path, execut
         assert evaluator.evaluate(first.epoch_id, statement('true')) == original
         assert evaluator.last_stats['report_cache_hit']
         challenger = evaluator.evaluate(second.epoch_id, statement('rax >= 0'))
-        assert len(executions) == 600
+        assert len(executions) == 300
         assert evaluator.last_stats['case_evaluations'] == 300
+        assert evaluator.last_stats['offline_reuses'] == 300
         assert challenger['summary'] == expanded['summary']
         cold = evaluator.evaluate(second.epoch_id, statement('true'), cold=True)
-        assert len(executions) == 900
+        assert len(executions) == 600
         assert evaluator.last_stats['case_cache_hits'] == 0
         assert cold == expanded
         # Equivalent local IDs never relabel the actual executed selector.
@@ -285,12 +522,12 @@ def test_completion_during_evaluation_cannot_join_frozen_epoch(pool, tmp_path, m
     admit(pool, tmp_path, 1)
     late = admit(pool, tmp_path, 2, usable=False)
     first = pool.seal()
-    execute = Evaluator._execute_system
-    def finish_late(engine, case, candidate):
+    compare = Evaluator.compare_neutral
+    def finish_late(engine, case, candidate, evidence_id, load):
         if pool.case(late).state == 'pending':
             complete(pool, late, 2)
-        return execute(engine, case, candidate)
-    monkeypatch.setattr(Evaluator, '_execute_system', finish_late)
+        return compare(engine, case, candidate, evidence_id, load)
+    monkeypatch.setattr(Evaluator, 'compare_neutral', finish_late)
     with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
         old = evaluator.evaluate(first.epoch_id, statement('true'))
         assert [row['case_id'] for row in old['cases']] == ['system:0', 'system:1']
@@ -309,10 +546,11 @@ def test_transient_gap_retries_only_unknown_case_without_shrinking_scope(pool, t
     failing = admit(pool, tmp_path, 1)
     epoch = pool.seal()
     execute = Evaluator._execute_system
+    failing_identity = pool.case(failing).case.identity
     first = True
     def one_gap(engine, case, candidate):
         nonlocal first
-        if case.identity == pool.case(failing).case.identity and first:
+        if case.identity == failing_identity and first:
             first = False
             return Evaluation('unavailable', 'unavailable', 'timeout')
         return execute(engine, case, candidate)
@@ -464,6 +702,39 @@ def test_fresh_descriptors_share_authenticated_neutrals_and_batch_cache_commits(
         assert evaluator._evaluator._cache.bytes <= evaluator._evaluator._cache.limit
 
 
+def test_truncated_direct_execution_caches_exact_facts_without_unused_scalar_blob(pool, tmp_path, monkeypatch):
+    admit(pool, tmp_path, 0)
+    epoch = pool.seal()
+    calls = []
+
+    def execute(engine, case, candidate):
+        calls.append(case.identity)
+        frame = Frame(engine.generation.plan, id=candidate.id, branch=1, regs=(0,) * 16)
+        record = engine.recording(case, candidate,
+            capture=encode_capture(engine.binding, [frame] * 80, complete=False),
+            branch_log=BranchLog(candidate, (1,) * 80, True), completed=True,
+            outcome=Outcome('normal', 128))
+        return engine._direct_result(case, candidate, record)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('a truncated scalar capture must not be compressed or stored for counterfactual reuse')
+
+    monkeypatch.setattr(Evaluator, '_execute_system', execute)
+    monkeypatch.setattr('taosc_llm.incremental.evaluation.recording_to_data', forbidden)
+    with EpochEvaluator(pool, tmp_path / 'direct-cache') as evaluator:
+        first = evaluator.evaluate(epoch.epoch_id, statement('true'))
+        row, = first['cases']
+        assert first['summary']['pass'] == 1 and row['reason'] == 'scalar-capture-truncated'
+        assert 'recording_ref' not in row
+        assert evaluator.activity(row) == {'hits': 80, 'fired': True, 'trapped': False}
+        assert evaluator._cache.db.execute('SELECT COUNT(*) FROM recordings').fetchone() == (0,)
+        changed = pool.seal(policy={'revision': 2})
+        exact = evaluator.evaluate(changed.epoch_id, statement('true'))
+        assert exact['summary']['pass'] == 1 and len(calls) == 1
+        alias = evaluator.evaluate(changed.epoch_id, statement('rax >= 0'), execute=False)
+        assert alias['summary']['unavailable'] == 1 and len(calls) == 1
+
+
 def test_actual_execution_storage_compresses_without_changing_record_identity(pool, tmp_path, monkeypatch):
     import json
     from taosc_llm.incremental.store import recording_from_data
@@ -485,17 +756,19 @@ def test_actual_execution_storage_compresses_without_changing_record_identity(po
         assert restored.branch_log.branches == (1,) * 80
 
 
-def test_first_trap_witness_survives_interrupted_execution_batch(pool, tmp_path, monkeypatch):
+def test_first_trap_witness_stops_execution_and_survives_reopen(pool, tmp_path, monkeypatch):
     first = admit(pool, tmp_path, 0)
     admit(pool, tmp_path, 1)
     epoch = pool.seal()
-    def interrupted(*args):
-        raise RuntimeError('interrupted host evaluation')
-    monkeypatch.setattr(Evaluator, '_execute_system', interrupted)
+    def forbidden(*args):
+        pytest.fail('a witnessed complete-guard trap must stop later native work')
+    monkeypatch.setattr(Evaluator, '_execute_system', forbidden)
     candidate = pool.evaluator.selection(statement('1 / rax == 1'))
     with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
-        with pytest.raises(RuntimeError, match='interrupted host evaluation'):
-            evaluator.evaluate(epoch.epoch_id, candidate)
+        report = evaluator.evaluate(epoch.epoch_id, candidate)
+        assert report['summary'] == dict(admitted=2, excluded=0, **{'pass': 0, 'fail': 0,
+                                                                      'rejected': 1, 'unavailable': 1})
+        assert report['cases'][1]['reason'] == 'unexecuted-after-semantic-trap'
     with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
         assert resumed.trap(candidate.descriptor)['case_id'] == first
         rejected = resumed.evaluate(epoch.epoch_id, candidate, execute=False)
@@ -537,13 +810,13 @@ def test_timeout_gap_advances_across_slices_and_reopen_but_independent_assessmen
 
     monkeypatch.setattr(Evaluator, '_execute_system', timeout_once)
     for _ in range(3):
-        with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+        with EpochEvaluator(pool, tmp_path / 'cache', workers=1) as evaluator:
             evaluator.assessment_id = 'one-host-admission'
             evaluator.check_admission = one_case_boundary
             remaining[0] = 1
             with pytest.raises(EvaluationStopped, match='slice exhausted'):
                 evaluator.evaluate(epoch.epoch_id, statement('true'))
-    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+    with EpochEvaluator(pool, tmp_path / 'cache', workers=1) as evaluator:
         evaluator.assessment_id = 'one-host-admission'
         evaluator.check_admission = one_case_boundary
         remaining[0] = 1
@@ -574,12 +847,12 @@ def test_interrupted_assessment_cannot_relabel_saved_gaps_as_another_candidate(p
             raise EvaluationStopped('slice exhausted')
 
     monkeypatch.setattr(Evaluator, '_execute_system', timeout)
-    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+    with EpochEvaluator(pool, tmp_path / 'cache', workers=1) as evaluator:
         evaluator.assessment_id = 'bound-admission'
         evaluator.check_admission = boundary
         with pytest.raises(EvaluationStopped):
             evaluator.evaluate(epoch.epoch_id, statement('true'))
-    with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
+    with EpochEvaluator(pool, tmp_path / 'cache', workers=1) as resumed:
         resumed.assessment_id = 'bound-admission'
         resumed.check_admission = lambda: None
         with pytest.raises(ValueError, match='assessment identity mismatch'):
@@ -602,12 +875,12 @@ def test_case_that_raises_does_not_advance_durable_cursor(pool, tmp_path, monkey
         return execute(engine, case, candidate)
 
     monkeypatch.setattr(Evaluator, '_execute_system', interrupted)
-    with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+    with EpochEvaluator(pool, tmp_path / 'cache', workers=1) as evaluator:
         evaluator.assessment_id = 'interrupted-admission'
         evaluator.check_admission = lambda: None
         with pytest.raises(RuntimeError, match='within a case'):
             evaluator.evaluate(epoch.epoch_id, statement('true'))
-    with EpochEvaluator(pool, tmp_path / 'cache') as resumed:
+    with EpochEvaluator(pool, tmp_path / 'cache', workers=1) as resumed:
         resumed.assessment_id = 'interrupted-admission'
         resumed.check_admission = lambda: None
         report = resumed.evaluate(epoch.epoch_id, statement('true'))

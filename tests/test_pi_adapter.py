@@ -156,7 +156,15 @@ globalThis.fetch = async (input, init) => {
     return new Response('data: '+JSON.stringify(event)+'\n\ndata: '+JSON.stringify(end)+'\n\ndata: [DONE]\n\n',
       {headers:{'content-type':'text/event-stream'}});
   }
-  if (mode === 'rate') return new Response(JSON.stringify({error:{message:'offline-secret-for-transport'}}), {status:429,headers:{'retry-after':'2'}});
+  if (mode === 'rate' || mode === 'rate-no-budget' || mode === 'rate-long' ||
+      mode === 'rate-cancel' || (mode === 'rate-recover' && count === 1)) {
+    if (mode === 'rate-cancel') {
+      setImmediate(() => process.kill(process.pid, 'SIGTERM'));
+    }
+    return new Response(JSON.stringify({error:{message:'offline-secret-for-transport'}}),
+      {status:429,headers:{'retry-after': mode === 'rate-long' ? '31' : mode === 'rate-no-budget' ? '30' :
+        mode === 'rate-cancel' ? '2' : '0'}});
+  }
   if (mode === 'auth' || mode === 'write-failure' || (mode === 'failure-prefix' && count === 2)) return new Response(JSON.stringify({error:{message:'private-provider-body offline-secret-for-transport',detail:'private-response-detail'}}), {status:401});
   if (mode === 'checkpoint') {
     // Let the public message_end callback's deferred checkpoint run before
@@ -745,7 +753,7 @@ def test_standalone_offline_tool_never_executes(tmp_path, monkeypatch):
     assert report['evaluation_mode'] == 'offline'
 
 
-def assert_error_body(directory, expected, *, status, request_index=1, complete=True):
+def assert_error_body(directory, expected, *, status, request_index=1, complete=True, request_count=1):
     assert directory.stat().st_mode & 0o777 == 0o700
     events_path = directory / "events.jsonl"
     body_path = directory / f"request-{request_index}.body"
@@ -754,12 +762,13 @@ def assert_error_body(directory, expected, *, status, request_index=1, complete=
     assert body_path.read_bytes() == expected
     events = native_records(events_path)
     responses = [event for event in events if event["type"] == "http_response"]
-    assert len(responses) == 1
+    assert len(responses) == request_count
+    responses = [event for event in responses if event['request_index'] == request_index]
     assert responses[0]["request_index"] == request_index
     assert responses[0]["status"] == status
     assert isinstance(responses[0]["status_text"], str)
     assert responses[0]["body_file"] == body_path.name
-    endings = [event for event in events if event["type"] == "http_body_end"]
+    endings = [event for event in events if event["type"] == "http_body_end" and event['request_index'] == request_index]
     assert endings == [{"type": "http_body_end", "request_index": request_index,
                         "complete": complete, "body_bytes": len(expected)}]
     return events
@@ -1229,6 +1238,41 @@ def test_pi_continues_after_actual_offline_result_reference(adapter_context, tmp
     assert native_records(sidecar) == records
 
 
+@pytest.mark.parametrize('mode', ['rate-long', 'rate-no-budget'])
+def test_rate_limit_delay_never_exceeds_remaining_provider_window(adapter_context, tmp_path, mode):
+    result, _ = operation(adapter_context, tmp_path, mode)
+    assert result['error_code'] == 'provider_rate_limited'
+    assert result['request_count'] == 1 and result['remote_settled']
+    assert result['retry_after_seconds'] == (31 if mode == 'rate-long' else 30)
+
+
+def test_rate_limit_delay_respects_remaining_host_operation(adapter_context, tmp_path):
+    import time
+    from taosc_llm import bridge
+    context, root = adapter_context
+    command, provider = offline_adapter(root, tmp_path, 'rate-no-budget', timeout_seconds=60)
+    token = bridge._SYNTHESIS_DEADLINE.set(time.monotonic() + 10)
+    try:
+        result = asyncio.run(run_adapter(context, provider, command, 'offline', tmp_path / 'turn.jsonl'))
+    finally:
+        bridge._SYNTHESIS_DEADLINE.reset(token)
+    assert result['error_code'] == 'provider_rate_limited'
+    assert result['request_count'] == 1 and result['remote_settled']
+
+
+def test_rate_limit_wait_cancellation_does_not_start_another_request(adapter_context, tmp_path):
+    result, _ = operation(adapter_context, tmp_path, 'rate-cancel')
+    assert result['error_code'] == 'cancelled'
+    assert result['request_count'] == 1 and result['remote_settled']
+
+
+def test_settled_rate_limit_can_recover_in_the_same_operation(adapter_context, tmp_path):
+    result, _ = operation(adapter_context, tmp_path, 'rate-recover')
+    assert result['type'] == 'turn_complete' and result['remote_settled']
+    assert result['request_count'] == 3
+    assert result['model_turns'] == 2
+
+
 @pytest.mark.parametrize("mode,status,code", [
     ("rate",429,"provider_rate_limited"),
     ("auth",401,"provider_authentication_failed"),
@@ -1239,21 +1283,26 @@ def test_pi_http_failures_keep_private_bodies_and_safe_terminal(adapter_context,
     assert result["type"] == "turn_failed"
     assert result["http_status"] == status
     assert result["error_code"] == code
-    assert result["request_count"] == 1
+    assert result["request_count"] == (3 if mode == 'rate' else 1)
     assert result["remote_settled"] is True
     if mode == "rate":
-        assert result["retry_after_seconds"] == 2
+        assert result["retry_after_seconds"] == 0
     sidecar = tmp_path / "turn.pi.jsonl"
     expected = {
         "rate": b'{"error":{"message":"offline-secret-for-transport"}}',
         "auth": b'{"error":{"message":"private-provider-body offline-secret-for-transport","detail":"private-response-detail"}}',
         "redirect": b'private redirect body offline-secret-for-transport',
     }[mode]
-    events = assert_error_body(tmp_path / "turn.errors", expected, status=status)
+    events = assert_error_body(tmp_path / "turn.errors", expected, status=status,
+                               request_count=3 if mode == 'rate' else 1)
+    if mode == 'rate':
+        for index in (2, 3):
+            assert_error_body(tmp_path / 'turn.errors', expected, status=status,
+                              request_index=index, request_count=3)
     response = next(event for event in events if event["type"] == "http_response")
     assert response["url"] == "https://example.invalid/v1/chat/completions"
     if mode == "rate":
-        assert ["retry-after", "2"] in response["headers"]
+        assert ["retry-after", "0"] in response["headers"]
     if mode == "redirect":
         assert ["location", "https://example.invalid/elsewhere"] in response["headers"]
     loaded = load_native_session(adapter_context[1], sidecar)

@@ -349,7 +349,15 @@ function retryDelay(value) {
   const time = Date.parse(value);
   return Number.isFinite(time) ? Math.max(0, (time - Date.now()) / 1000) : null;
 }
-async function guardedFetch(input, init) {
+async function rateLimitWait(milliseconds, signal) {
+  await new Promise((resolve, reject) => {
+    const abort = () => { clearTimeout(wait); reject(new SafeError(failure ?? 'cancelled')); };
+    const wait = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, milliseconds);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) { signal.removeEventListener('abort', abort); abort(); }
+  });
+}
+async function guardedFetch(input, init, attempt = 0) {
   const url = new URL(input instanceof Request ? input.url : input);
   insist(chatEndpoint && url.href === chatEndpoint && (init?.method ?? (input instanceof Request ? input.method : 'GET')) === 'POST', 'transport_rejected');
   insist(!failure && !pending.size && remoteSettled(), 'transport_rejected');
@@ -373,6 +381,27 @@ async function guardedFetch(input, init) {
     await response.body?.cancel().catch(() => {});
     record.active = false;
     throw error;
+  }
+  // Retry only a settled HTTP 429, at most twice, under the original operation
+  // and provider watchdogs. Credentials/capability/transport errors never retry.
+  const delay = (retryAfter ?? (.25 * 2 ** attempt)) * 1000;
+  if (response.status === 429 && !reviewPhase && attempt < 2 && delay <= 30000 &&
+      performance.now() + delay < Math.min(providerDeadline, synthesisDeadline)) {
+    try {
+      if (response.body) {
+        for await (const bytes of response.body) captureResponseBytes(capture, bytes);
+      }
+      endResponseCapture(capture, true);
+      record.complete = true;
+    } catch (error) {
+      diagnosticError('transport_error', error, requestIndex);
+      endResponseCapture(capture, false);
+      throw new SafeError('provider_transport_error');
+    } finally { record.active = false; }
+    const signal = init?.signal ? AbortSignal.any([init.signal, aborter.signal]) : aborter.signal;
+    await rateLimitWait(delay, signal);
+    insist(!failure && performance.now() < Math.min(providerDeadline, synthesisDeadline), failure ?? 'timeout');
+    return guardedFetch(input, init, attempt + 1);
   }
   if (response.status >= 300 && response.status < 400) {
     try {

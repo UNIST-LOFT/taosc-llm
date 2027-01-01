@@ -18,7 +18,7 @@ from binradar.gpe_generation import load_generation
 from binradar.gpe_replay import GPEReplayClient, ResidentInventory
 
 from .journal import Journal, Limits, schedule_limits
-from .producers import OwnedProcess, Preparation, ProcessOwnershipError, stop_generation
+from .producers import OwnedProcess, Preparation, ProcessOwnershipError, _add_note, stop_generation
 from .publication import _atomic, _json
 from .store import EvidencePool
 from .warm import WarmRunner, _function_batches
@@ -68,21 +68,22 @@ class Coordinator:
                  workers=4, case_timeout=None, memory_mb=None, normal_exit=0,
                  search=None, slice_seconds=30, poll_interval=.1, shortlist_size=8,
                  destination=None, observation_plan=None, planner_timeout=None,
-                 child_timeout=60, attempts=0, entrypoint=None, overwrite=False,
+                 child_timeout=None, attempts=0, entrypoint=None, overwrite=False,
                  progress_file=None, llm_slots=None, llm_slot_dir=None,
                  post_reconcile_hook=None, post_reconcile_reserve=0.0,
                  yield_unrepaired=False, execution_policy=None, preparation=None,
                  concrete_child_timeout=None, warm_timeout=None, mount_namespace=None,
                  capture_max_bytes=None, lifetime_source=None, remaining_timeout=None,
                  allow_k0_fallback=False, max_destinations=16, warm_remaining=None,
-                 paired_schedule=None, allocated_schedule=False):
+                 paired_schedule=None, allocated_schedule=False, extend_budget=False,
+                 static_cache_dir=None):
         from binradar.gpe_policy import resolve_execution_policy, validate_execution_policy
         from .preparation import _journal_identity
         self._saved_identity = None if overwrite else _journal_identity(output)
         if execution_policy is None and not overwrite:
             from .preparation import resume_policy
             execution_policy = resume_policy(output, {'case_timeout': case_timeout,
-                'memory_mb': memory_mb, 'planner_timeout': planner_timeout, 'warm_timeout': warm_timeout,
+                'memory_mb': memory_mb, 'planner_timeout': planner_timeout, 'child_timeout': child_timeout, 'warm_timeout': warm_timeout,
                 'concrete_child_timeout': concrete_child_timeout, 'mount_namespace': mount_namespace,
                 'capture_max_bytes': capture_max_bytes, 'lifetime_source': lifetime_source})
         self.shared_preparation = None
@@ -101,7 +102,7 @@ class Coordinator:
                 raise ValueError('prepared execution policy differs from requested policy')
             if execution_policy is None:
                 options = {key: value for key, value in {
-                    'case_timeout': case_timeout, 'memory_mb': memory_mb, 'planner_timeout': planner_timeout,
+                    'case_timeout': case_timeout, 'memory_mb': memory_mb, 'planner_timeout': planner_timeout, 'child_timeout': child_timeout,
                     'warm_timeout': warm_timeout, 'concrete_child_timeout': concrete_child_timeout,
                     'mount_namespace': mount_namespace, 'capture_max_bytes': capture_max_bytes,
                     'lifetime_source': lifetime_source}.items() if value is not None}
@@ -111,14 +112,15 @@ class Coordinator:
                     raise ValueError('K=0 fallback cannot borrow FUNCTION inventory')
                 system_only = True
         self.execution_policy = (resolve_execution_policy(source, options={
-            'case_timeout': case_timeout, 'memory_mb': memory_mb, 'planner_timeout': planner_timeout,
+            'case_timeout': case_timeout, 'memory_mb': memory_mb, 'planner_timeout': planner_timeout, 'child_timeout': child_timeout,
             'concrete_child_timeout': concrete_child_timeout, 'warm_timeout': warm_timeout,
             'mount_namespace': mount_namespace, 'capture_max_bytes': capture_max_bytes,
             'lifetime_source': lifetime_source}) if execution_policy is None else
             validate_execution_policy(execution_policy))
         effective = self.execution_policy['effective']
+        child_timeout = effective.get('child_timeout', 60) if child_timeout is None else child_timeout
         options = {'case_timeout': case_timeout, 'memory_mb': memory_mb,
-            'planner_timeout': planner_timeout, 'warm_timeout': warm_timeout,
+            'planner_timeout': planner_timeout, 'child_timeout': child_timeout, 'warm_timeout': warm_timeout,
             'concrete_child_timeout': concrete_child_timeout, 'mount_namespace': mount_namespace,
             'capture_max_bytes': capture_max_bytes, 'lifetime_source': lifetime_source}
         if any(value is not None for value in options.values()):
@@ -136,7 +138,10 @@ class Coordinator:
             raise ValueError('max_destinations must be positive or all')
         self.max_destinations = max_destinations
         self.output = Path(output).resolve()
+        self.static_cache_dir = (self.output / 'static-analysis-cache' if static_cache_dir is None
+                                 else Path(static_cache_dir).resolve())
         self.source = None if source is None else Path(source).resolve(strict=True)
+        self._supplied_generation = generation is not None
         self.generation_path = None if generation is None else Path(generation).resolve(strict=True)
         self.concrete_run = None if concrete_run is None else Path(concrete_run).resolve(strict=True)
         self.resident_run = None if resident_run is None else Path(resident_run).resolve(strict=True)
@@ -177,9 +182,15 @@ class Coordinator:
                 or post_reconcile_reserve and post_reconcile_reserve >= limits.end - limits.cleanup):
             raise ValueError('post-reconcile reserve must leave time before subject cleanup')
         self.post_reconcile_hook = post_reconcile_hook
+        self.paired_candidate_eligible = False
+        self.paired_stopped_guards = ()
         self.post_reconcile_reserve = post_reconcile_reserve
         self.paired_schedule = paired_schedule
         self.allocated_schedule = allocated_schedule
+        self.extend_budget = extend_budget
+        self._next_preparation_poll = 0.0
+        self._destination_reader = None
+        self._plan_metadata = {}
         self.yield_unrepaired = yield_unrepaired
         self._last_progress_phase = None
         self._llm_slot_wait = 0.0
@@ -190,6 +201,9 @@ class Coordinator:
         self.completed_processes = {}
         self.gaps = {}
         self.cleanup_gaps = {}
+        self._cleanup_deadline = None
+        self._cleanup_attempted = False
+        self._cleanup_failures = []
         self.generation = self.pool = self.warm = self.worker = None
         self.request = None
         self.collection_cutoff = False
@@ -309,10 +323,14 @@ class Coordinator:
                     # A missing owner receipt cannot authorize a fresh writer.
                     self.lost_producers.add(name)
                 continue
-            if name == 'search':
-                process.stop(time.monotonic() + self.limits.cleanup)
-            else:
-                self.processes[name] = process
+            self.processes[name] = process
+        if 'search' in self.processes:
+            # Recover every other owner before a stale publisher's stop can
+            # fail. Finalization must still reach those trees after that error.
+            deadline = min(self.journal.deadline('end'), time.monotonic() + self.limits.cleanup)
+            # This recovery attempt is not the final owner sweep. If it expires,
+            # finalization still gets its single bounded emergency reap window.
+            self._stop_process('search', deadline=deadline, required=True)
         pending = self.journal.get('pending_operation')
         self.resume_reconcile = (pending['epoch_id'] if pending and pending['kind'] == 'reconcile' else None)
         response = self.control / 'response.json'
@@ -384,8 +402,11 @@ class Coordinator:
         from binradar.concrete_stream import ConcreteReader
         from binradar.binradar_verifier import concrete_fault_addr_from_row
 
-        reader = ConcreteReader(self.concrete_run)
-        rows = reader.poll()
+        if self._destination_reader is None:
+            self._destination_reader = ConcreteReader(self.concrete_run)
+        reader = self._destination_reader
+        reader.poll(check_inputs=False)
+        rows = reader._admission.by_id.values() if reader._admission is not None else ()
         boundary = reader.boundary
         if boundary is None or {'run_id': boundary['run_id'], 'identity': reader.identity,
                 'execution': boundary.get('execution')} != generation.manifest['run']:
@@ -407,6 +428,9 @@ class Coordinator:
             scope = ('normal' if original['exit'] == 'ok' else
                      'target' if concrete_fault_addr_from_row(original) == fault else None)
             if scope is not None and counts[scope] < 2:
+                from binradar.native_exec import cached_sha256
+                if cached_sha256(row['path']) != row['sha256']:
+                    raise ValueError('destination preflight input identity changed')
                 sample.append({'id': row['id'], 'path': str(row['path']), 'sha256': row['sha256'],
                                'scope': scope, 'fault': fault})
                 counts[scope] += 1
@@ -428,8 +452,7 @@ class Coordinator:
                 # an exact-selector QASAN outcome, never a reusable scalar vector.
                 fired, trapped = 1 in log.branches, 2 in log.branches
                 if log.complete and record.completed:
-                    if (record.capture is None and case.oracle.kind == 'qasan-normal'
-                            and result.source == 'executed' and result.verdict in ('pass', 'fail')
+                    if (result.source == 'executed' and result.verdict in ('pass', 'fail')
                             and record.gap is None):
                         hits = len(log.branches)
                     else:
@@ -487,8 +510,8 @@ class Coordinator:
                 aligned = (neutral.verdict in ('pass', 'fail') and record is not None
                     and record.completed and record.gap is None and observed is not None)
                 if aligned:
-                    # A completed pass/fail already authenticated this entire
-                    # recording in Evaluator.evaluate, including the vector.
+                    # Direct pass/fail authenticates the independent branch and
+                    # outcome channels; truncated scalar capture is never reused.
                     aligned = bool(record.branch_log.branches)
                     if row['scope'] == 'normal':
                         aligned &= (observed.kind == expected
@@ -544,6 +567,13 @@ class Coordinator:
             raise ValueError('frozen observation plan changed on resume')
         if saved is None:
             self.journal.set('plan_binding', binding)
+        key = (binding['path'], binding['sha256'])
+        if key not in self._plan_metadata:
+            self._plan_metadata[key] = json.loads(path.read_bytes())
+        if self._plan_metadata[key].get('k0_fallback'):
+            if self.resident_run is not None:
+                raise ValueError('K=0 fallback cannot borrow FUNCTION inventory')
+            self.system_only = True
         self.preparation.plan = path
         return path
 
@@ -635,6 +665,15 @@ class Coordinator:
                 continue
             try:
                 generation = load_generation(path, self.concrete_run)
+                fallback = (None if self.shared_preparation is not None else
+                    self.preparation.generation_fallback_argv(generation, observation_plan=plan))
+                if fallback is not None:
+                    if not self._stage(f'destination-fallback-{index}', fallback,
+                                       min(self.planner_timeout, self.journal.remaining('collect'))):
+                        raise RuntimeError('allocator fallback build did not complete')
+                    path = self.preparation.generation
+                    trial['path'] = str(path)
+                    generation = load_generation(path, self.concrete_run)
                 if generation.destination != destination:
                     raise ValueError('built destination differs from its pinned trial')
                 if trial.get('generation_id', generation.generation_id) != generation.generation_id:
@@ -657,7 +696,9 @@ class Coordinator:
                                    sort_keys=True)
                 evaluation = next((item for item in trial['evaluations'] if item['guard'] == guard), None)
                 if evaluation is None:
+                    from .evaluation import _digest
                     if (not state['sample'] or guard in state['stopped_guards']
+                            or _digest(json.loads(guard)) in state.get('search_stopped_guards', ())
                             or self.journal.elapsed() >= state['until']
                             or self.journal.budget()['evaluations'] >= allowance):
                         continue
@@ -790,7 +831,8 @@ class Coordinator:
                 # The planner starts at concrete elapsed=300s independently of
                 # this ceiling. Keep waiting for a late prerequisite target.
                 if not self._stage('plan', self.preparation.plan_argv(
-                        self.planner_timeout, subject_timeout=remaining, max_wait=remaining), remaining):
+                        self.planner_timeout, subject_timeout=max(0., self._reconcile_deadline() - time.monotonic()),
+                        max_wait=remaining), remaining):
                     return False
                 from .preparation import admit_plan
                 receipt = admit_plan(self.preparation, allow_k0=self.allow_k0_fallback)
@@ -826,6 +868,16 @@ class Coordinator:
             self._prepare_actions(actions)
             self._prepare_actions(_destinations(self.preparation.workdir / 'destinations'))
         self.generation = load_generation(self.generation_path, self.concrete_run)
+        if (not self._supplied_generation and self.shared_preparation is None
+                and self.journal.get('destination_trials') is None):
+            fallback = self.preparation.generation_fallback_argv(
+                self.generation, observation_plan=self.preparation.plan)
+            if fallback is not None:
+                if not self._stage('generation-fallback', fallback,
+                                   min(self.planner_timeout, self.journal.remaining('collect'))):
+                    return False
+                self.generation_path = self.preparation.generation
+                self.generation = load_generation(self.generation_path, self.concrete_run)
         from binradar.gpe_policy import execution_identity
         binding = self.generation.manifest.get('execution_policy')
         if binding is not None and binding != execution_identity(self.execution_policy):
@@ -888,7 +940,14 @@ class Coordinator:
                      'trials': [], 'selected': None}
             self.journal.set('destination_search', state)
         prepared_by_index = {trial['index']: trial for trial in prepared['trials']}
+        pending_pair = self.journal.get('paired_active')
+        if pending_pair is not None:
+            self.journal.checkpoint({'paired_seconds': self.journal.get('paired_seconds', 0.)
+                + max(0., self.journal.elapsed() - pending_pair['elapsed']), 'paired_active': None},
+                event='paired-time-recovered')
         for index in state['order']:
+            if state.get('fixed_exhausted'):
+                break
             trial = next((item for item in state['trials'] if item['index'] == index), None)
             if trial is not None and trial.get('result') is not None:
                 if state['selected'] == index:
@@ -924,7 +983,7 @@ class Coordinator:
                 end = self.journal.remaining('end')
                 search = min(self.journal.remaining('search'), self.limits.search - spent['search_seconds']
                              - sum(item['search_seconds'] for item in completed),
-                             end - self.limits.cleanup - self.post_reconcile_reserve)
+                             end - self.limits.cleanup - self._paired_reserve_remaining())
                 collect = min(self.journal.remaining('collect'), search)
                 if evaluations <= 0 or min(collect, search) <= 0:
                     state['limited'] = True
@@ -935,7 +994,7 @@ class Coordinator:
                          'generation_id': generation_trial['generation_id'],
                          'output': str(self.root / 'destination-search' / str(index)),
                          'limits': asdict(limits), 'allocated_elapsed': self.journal.elapsed(),
-                         'post_reconcile_reserve': self.post_reconcile_reserve, 'result': None}
+                         'post_reconcile_reserve': self._paired_reserve_remaining(), 'result': None}
                 state['trials'].append(trial)
                 self.journal.set('destination_search', state)
             generation_trial = prepared_by_index[index]
@@ -949,22 +1008,34 @@ class Coordinator:
                 delay = elapsed - trial['allocated_elapsed']
                 saved = trial['limits']
                 if delay >= min(saved['collect'], saved['search'],
-                                saved['end'] - saved['cleanup'] - self.post_reconcile_reserve):
+                                saved['end'] - saved['cleanup'] - trial.get('post_reconcile_reserve', 0.)):
                     continue
                 trial['limits'] = {**saved, **{key: saved[key] - delay
                                               for key in ('end', 'collect', 'search')}}
                 trial['allocated_elapsed'] = elapsed
                 self.journal.set('destination_search', state)
             child_search = dict(self.search)
-            child_search['stopped_guards'] = [_digest(json.loads(guard))
-                                              for guard in prepared['stopped_guards']]
+            child_search['stopped_guards'] = sorted(set(prepared.get('search_stopped_guards', ()))
+                | {_digest(json.loads(guard)) for guard in prepared['stopped_guards']})
             child_search['trap_vetoes'] = prepared.get('trap_vetoes', {}).get(generation.generation_id, {})
 
             def choose(child, result):
                 # Every reconciled action gets its paired arm before this
                 # resident is released, even if no next action fits the budget.
-                paired_repaired = (self.post_reconcile_hook(child, result)
-                                   if self.post_reconcile_hook is not None else False)
+                paired_repaired = False
+                if self.post_reconcile_hook is not None:
+                    if self.post_reconcile_reserve or self.paired_schedule is not None:
+                        self.journal.set('paired_active', {'index': index, 'elapsed': self.journal.elapsed()})
+                        try:
+                            paired_repaired = self.post_reconcile_hook(child, result)
+                        finally:
+                            active = self.journal.get('paired_active')
+                            self.journal.checkpoint({'paired_seconds': self.journal.get('paired_seconds', 0.)
+                                + max(0., self.journal.elapsed() - active['elapsed']), 'paired_active': None},
+                                event='paired-time-charged')
+                    else:
+                        paired_repaired = self.post_reconcile_hook(child, result)
+                    trial['paired_eligible'] = child.paired_candidate_eligible
                 if self._destination_succeeded(result) or paired_repaired:
                     state['selected'] = index
                     self.journal.set('destination_search', state)
@@ -982,7 +1053,7 @@ class Coordinator:
                 post_reconcile_reserve=trial.get('post_reconcile_reserve', self.post_reconcile_reserve),
                 execution_policy=self.execution_policy, max_destinations=self.max_destinations,
                 remaining_timeout=self.journal.remaining('end'), allocated_schedule=True,
-                warm_remaining=self._warm_remaining(),
+                warm_remaining=self._warm_remaining(), static_cache_dir=self.static_cache_dir,
                 yield_unrepaired=any(other != index
                     and not any(item['index'] == other and item.get('result') is not None
                                 for item in state['trials'])
@@ -991,6 +1062,19 @@ class Coordinator:
             result = child.run()
             if result.get('interrupted'):
                 return result
+            stops = set(prepared.get('search_stopped_guards', ()))
+            stops.update((result.get('search_policy') or {}).get('stopped_guards', ()))
+            stops.update(child.paired_stopped_guards)
+            prepared['search_stopped_guards'] = sorted(stops)
+            self.journal.set('destination_trials', prepared)
+            if self.search.get('fixed_only'):
+                from binradar.gpe_selection import fixed_templates, pre_action_key
+                from binradar.general_patch import compile_patch
+                templates = fixed_templates(self.search.get('weakness'), generation)
+                stops.update(_digest(json.loads(guard)) for guard in prepared['stopped_guards'])
+                state['fixed_exhausted'] = not templates or all(
+                    _digest([pre_action_key(generation), compile_patch(text, generation.plan).hex()]) in stops
+                    for text in templates)
             trial['result'] = {key: result[key] for key in (
                 'status', 'reason', 'budget', 'reconciled', 'resource_usage')}
             trial['result'].update({key: result[key] for key in (
@@ -1010,6 +1094,7 @@ class Coordinator:
         state['not_tried'] = [{'index': index, 'destination': destination,
             'reason': ('action-cap' if index >= self._destination_count(prepared['destinations']) else
                        'earlier-action-recovered' if state['selected'] is not None else
+                       'fixed-guards-exhausted' if state.get('fixed_exhausted') else
                        'build-gap' if prepared_by_index.get(index, {}).get('status') == 'gap' else
                        'subject-budget-exhausted')}
             for index, destination in enumerate(prepared['destinations']) if index not in tried]
@@ -1031,8 +1116,8 @@ class Coordinator:
                 previous = (action if trial is selected else
                             json.loads((Path(trial['output']) / 'result.json').read_bytes()))
                 candidate = previous.get('candidate')
-                if (previous.get('reconciled') is True and candidate is not None
-                        and not candidate.get('report', {}).get('rejected', True)):
+                if (trial.get('paired_eligible') or previous.get('reconciled') is True
+                        and candidate is not None and not candidate.get('report', {}).get('rejected', True)):
                     selected, action = trial, previous
                     break
         state['result_index'] = selected['index']
@@ -1118,6 +1203,7 @@ class Coordinator:
     @staticmethod
     def _resumable(reason):
         return reason in ('search admission deadline reached', 'coordinator-operation-boundary',
+                          'proposal-preparation-paused',
                           'model-operation-deadline', 'interrupted-on-resume')
 
     def _search_state(self, *, reason=None):
@@ -1168,7 +1254,9 @@ class Coordinator:
             return False
         reason = self.journal.get('search_state', {}).get('reason')
         if reason not in ('exhausted', 'abstained', 'cumulative evaluation limit reached',
-                           'observed-epoch-optimum', 'fixed-only-diagnostic'):
+                           'observed-epoch-optimum', 'fixed-only-diagnostic',
+                           'invalid-proposal', 'repeated-proposal', 'guard-independent-rejection',
+                           'model-operation-error'):
             return False
         qualification = self.status.get('incumbent_qualification')
         if self.status.get('incumbent') is not None:
@@ -1183,8 +1271,11 @@ class Coordinator:
                 return False
         return True
 
+    def _paired_reserve_remaining(self):
+        return max(0., self.post_reconcile_reserve - self.journal.get('paired_seconds', 0.0))
+
     def _reconcile_deadline(self):
-        return self.journal.deadline('end') - self.limits.cleanup - self.post_reconcile_reserve
+        return self.journal.deadline('end') - self.limits.cleanup - self._paired_reserve_remaining()
 
     def _drain_deadline(self):
         collection = self.cutoff_at if self.collection_cutoff else self.journal.deadline('collect')
@@ -1256,8 +1347,10 @@ class Coordinator:
                     timeout = min(1, self.limits.drain, max(.001, deadline - time.monotonic()))
                     new_client = self.resident_client is None
                     if new_client:
-                        self.resident_client = GPEReplayClient(endpoint, self.generation, timeout=timeout)
+                        self.resident_client = GPEReplayClient(endpoint, self.generation, timeout=timeout,
+                                                             deadline_monotonic=deadline)
                     self.resident_client.timeout = timeout
+                    self.resident_client.deadline_monotonic = deadline
                     status = self.resident_client.status(compact=True)
                     previous = self.journal.get('resident_identity')
                     if previous is not None and previous != status['resident_id']:
@@ -1375,8 +1468,9 @@ class Coordinator:
         _atomic(self.control / 'binding.json', _json({'generation': str(self.generation_path),
             'concrete_run': str(self.concrete_run), 'pool': str(self.pool.root),
             'output': str(self.root / 'search'), 'cache': str(self.root / 'cache'),
-            'shortlist_size': self.shortlist_size, 'execution_policy': self.execution_policy,
-            'static_source': str(self.preparation.source)}))
+            'shortlist_size': self.shortlist_size, 'workers': self.workers,
+            'execution_policy': self.execution_policy,
+            'static_source': str(self.preparation.source), 'static_cache_dir': str(self.static_cache_dir)}))
         self.worker = self._launch('search', [sys.executable, '-m',
             'taosc_llm.incremental.search_worker', '--control', str(self.control)])
 
@@ -1415,7 +1509,8 @@ class Coordinator:
                         'started': now, 'deadline': end, 'max_evaluations': maximum, 'search': self.search}
         self.request.update(llm_slots=self.llm_slots,
             llm_slot_dir=None if self.llm_slot_dir is None else str(self.llm_slot_dir),
-            static_source=str(self.preparation.source))
+            static_source=str(self.preparation.source), static_cache_dir=str(self.static_cache_dir),
+            rea=self.search.get('rea'), workers=self.workers)
         self.request['search'] = {**self.search, 'llm_slots': self.llm_slots,
             'llm_slot_dir': None if self.llm_slot_dir is None else str(self.llm_slot_dir)}
         self.response = None
@@ -1475,10 +1570,15 @@ class Coordinator:
             return process.poll() is None
         return not self._owns('concrete') and not (self.pool.metadata('concrete_boundary') or {}).get('terminal_reason')
 
-    def _refresh_preparation_gaps(self, shared=None):
+    def _refresh_preparation_gaps(self, shared=None, *, force=False):
         if self.shared_preparation is None:
             return
-        shared = self.shared_preparation._state() if shared is None else shared
+        now = time.monotonic()
+        if shared is None:
+            if not force and now < self._next_preparation_poll:
+                return
+            shared = self.shared_preparation._state()
+        self._next_preparation_poll = now + 1.0
         if shared['status'] == 'partial':
             self.gaps['preparation'] = 'shared-preparation-partial'
             for prefix, gaps in (('preparation:', shared.get('gaps', {})),
@@ -1530,7 +1630,7 @@ class Coordinator:
                     changes['concrete_stop_requested'] = True
             self.journal.checkpoint(changes, event='collection-cutoff')
             if changes.get('concrete_stop_requested'):
-                concrete.send_signal(signal.SIGINT)
+                concrete.request_stop(self._drain_deadline())
             # Borrowed producers are never signalled; freeze the last committed
             # concrete and resident prefixes acknowledged before cutoff.
             self.external_cutoff = not self._owns('concrete')
@@ -1550,15 +1650,28 @@ class Coordinator:
 
     def _stop_process(self, name, *, cooperative=True, deadline=None, required=False):
         process = self.processes.get(name)
-        if process is None or process.poll() is not None:
+        if process is None:
             return True
         if deadline is None:
             deadline = min(self.journal.deadline('end'), time.monotonic() + self.limits.cleanup)
         try:
-            status = process.stop(deadline, cooperative=cooperative)
-        except TimeoutError as error:
-            self.cleanup_gaps[name] = str(error)
-            if required:
+            try:
+                status = process.poll()
+            except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                # A failed status channel does not cancel ownership. Request
+                # forced descendant cleanup even when status cannot be read,
+                # and retain the first failure if stopping also fails.
+                try:
+                    process.stop(deadline, cooperative=False)
+                except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as stop_error:
+                    if stop_error is not error:
+                        _add_note(error, f'{name} stop failed: {type(stop_error).__name__}: {stop_error}')
+                raise
+            if status is None:
+                status = process.stop(deadline, cooperative=cooperative)
+        except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+            self.cleanup_gaps[name] = str(error) or 'interrupted-during-cleanup'
+            if not isinstance(error, TimeoutError) or required:
                 raise
             return False
         self.completed_processes[name] = status
@@ -1582,24 +1695,31 @@ class Coordinator:
             if not abort:
                 raise
 
+    def _cleanup_end(self):
+        if self._cleanup_deadline is None:
+            now = time.monotonic()
+            self._cleanup_deadline = min(self.journal.deadline('end'), now + self.limits.cleanup)
+            if self._cleanup_deadline <= now:
+                # A single emergency kill/reap window, never renewed by finally
+                # or another finalization attempt after the subject deadline.
+                self._cleanup_deadline = now + min(self.limits.cleanup, 2.0)
+        return self._cleanup_deadline
+
     def _stop_all(self):
-        now = time.monotonic()
-        end = min(self.journal.deadline('end'), now + self.limits.cleanup)
-        cooperative = True
-        if end <= now:
-            # Already past T_end: allow a short forced-kill reap window rather
-            # than failing immediately at 0s and leaving owned children alive.
-            end = now + min(self.limits.cleanup, 2.0)
-            cooperative = False
-        failure = None
+        end = self._cleanup_end()
+        self._cleanup_attempted = True
+        cooperative = time.monotonic() < min(end, self.journal.deadline('end'))
+        self._cleanup_failures = []
         names = ('search', 'concrete', 'plan', 'build', 'setup', 'resident')
         for name in (*names, *(name for name in self.processes if name not in names)):
             try:
                 self._stop_process(name, cooperative=cooperative, deadline=end, required=name == 'search')
-            except TimeoutError as error:
-                failure = error
-        if failure is not None:
-            raise failure
+            except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                if self._cleanup_failures and error is not self._cleanup_failures[0]:
+                    _add_note(self._cleanup_failures[0], f'{name}: {type(error).__name__}: {error}')
+                self._cleanup_failures.append(error)
+        if self._cleanup_failures:
+            raise self._cleanup_failures[0]
 
     def _freeze(self):
         if self.collection_frozen:
@@ -1647,9 +1767,12 @@ class Coordinator:
             self.cancel_sent = True
 
     def _finish(self, result, *, action_result=None):
+        if self.journal.completed:
+            # Post-result diagnostics never authorize another journal mutation.
+            return self.result if self.result is not None else self.journal.final_result
         # Settle the sole publisher before recording a terminal outcome. A timed
         # out worker must not publish after the host has declared a partial run.
-        self._refresh_preparation_gaps()
+        self._refresh_preparation_gaps(force=True)
         closure = self.journal.get('closure')
         if closure is not None:
             self.journal.set('closure', {**closure, 'gaps': dict(self.gaps)})
@@ -1660,7 +1783,7 @@ class Coordinator:
         # An idle, acknowledged publisher may retain the original Pi session.
         # An unfinished publisher must settle before a durable result is read.
         if self.request is not None or not result.get('reconciled'):
-            self._stop_process('search', cooperative=True, required=True)
+            self._stop_process('search', cooperative=True, deadline=self._cleanup_end(), required=True)
             saved = self.root / 'search' / 'search.json'
             if saved.is_file():
                 reconciled = json.loads(saved.read_bytes())
@@ -1792,10 +1915,20 @@ class Coordinator:
                 except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
                     self.result['session_feedback'] = {'status': 'failed', 'reason': (
                         'cancelled' if isinstance(error, KeyboardInterrupt) else 'feedback-transport-error')}
+        cleanup_failure = None
         try:
             self._stop_all()
-        except TimeoutError:
-            pass  # Cleanup gaps are diagnostic; the completed verdict is frozen.
+        except TimeoutError as error:
+            # A timeout alone remains a diagnostic, but must not conceal an
+            # ownership failure from a later owner in the same cleanup pass.
+            if any(not isinstance(failure, TimeoutError) for failure in self._cleanup_failures):
+                cleanup_failure = error
+        except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+            # Persist diagnostics alongside, never over, the immutable verdict.
+            # Ownership uncertainty still fails the caller after publication.
+            cleanup_failure = error
+            if isinstance(error, KeyboardInterrupt):
+                self.cleanup_gaps['coordinator'] = 'interrupted-during-cleanup'
         self.result['cleanup_gaps'].update(self.cleanup_gaps)
         self.result['elapsed_seconds'] = self.journal.elapsed()
         if feedback_enabled and action_result is None and archive.is_file():
@@ -1826,6 +1959,8 @@ class Coordinator:
             if feedback_enabled:
                 self.result['session_feedback'] = {'status': 'failed', 'reason': 'feedback-persistence-error'}
         self._emit_progress('DONE', status=self.result['status'], run_directory=str(self.output))
+        if cleanup_failure is not None:
+            raise cleanup_failure
         return self.result
 
     def run(self):
@@ -1834,7 +1969,7 @@ class Coordinator:
         protected = tuple(path for path in (self.source, self.generation_path, self.concrete_run,
                                             self.resident_run, self.observation_plan) if path is not None)
         with Journal(self.output, self._identity(), self.limits, overwrite=self.overwrite,
-                     protected_paths=protected) as self.journal:
+                     protected_paths=protected, extend_budget=self.extend_budget) as self.journal:
             self.limits = self.journal.tighten_remaining(
                 self.remaining_timeout, rescale=not self.allocated_schedule)
             if (not self.journal.completed and self.paired_schedule is not None
@@ -1972,6 +2107,11 @@ class Coordinator:
                                                  drained=drained, closed=summary['collection_closed']):
                                 self._seal(counts)
                         elif not self.collection_frozen and self.last_counts is not None:
+                            unchanged = all(counts[domain] == self.last_counts[domain]
+                                            for domain in ('system', 'function'))
+                            if unchanged and summary['collection_closed'] and not self.concrete_closure_consumed:
+                                self.concrete_closure_consumed = True
+                                self.journal.set('concrete_closure_consumed', True)
                             if self.policy.due(self.last_counts, counts,
                                     elapsed=self.journal.elapsed() - self.last_seal,
                                     closed=summary['collection_closed'] and not self.concrete_closure_consumed):
@@ -2007,21 +2147,53 @@ class Coordinator:
                         'checkpoint': str(self.control / 'checkpoint.json') if
                         (self.control / 'checkpoint.json').exists() else None})
                 except KeyboardInterrupt:
+                    if self.journal.completed:
+                        raise
                     self._close_warm(abort=True)
                     self.journal.checkpoint({'interrupted': True}, event='interrupted')
                     return {'status': 'partial', 'reason': 'interrupted', 'candidate': None,
                             'interrupted': True, 'verified': False}
                 except (OSError, ValueError, RuntimeError) as error:
-                    return self._finish({'status': 'infrastructure_error', 'candidate': None,
-                        'reason': str(error), 'error_type': type(error).__name__, 'reconciled': False})
+                    if self.journal.completed:
+                        raise  # A late cleanup failure cannot replace the durable outcome.
+                    try:
+                        return self._finish({'status': 'infrastructure_error', 'candidate': None,
+                            'reason': str(error), 'error_type': type(error).__name__, 'reconciled': False})
+                    except (OSError, ValueError, RuntimeError) as cleanup_error:
+                        if cleanup_error is error:
+                            raise
+                        _add_note(error, f'coordinator finalization failed: {type(cleanup_error).__name__}: {cleanup_error}')
+                        raise error from cleanup_error
                 finally:
+                    primary = sys.exc_info()[1]
+                    cleanup_failure = None
                     if self.function_batches is not None:
-                        self.function_batches.close()
+                        try:
+                            self.function_batches.close()
+                        except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                            cleanup_failure = error
                         self.function_batches = None
-                    self._close_warm(abort=True)
-                    # Only attached owned processes are present; borrowed
-                    # producers are never signalled, including on error.
-                    self._stop_all()
+                    try:
+                        self._close_warm(abort=True)
+                    except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                        if cleanup_failure is None:
+                            cleanup_failure = error
+                        else:
+                            _add_note(cleanup_failure, f'warm cleanup failed: {error}')
+                    # Finalization already owns one bounded cleanup pass. Never
+                    # renew that window or overwrite its error from finally.
+                    if not self._cleanup_attempted:
+                        try:
+                            self._stop_all()
+                        except (OSError, ValueError, RuntimeError, KeyboardInterrupt) as error:
+                            if cleanup_failure is None:
+                                cleanup_failure = error
+                            else:
+                                _add_note(cleanup_failure, f'process cleanup failed: {error}')
+                    if cleanup_failure is not None:
+                        if primary is None:
+                            raise cleanup_failure
+                        _add_note(primary, f'coordinator cleanup failed: {type(cleanup_failure).__name__}: {cleanup_failure}')
 
 
 def add_arguments(commands, name='coordinate'):
@@ -2063,13 +2235,15 @@ def add_arguments(commands, name='coordinate'):
     parser.add_argument('--destination', type=lambda value: int(value, 16))
     parser.add_argument('--observation-plan', type=Path)
     parser.add_argument('--planner-timeout', type=float)
-    parser.add_argument('--child-timeout', type=int, default=60)
+    parser.add_argument('--child-timeout', type=int)
     parser.add_argument('--attempts', type=int, default=0)
     parser.add_argument('--entrypoint', type=lambda value: int(value, 16))
     parser.add_argument('--progress-file', type=Path, help='optional diagnostic phase sidecar')
     parser.add_argument('--llm-slots', type=int, help='shared local LLM slot pool capacity')
     parser.add_argument('--llm-slot-dir', type=Path, help='shared local LLM slot pool directory')
     parser.add_argument('--overwrite', action='store_true')
+    parser.add_argument('--extend-budget', action='store_true', help='explicitly increase an active saved subject allowance without resetting spent work')
+    parser.add_argument('--rea', type=Path, help='resolved static-analysis executable for LLM context')
 
 
 def run_arguments(args, *, prepare_only=False):
@@ -2085,6 +2259,8 @@ def run_arguments(args, *, prepare_only=False):
     search = {key: getattr(args, key) for key in ('mode', 'statement', 'weakness', 'max_atoms',
                                                  'beam_width', 'rounds')}
     search['provider_env'] = None if args.provider_env is None else str(args.provider_env.resolve())
+    if args.rea is not None:
+        search['rea'] = str(args.rea.resolve())
     if args.llm_operation_timeout != 3600:
         search['operation_timeout'] = args.llm_operation_timeout
     if args.session_feedback:
@@ -2102,5 +2278,6 @@ def run_arguments(args, *, prepare_only=False):
         progress_file=args.progress_file, llm_slots=args.llm_slots,
         llm_slot_dir=args.llm_slot_dir, execution_policy=argument_policy(args),
         preparation=args.preparation, remaining_timeout=args.remaining_timeout,
-        allow_k0_fallback=args.allow_k0_fallback, max_destinations=args.max_destinations)
+        allow_k0_fallback=args.allow_k0_fallback, max_destinations=args.max_destinations,
+        extend_budget=args.extend_budget)
     return run_preparation(coord) if prepare_only else coord.run()

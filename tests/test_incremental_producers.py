@@ -60,6 +60,34 @@ def test_staging_is_private_atomic_and_does_not_mutate_init(source, tmp_path, mo
     assert before == {str(p.relative_to(source)): p.read_bytes() for p in source.rglob('*') if p.is_file()}
 
 
+def test_preparation_preserves_effective_subject_controls_but_not_original_guest_capture(source, tmp_path):
+    from binradar.binradar_setup import _generate_concrete, load_env
+    from binradar.gpe_policy import resolve_execution_policy
+    (source / 'work').mkdir()
+    (source / 'config.env').write_text('BINRADAR_REPLAY_CHILD_TIMEOUT=9\n')
+    (source / 'work' / 'config.env').write_text(
+        'BINRADAR_FORKSERVER_CHILD_TIMEOUT=190\nBINRADAR_REPLAY_CHILD_TIMEOUT=210\n'
+        'BINRADAR_REPLAY_NO_OBSERVATION_LIMIT=256\nQEMU_RAND_SEED=17\n'
+        'BINRADAR_OBS_MAX_OBJECTS=123456\nBRCACHE_MAX_CAPTURE_BYTES=67108864\n')
+    policy = resolve_execution_policy(source, environ={})
+    preparation = Preparation(source, tmp_path / 'subject', execution_policy=policy)
+    preparation.stage_source()
+    config = load_env(preparation.workdir / 'config.env')
+    assert config['BINRADAR_FORKSERVER_CHILD_TIMEOUT'] == '190'
+    assert config['BINRADAR_REPLAY_CHILD_TIMEOUT'] == '210'
+    assert config['BINRADAR_REPLAY_NO_OBSERVATION_LIMIT'] == '256'
+    assert config['QEMU_RAND_SEED'] == '17'
+    assert config['BINRADAR_OBS_MAX_OBJECTS'] == '123456'
+    _generate_concrete(preparation.workdir, preparation.workdir)
+    original = load_env(preparation.workdir / 'generate-concrete.env')
+    assert 'BINRADAR_OBS_MAX_OBJECTS' not in original
+    assert 'BRCACHE_MAX_CAPTURE_BYTES' not in original
+    assert load_env(preparation.workdir / 'config.env') == config
+    command = preparation.resident_argv(2)
+    assert command[command.index('--child-timeout') + 1] == '190'
+    assert command[command.index('--execution-policy') + 1] == str(preparation.output / 'execution-policy.json')
+
+
 def test_setup_uses_frozen_concrete_configuration_not_stale_subject_paths(source, tmp_path):
     from binradar.binradar_setup import _generate_concrete, load_env
     foreign = tmp_path / 'foreign-inputs'
@@ -262,7 +290,7 @@ def test_generation_argv_keeps_explicit_providers(source, tmp_path, options):
     assert '--stack-size' not in command
 
 
-@pytest.mark.parametrize('contents', [None, '', ' \n'])
+@pytest.mark.parametrize('contents', [None, '', ' \n', '0xdeadbeef\n'])
 def test_plan_defers_missing_fault_file_to_committed_representative(source, tmp_path, contents):
     path = source / 'trace/crash.address'
     if contents is None:
@@ -273,8 +301,31 @@ def test_plan_defers_missing_fault_file_to_committed_representative(source, tmp_
     preparation.stage_source()
     command = preparation.plan_argv(2)
     assert '--stream' in command and '--fault-reference' not in command
-    explicit = preparation.plan_argv(2, fault_reference=0x2000)
-    assert explicit[explicit.index('--fault-reference') + 1] == '0x2000'
+
+
+def test_completed_allocator_refusal_selects_fresh_scalar_fallback(source, tmp_path):
+    from dataclasses import asdict
+    from types import SimpleNamespace
+    from binradar.gpe_generation import Inputs
+    preparation = Preparation(source, tmp_path / 'subject')
+    preparation.stage_source()
+    preparation.plan.parent.mkdir()
+    preparation.plan.write_text('{}')
+    original = preparation.generation
+    original.mkdir()
+    (original / 'retained').write_text('original provider gap')
+    generation = SimpleNamespace(generation_id='a' * 64, destination=0, manifest={
+        'requested_inputs': asdict(Inputs(heap='plt', projection=True)),
+        'providers': {'allocator_availability': {'requested': 'plt',
+            'status': 'unavailable', 'reason': 'unsupported-model', 'fallback': ['none']}}})
+    command = preparation.generation_fallback_argv(generation)
+    assert '--heap' not in command and '--projection' not in command
+    assert preparation.generation != original
+    assert command[command.index('--output') + 1] == str(preparation.generation)
+    assert (original / 'retained').read_text() == 'original provider gap'
+    receipt = json.loads((preparation.output / 'generation-fallback.json').read_text())
+    assert receipt['allocator_availability']['reason'] == 'unsupported-model'
+    assert receipt['source_generation_id'] == generation.generation_id
 
 
 def test_explicit_plan_and_prebuilt_resident_do_not_require_owned_concrete(source, tmp_path):
@@ -359,6 +410,8 @@ def test_cooperative_stop_signals_producer_before_waiting(tmp_path):
 import signal,sys,time
 from pathlib import Path
 def stop(signum, frame):
+    time.sleep(.65)
+    Path('cancelled-watermark').write_text('{"terminal_reason":"cancelled"}')
     Path('stopped').write_text('cooperative')
     sys.exit(0)
 signal.signal(signal.SIGINT, stop)
@@ -369,11 +422,94 @@ time.sleep(30)
                                  cwd=tmp_path, log=tmp_path / 'cooperative.log')
     try:
         _wait_file(tmp_path / 'started')
-        assert process.stop(time.monotonic() + 3) == 0
+        deadline = time.monotonic() + 3
+        assert process.stop(deadline) == 0
         assert (tmp_path / 'stopped').read_text() == 'cooperative'
+        assert json.loads((tmp_path / 'cancelled-watermark').read_text())['terminal_reason'] == 'cancelled'
+        receipt = Path(process.record()['terminal']['path'])
+        terminal = receipt.read_bytes()
+        assert process.stop(deadline, cooperative=False) == process.poll() == 0
+        assert receipt.read_bytes() == terminal
+        assert not OwnedProcess.writer_active(process.record())
+        assert OwnedProcess.completed_status(process.record()) == 0
     finally:
         if process.poll() is None:
             process.stop(time.monotonic() + 3, cooperative=False)
+
+
+def test_real_poll_transport_failure_still_forces_reaps_and_releases(tmp_path, monkeypatch):
+    process = OwnedProcess.start('broken-status', [sys.executable, '-c',
+        "from pathlib import Path;import signal,time;"
+        "signal.signal(signal.SIGINT,signal.SIG_IGN);"
+        "Path('ready').touch();time.sleep(30)"], cwd=tmp_path, log=tmp_path / 'broken.log')
+    _wait_file(tmp_path / 'ready')
+    failure = OSError('controlled status transport failure')
+    def broken_poll():
+        raise failure
+    monkeypatch.setattr(process, 'poll', broken_poll)
+    try:
+        with pytest.raises(OSError) as caught:
+            process.stop(time.monotonic() + 2)
+        assert caught.value is failure
+        assert process._job.process.returncode is not None
+        assert not OwnedProcess.writer_active(process.record())
+        assert OwnedProcess.completed_status(process.record()) != 0
+    finally:
+        monkeypatch.undo()
+        if process._job.process.poll() is None:
+            process.stop(time.monotonic() + 2, cooperative=False)
+
+
+def test_reattached_cooperative_stop_preserves_delayed_terminal_write(tmp_path):
+    script = '''
+import signal,sys,time
+from pathlib import Path
+def stop(signum, frame):
+    time.sleep(.65)
+    Path('terminal').write_text('cancelled')
+    sys.exit(0)
+signal.signal(signal.SIGINT, stop)
+Path('ready').touch()
+time.sleep(30)
+'''
+    original = OwnedProcess.start('reattached', [sys.executable, '-c', script],
+                                 cwd=tmp_path, log=tmp_path / 'reattached.log')
+    attached = OwnedProcess.attach(original.record())
+    try:
+        _wait_file(tmp_path / 'ready')
+        deadline = time.monotonic() + 3
+        attached.request_stop(deadline)
+        # Emulate the old owner releasing its caller-side resources, without
+        # replacing the live guardian or its inherited writer lock.
+        original._release()
+        assert attached.stop(deadline) == 0
+        original._job.process.wait(timeout=1)
+        assert (tmp_path / 'terminal').read_text() == 'cancelled'
+        assert not OwnedProcess.writer_active(attached.record())
+    finally:
+        if not attached._closed:
+            attached.stop(time.monotonic() + 2, cooperative=False)
+        original._job.process.wait(timeout=2)
+        original._release()
+
+
+def test_expired_stop_forces_cleanup_without_inventing_success(tmp_path):
+    process = OwnedProcess.start('expired', [sys.executable, '-c',
+        "from pathlib import Path;import signal,time;"
+        "signal.signal(signal.SIGINT,signal.SIG_IGN);"
+        "Path('ready').touch();time.sleep(30)"], cwd=tmp_path, log=tmp_path / 'expired.log')
+    try:
+        _wait_file(tmp_path / 'ready')
+        with pytest.raises(TimeoutError, match='bounded cleanup'):
+            process.stop(time.monotonic() - 1)
+        # Expiry did not abandon the guardian. A later bounded owner join can
+        # retrieve its actual killed status, never a fabricated zero receipt.
+        assert process.stop(time.monotonic() + 2, cooperative=False) != 0
+        assert OwnedProcess.completed_status(process.record()) != 0
+        assert not OwnedProcess.writer_active(process.record())
+    finally:
+        if process._job.process.poll() is None:
+            process.stop(time.monotonic() + 2, cooperative=False)
 
 
 def test_stop_requests_before_wait_and_bounds_ignored_signals_with_detached_child(tmp_path):
@@ -431,6 +567,7 @@ def test_completed_status_requires_drained_writer_and_matching_receipt(tmp_path,
     try:
         receipt = Path(record['terminal']['path'])
         _wait_file(receipt)
+        process._job.process.wait(timeout=2)
         assert OwnedProcess.writer_active(record)
         assert OwnedProcess.completed_status(record) is None
         assert process.stop(time.monotonic() + 3) == status
@@ -506,7 +643,8 @@ while not Path('child-ready').exists():
 
 
 @pytest.mark.parametrize('failure', ['handshake', 'publication'])
-def test_failed_start_reaps_guardian_and_releases_writer(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize('cleanup_failure', [False, True])
+def test_failed_start_reaps_guardian_and_releases_writer(tmp_path, monkeypatch, failure, cleanup_failure):
     import fcntl
     from taosc_llm.incremental import producers
     supervisors = []
@@ -522,6 +660,10 @@ def test_failed_start_reaps_guardian_and_releases_writer(tmp_path, monkeypatch, 
             if failure == 'handshake':
                 raise OSError('interrupted producer handshake')
             return job
+        def close(self):
+            super().close()
+            if cleanup_failure:
+                raise RuntimeError('controlled producer cleanup failure')
     def interrupted_publication(*args):
         raise OSError('interrupted ownership publication')
     monkeypatch.setattr(producers, 'Supervisor', InterruptedSupervisor)
@@ -529,9 +671,11 @@ def test_failed_start_reaps_guardian_and_releases_writer(tmp_path, monkeypatch, 
         monkeypatch.setattr(producers, '_publish', interrupted_publication)
     log = tmp_path / 'failed.log'
     try:
-        with pytest.raises(OSError, match='interrupted'):
+        with pytest.raises(OSError, match='interrupted') as caught:
             OwnedProcess.start('failed', [sys.executable, '-c', 'import time;time.sleep(30)'],
                                cwd=tmp_path, log=log)
+        if cleanup_failure:
+            assert any('controlled producer cleanup failure' in note for note in caught.value.__notes__)
         assert supervisors[0].jobs[0].process.returncode is not None
         assert select.select(descriptors, [], [], 0)[0] == descriptors
         with (tmp_path / 'failed.log.lock').open('a') as lock:

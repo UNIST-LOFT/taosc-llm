@@ -456,7 +456,7 @@ def test_scaled_search_uses_frozen_inventory_and_reopens_under_new_algorithm(wor
                             beam_width=2, max_evaluations=2, timeout=10)
     assert result['status'] == 'evaluated' and result['evaluations'] == 2
     assert result['spent_seconds'] >= spent
-    assert result['search_policy']['algorithm'] == 'gpe-beam-atoms-v3'
+    assert result['search_policy']['algorithm'] != old_algorithm
     assert session.incumbent.descriptor == compile_patch(guard, plan)
     assert session.incumbent.qualification['accepted']
     validate_publication(session, result['candidate'])
@@ -469,7 +469,7 @@ def test_scaled_search_uses_frozen_inventory_and_reopens_under_new_algorithm(wor
     assert again['reason'] == 'observed-epoch-optimum'
     assert again['evaluations'] == 2 and world.executions == executions
     assert again['spent_seconds'] >= spent
-    assert again['search_policy']['algorithm'] == 'gpe-beam-atoms-v3'
+    assert again['search_policy']['algorithm'] == result['search_policy']['algorithm']
     validate_publication(resumed, again['candidate'])
 
 
@@ -516,17 +516,25 @@ def test_fixed_exception_settles_as_gap_and_does_not_replay_on_fallback(worlds, 
             raise OSError('fixed execution unavailable')
         return {}
     world.native = native
+    settled_attempts = None
     if separate_trials:
         _, _, trials = fixed_trials([session], 'CWE-617')
         assert trials[0]['status'] == 'gap'
         assert session.archive.state('pending') is None
+        settled_attempts = tuple(item for item in world.executions if item[1] == fixed)
     monkeypatch.setattr('taosc_llm.no_llm.gpe.proposals', lambda *a, **kw: iter([statement('rax == 1')]))
     result = session.search(weakness='CWE-617', fixed_first=not separate_trials, max_evaluations=3)
     if not separate_trials:
         assert result['trials'][0]['status'] == 'gap'
     assert result['candidate']['candidate']['origin'] == 'no-llm'
     assert session.archive.state('pending') is None
-    assert sum(desc == fixed for _, desc in world.executions) == 1
+    attempts = tuple(item for item in world.executions if item[1] == fixed)
+    assert attempts
+    if settled_attempts is not None:
+        assert attempts == settled_attempts
+    session.search(weakness='CWE-617', fixed_first=not separate_trials,
+                   max_evaluations=3, publish_result=False)
+    assert tuple(item for item in world.executions if item[1] == fixed) == attempts
 
 
 @pytest.mark.parametrize('mode', ['no-llm', 'llm'])
@@ -563,7 +571,13 @@ def test_failed_manual_search_leaves_unrelated_current_publication(worlds, attem
     world = worlds()
     world.admit(1, target=True)
     session = world.session()
+    if attempt == 'unknown':
+        # Save a complete, independently observed runtime state where this
+        # guard did not fire. A later true guard diverges from both this saved
+        # vector and the frozen neutral vector, so its outcome must execute.
+        world.native = lambda *_: {'value': 2}
     published = session.search(mode='manual', statement=statement('rax == 1'))['candidate']
+    assert published is not None
     if attempt == 'unknown':
         world.native = lambda *_: {'outcome': None, 'completed': False, 'log_complete': False}
     guard = statement('1 / 0 == 1' if attempt == 'trap' else 'true')
@@ -693,11 +707,17 @@ def test_100_to_300_rechecks_only_delta_new_contender_full_scope_and_cold_parity
     assert len(rechecked.rows) == 300
     assert session.evaluator.last_stats['case_cache_hits'] == 100
     assert session.evaluator.last_stats['executed_cases'] == 200
+    attempts = tuple(world.executions)
     newcomer = session.evaluate(statement('rax <= 1'), origin='no-llm')
-    counts = Counter(descriptor for _, descriptor in world.executions)
-    assert counts[newcomer.descriptor] == 300
+    assert newcomer.epoch_id == expanded.epoch_id
+    assert newcomer.scope_digest == rechecked.scope_digest
+    assert {row.id for row in newcomer.rows} == {row.id for row in rechecked.rows}
+    assert len(newcomer.rows) == 300
+    assert all(row.outcome == 'normal' and row.hits == 1 and row.fired and not row.trapped
+               for row in newcomer.rows)
+    assert tuple(world.executions) == attempts
     assert session.evaluator.last_stats['case_cache_hits'] == 0
-    assert session.evaluator.last_stats['executed_cases'] == 300
+    assert session.evaluator.last_stats['executed_cases'] == 0
     assert world.pool.epoch(old.epoch_id).as_dict() == old_scope
     assert session.evaluator.report(old.evaluation_id) == old_report
     assert len(old.rows) == 100
@@ -918,7 +938,8 @@ def test_time_budget_is_cumulative_not_reset_on_reopen(worlds, monkeypatch):
     session = world.session()
     first = session.search(mode='manual', statement=statement('true'), max_evaluations=10,
                            timeout=1.5, publish_result=False)
-    assert first['spent_seconds'] == 2.0
+    assert first['spent_seconds'] == clock.value
+    assert first['spent_seconds'] > 1.5
     attempts = list(world.executions)
     session.close()
     resumed = world.session()
@@ -927,11 +948,13 @@ def test_time_budget_is_cumulative_not_reset_on_reopen(worlds, monkeypatch):
                              max_evaluations=10, timeout=1.5, publish_result=False)
 
     assert blocked['reason'] == 'search admission deadline reached'
+    assert blocked['spent_seconds'] == first['spent_seconds']
     assert world.executions == attempts
+    before_allowed = clock.value
     allowed = resumed.search(mode='manual', statement=statement('rax == 1'),
                              max_evaluations=10, timeout=4, publish_result=False)
     assert allowed['status'] == 'evaluated'
-    assert allowed['spent_seconds'] == 3.0
+    assert allowed['spent_seconds'] == first['spent_seconds'] + clock.value - before_allowed
 
 
 def test_interrupted_candidate_is_retried_from_durable_pending_work(worlds, monkeypatch):
@@ -994,6 +1017,7 @@ def test_budget_cutoff_preserves_unfinished_shortlist_rechecks_across_reopen(wor
     first = session.evaluate(statement('rax == 1'))
     second = session.evaluate(statement('rbx == 0 && rax == 1'))
     assert len(session.archive.shortlist()) == 2
+    attempts = tuple(world.executions)
     world.admit(2)
     expanded = world.pool.seal()
     session.advance(expanded.epoch_id, recheck=False)
@@ -1014,7 +1038,7 @@ def test_budget_cutoff_preserves_unfinished_shortlist_rechecks_across_reopen(wor
     assert result['status'] == 'evaluated' and result['evaluations'] == 4
     assert {report.candidate.id for report in resumed.archive.reports(expanded.epoch_id)} == {
         first.candidate.id, second.candidate.id}
-    assert len(world.executions) == 2  # Both rechecks use cached target + neutral normal.
+    assert tuple(world.executions) == attempts  # Both rechecks reuse complete observed vectors.
 
 
 @pytest.mark.parametrize('destination', ['pool', 'generation', 'input', 'input-parent'])
@@ -1091,3 +1115,97 @@ def test_active_writer_cannot_be_overwritten_or_have_owned_records_removed(world
     resumed = world.session()
     assert resumed.archive.evaluations == 1
     assert resumed.incumbent.candidate.id == report.candidate.id
+
+
+def test_offline_prediction_exposes_divergence_without_witnessed_activity(worlds):
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+    report = session.evaluate(statement('rax == 1'), execute=False)
+    row, = report.rows
+    assert row.predicted_fired is True and row.predicted_trapped is False
+    assert row.predicted_hits == 1 and row.divergence_index == 0
+    assert row.prediction_reason == 'branch-divergence'
+    assert row.outcome is None and row.hits is None and row.fired is False
+    assert not world.executions
+    assert session.incumbent is None
+
+
+def test_sampling_preserves_late_distinct_hit_and_other_cases(worlds, monkeypatch):
+    world = worlds()
+    target = world.admit(0, target=True, representative=True)
+    normal = world.admit(1)
+    session = world.session()
+    target_frame, = session.frames(target)
+    normal_frames = session.frames(normal)
+    frames = tuple(replace(target_frame, regs=((37 if index == 55 else 0),) + (0,) * 15)
+                   for index in range(80))
+    monkeypatch.setattr(session, 'frames', lambda identity: frames if identity == target else normal_frames)
+    samples = list(session.samples())
+    assert samples[0] == ('target', frames[0])
+    assert ('target', frames[55]) in samples
+    assert any(scope == 'normal' for scope, _ in samples)
+    assert {'case_id': target, 'hit_index': 55, 'scope': 'target'} in session._sample_ids
+
+
+def test_same_epoch_counterexample_refreshes_prediction_frontier(worlds):
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+    session._begin_sweep('no-llm', None, False, 64, 2)
+    session._proposal_frontier = iter((statement('rax == 0'),))
+    report = session.evaluate(statement('false'), origin='no-llm')
+    assert report.rows[0].outcome == 'target'
+    assert session._proposal_frontier is None
+    assert ('no-llm', report.candidate.id) in session._settled
+
+
+def test_direct_completed_recheck_removes_only_matching_pending_candidate(worlds):
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+    first = session.evaluate(statement('rax == 1'))
+    second = session.evaluate(statement('rax == 1 && rbx == 0'))
+    world.admit(2)
+    session.advance(world.pool.seal().epoch_id, recheck=False)
+    session.evaluate(first.statement)
+    rechecked, = session.reconcile()
+    assert rechecked.candidate.id == second.candidate.id
+    assert session.archive.state('recheck')['candidates'] == []
+
+
+@pytest.mark.parametrize('kind', ['provider', 'invalid', 'repeated', 'guard-rejected'])
+def test_settled_model_outputs_return_worker_handshake_without_new_assessment(worlds, monkeypatch, kind):
+    from binradar.gpe_selection import pre_action_key
+    from taosc_llm.gpe_model import InvalidProposal, ModelOperationFailed
+    world = worlds()
+    world.admit(1, target=True)
+    session = world.session()
+    guard = statement('false')
+    stopped = ()
+    if kind == 'repeated':
+        report = session.evaluate(guard, origin='llm')
+        session.archive.set_state('model_seen', {'epoch_id': session.epoch_id,
+                                               'ids': [report.candidate.id]})
+    if kind == 'guard-rejected':
+        descriptor = compile_patch(guard, world.generation.plan)
+        stopped = (_digest([pre_action_key(world.generation), descriptor.hex()]),)
+    before = session.archive.evaluations
+
+    def proposal(*args, **kwargs):
+        if kind == 'provider':
+            raise ModelOperationFailed('provider_authentication')
+        if kind == 'invalid':
+            raise InvalidProposal('benign malformed response')
+        return guard
+
+    monkeypatch.setattr('taosc_llm.gpe_model.propose', proposal)
+    result = session.search(mode='llm', fixed_first=False, rounds=1,
+        provider_env=world.root / 'unused.env', publish_result=False, stopped_guards=stopped)
+    assert result['operation_settled'] and result['operation_status'] == 'settled'
+    assert result['reason'] == {'provider': 'model-operation-error', 'invalid': 'invalid-proposal',
+        'repeated': 'repeated-proposal', 'guard-rejected': 'guard-independent-rejection'}[kind]
+    assert session.archive.evaluations == before
+    if kind == 'provider':
+        assert result['operation_error_code'] == 'provider_authentication'
+        assert result['retryable'] is False

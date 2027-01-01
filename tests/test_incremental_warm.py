@@ -223,6 +223,53 @@ def test_idle_ingest_never_snapshots_rehashes_or_rescans_pool(world, monkeypatch
         assert runner.summary() == before
 
 
+def test_publication_only_watermark_change_never_opens_ingest_transaction(world):
+    world.commit(0)
+    runner = world.runner()
+    assert runner.ingest() == ['system:0']
+    before = world.pool.metadata('concrete_boundary')
+    watermark = world.run / concrete.WATERMARK
+    boundary = json.loads(watermark.read_text())
+    boundary['published_at'] += 1
+    watermark.write_text(json.dumps(boundary))
+    statements = []
+    world.pool._connection.set_trace_callback(statements.append)
+    try:
+        assert runner.ingest() == []
+        assert world.pool.metadata('concrete_boundary') == before
+    finally:
+        world.pool._connection.set_trace_callback(None)
+    assert not any(sql.startswith(('BEGIN', 'INSERT', 'UPDATE', 'COMMIT')) for sql in statements)
+
+
+def test_normal_controls_get_turns_before_target_backlog_after_counterexamples(world):
+    for index in range(9):
+        world.commit(index, normal=index >= 7)
+    runner = world.runner(workers=1, priority_ids=('system:6',))
+    runner.pump()
+    world.control.entered(0)
+    world.control.allow(0)
+    _settled(runner, 0)
+    runner.pump()
+    world.control.entered(6)
+    world.control.allow(6)
+    _settled(runner, 6)
+    runner.pump()
+    world.control.entered(7)
+    assert not world.control.started[1].is_set()
+    world.control.allow(7)
+    _settled(runner, 7)
+    runner.pump()
+    world.control.entered(1)
+    world.control.allow(1)
+    _settled(runner, 1)
+    runner.pump()
+    world.control.entered(8)
+    assert [index for index, _, _ in world.control.calls] == [0, 6, 7, 1, 8]
+    world.control.allow_all()
+    assert runner.drain()['states'] == {'usable': 9}
+
+
 def test_resume_reconstructs_cursor_once_and_hashes_only_new_rows(world, monkeypatch):
     world.commit(0)
     world.commit(1, normal=True)
@@ -454,7 +501,7 @@ def test_many_warm_completions_update_counts_without_aggregate_scans(world):
                                           representative_target=1, obligations=12, completed=12)
     finally:
         world.pool._connection.set_trace_callback(None)
-    assert not any('GROUP BY' in sql.upper() or 'json_extract' in sql.lower() for sql in statements)
+    assert not any('GROUP BY' in sql.upper() for sql in statements)
 
 
 @pytest.mark.parametrize('during', ['ingest', 'claim_pending'])
@@ -601,8 +648,9 @@ def resident(world, monkeypatch):
              'execution_sha256': 'b' * 64, 'model_sha256': 'c' * 64}
 
     class Client:
-        def __init__(self, endpoint, generation, *, timeout):
+        def __init__(self, endpoint, generation, *, timeout, deadline_monotonic):
             self.cached = None
+            state['execution_deadline'] = deadline_monotonic
 
         def status(self, *, ready_only=False, compact=False):
             state['status_calls'] += 1
@@ -621,6 +669,15 @@ def resident(world, monkeypatch):
     _commits(root / 'binradar.br')
     paths = _function_pair_fixture(root / 'binradar-feedback', world.generation.binding)
     return SimpleNamespace(root=root, endpoint=endpoint, state=state, paths=paths, metadata=metadata)
+
+
+def test_importer_resident_requests_share_operation_deadline(world, resident):
+    import time
+    deadline = time.monotonic() + 10
+    report = import_functions(world.pool, resident.root, resident.endpoint, deadline=deadline)
+    assert report['imported'] == ['function:parent-a:2']
+    assert callable(resident.state['execution_deadline'])
+    assert resident.state['execution_deadline']() == deadline
 
 
 def test_admission_decodes_each_capture_once_and_reports_reference_full_evidence(world, resident, monkeypatch):

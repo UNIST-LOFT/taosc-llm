@@ -51,6 +51,11 @@ class Row:
     reason: str | None
     case_identity: str = ''
     evidence_id: str | None = None
+    predicted_fired: bool | None = None
+    predicted_trapped: bool | None = None
+    predicted_hits: int | None = None
+    divergence_index: int | None = None
+    prediction_reason: str | None = None
 
     def to_dict(self):
         return asdict(self)
@@ -110,6 +115,19 @@ class Report:
                 'comparable': sum(row.regression is not None for row in rows),
                 'regressions': sum(row.regression is True for row in rows),
                 'normal_fires': sum(row.scope == 'normal' and row.fired for row in rows),
+                'known_activity': sum(row.hits is not None or row.fired or row.trapped for row in rows),
+                'unknown_activity': sum(row.hits is None and not row.fired and not row.trapped for row in rows),
+                'predictions': {
+                    'known_firing': sum(row.predicted_fired is not None for row in rows),
+                    'unknown_firing': sum(row.predicted_fired is None for row in rows),
+                    'target_fires': sum(row.scope == 'target' and row.predicted_fired is True for row in rows),
+                    'normal_fires': sum(row.scope == 'normal' and row.predicted_fired is True for row in rows),
+                    'target_not_fired': sum(row.scope == 'target' and row.predicted_fired is False for row in rows),
+                    'normal_not_fired': sum(row.scope == 'normal' and row.predicted_fired is False for row in rows),
+                    'traps': sum(row.predicted_trapped is True for row in rows),
+                    'unknown_traps': sum(row.predicted_trapped is None for row in rows),
+                    'divergent': sum(row.divergence_index is not None for row in rows),
+                },
                 'repairs': sum(row.scope == 'target' and row.outcome == 'normal'
                                and row.hits is not None and row.fired and not row.trapped for row in rows),
                 'traps': sum(row.trapped for row in rows),

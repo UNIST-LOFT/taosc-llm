@@ -35,10 +35,8 @@ class StageFailure(RuntimeError):
 
 
 @contextmanager
-def _directory_lock(path: Path, *, nofollow: bool = True, shared: bool = False):
+def _directory_lock(path: Path, *, shared: bool = False):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-    if nofollow:
-        flags |= os.O_NOFOLLOW
     descriptor = os.open(path, flags)
     try:
         try:
@@ -62,19 +60,12 @@ def _read_json(path: Path) -> dict:
 def _save(root: Path, record: dict) -> None:
     """Publish only complete summaries; search's own immutable journal is separate."""
     temporary = root / ".run.json.tmp"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(descriptor, "w") as stream:
             json.dump(record, stream, indent=2, sort_keys=True)
             stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
         os.replace(temporary, root / "run.json")
-        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -1187,7 +1178,7 @@ def _execute(args, root, record, *, held_fds=()) -> int:
                 # Keep writers excluded through cleanup, including guardian-owned children.
                 shared = selection is not None and (
                     selection["selection"] == "erm" or args.mode == "single")
-                descriptor = lifetime.enter_context(_directory_lock(args.workdir, nofollow=False, shared=shared))
+                descriptor = lifetime.enter_context(_directory_lock(args.workdir, shared=shared))
                 held_fds = (*held_fds, descriptor)
                 if selection is not None:
                     _bind_selection(args, selection)

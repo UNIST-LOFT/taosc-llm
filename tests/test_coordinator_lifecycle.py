@@ -535,6 +535,69 @@ def test_synthesized_only_action_failure_retries_fresh_action_with_shared_budget
         assert result['verified'] is False
 
 
+def test_paired_action_time_does_not_consume_later_first_arm_windows(worlds, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        coordinator.limits = replace(coordinator.limits, collect=20, search=30)
+        coordinator.journal.limits = coordinator.limits
+        coordinator.post_reconcile_reserve = 40
+        for action in setup.actions:
+            action.native = lambda *_: {'outcome': Outcome('signal', 11)}
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        def paired(child, result):
+            setup.clock.now += 25
+            return False
+        coordinator.post_reconcile_hook = paired
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1, 2]
+        assert result['budget']['elapsed'] == 78
+        assert coordinator.journal.get('paired_seconds') == 75
+        assert coordinator.journal.deadline('end') == 100
+        assert not result['destination_search']['limited']
+
+
+def test_later_empty_actions_preserve_earlier_paired_candidate_scope(worlds, tmp_path, monkeypatch):
+    from binradar.gpe_evaluation import Outcome
+    with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_first'] = False
+        for action in setup.actions:
+            action.native = lambda *_: {'outcome': Outcome('signal', 11)}
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        finish = Coordinator._finish
+        def no_first_arm_candidate(child, result, **kwargs):
+            if child is not coordinator:
+                result = {**result, 'candidate': None, 'status': 'no_candidate', 'reconciled': True}
+            return finish(child, result, **kwargs)
+        monkeypatch.setattr(Coordinator, '_finish', no_first_arm_candidate)
+        def paired(child, result):
+            child.paired_candidate_eligible = child.generation.destination == 0
+            return False
+        coordinator.post_reconcile_hook = paired
+        result = coordinator._coordinate_destinations()
+        assert calls == [0, 1, 2]
+        assert result['destination_search']['result_index'] == 0
+        assert result['generation_id'] == setup.actions[0].generation.generation_id
+        assert result['candidate'] is None and result['reconciled']
+
+
+def test_fixed_only_stopped_guard_does_not_build_later_actions(worlds, tmp_path, monkeypatch):
+    with automatic_destinations(worlds, tmp_path, monkeypatch, normals=True) as setup:
+        coordinator = setup.coordinator
+        coordinator.search['fixed_only'] = True
+        assert coordinator._prepare()
+        calls, _ = controlled_action_searches(setup, monkeypatch)
+        result = coordinator._coordinate_destinations()
+        assert calls == [0] and len(setup.builds) == 1
+        assert result['destination_search']['fixed_exhausted']
+        assert {item['reason'] for item in result['destination_search']['not_tried']} == {'fixed-guards-exhausted'}
+
+
 def test_missing_preflight_target_sample_does_not_spend_admissions_or_abort_full_search(
         worlds, tmp_path, monkeypatch):
     with automatic_destinations(worlds, tmp_path, monkeypatch) as setup:
@@ -1092,6 +1155,12 @@ def test_stop_all_drains_other_processes_even_when_search_times_out_past_end(wor
         assert [name for name, _, _ in calls] == ['search', 'concrete', 'resident']
         assert all(deadline == pytest.approx(13.) and not cooperative for _, deadline, cooperative in calls)
         assert coordinator.processes['concrete'].stopped and coordinator.processes['resident'].stopped
+        clock.now = 12.5
+        with pytest.raises(TimeoutError, match='search: timed out'):
+            coordinator._stop_all()
+        assert calls[-1] == ('search', pytest.approx(13.), False)
+        assert [name for name, _, _ in calls] == ['search', 'concrete', 'resident', 'search']
+        assert coordinator.cleanup_gaps == {'search': 'search: timed out'}
 
 
 def test_lazy_k0_actions_keep_admitted_plan_instead_of_raw_planner_output(worlds, tmp_path, monkeypatch):
@@ -1126,3 +1195,242 @@ def test_historical_selected_action_keeps_frozen_order_on_resume(worlds, tmp_pat
         (coordinator.preparation.workdir / 'destinations').write_text('1\n0\n2\n')
         with pytest.raises(ValueError, match='action order changed'):
             coordinator._prepare()
+
+
+class _CleanupProcess:
+    def __init__(self, error=None, *, fail_poll=False):
+        self.error, self.fail_poll = error, fail_poll
+        self.stopped = False
+        self.calls = []
+
+    def poll(self):
+        if self.error is not None and self.fail_poll:
+            raise self.error
+        return 0 if self.stopped else None
+
+    def stop(self, deadline, cooperative=True):
+        self.calls.append((deadline, cooperative))
+        if self.error is not None:
+            raise self.error
+        self.stopped = True
+        return 0
+
+
+def _cleanup_subject(tmp_path, processes, *, result=None, primary=None):
+    source = tmp_path / 'benign-init'
+    source.mkdir()
+    outcome = result or {'status': 'no_candidate', 'candidate': None,
+                         'reason': 'benign-empty-scope', 'reconciled': True}
+
+    class LocalSubject(Coordinator):
+        def _restore_processes(self):
+            self.processes.update(processes)
+
+        def _prepare(self):
+            if primary is not None:
+                raise primary
+            self.journal.set('destination_trials', {})
+            return True
+
+        def _coordinate_destinations(self):
+            return self._finish(outcome)
+
+    return LocalSubject(tmp_path / 'subject', source=source, system_only=True,
+        limits=Limits(end=6, collect=3, search=4, drain=.5, cleanup=.5))
+
+
+def test_successful_final_cleanup_keeps_terminal_journal_and_result_consistent(tmp_path):
+    concrete, resident = _CleanupProcess(), _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'concrete': concrete, 'resident': resident})
+    result = coordinator.run()
+    assert result['status'] == 'no_candidate' and result['cleanup_gaps'] == {}
+    assert concrete.stopped and resident.stopped
+    assert concrete.calls == resident.calls
+    assert result['verified'] is False and result['verification'] == 'not_run'
+    with Journal(coordinator.output, coordinator._identity(), coordinator.limits) as journal:
+        assert journal.final_result['status'] == result['status']
+        assert sum(event['event'] == 'completed' for event in journal.events()) == 1
+
+
+@pytest.mark.parametrize('fail_poll', [False, True])
+@pytest.mark.parametrize('status', ['evaluated', 'partial'])
+def test_late_ownership_failure_preserves_durable_outcome_and_diagnostics(
+        tmp_path, fail_poll, status):
+    from taosc_llm.incremental.producers import ProcessOwnershipError
+    error = ProcessOwnershipError('benign owner: descendants survived cleanup')
+    concrete = _CleanupProcess(error, fail_poll=fail_poll)
+    resident = _CleanupProcess()
+    candidate = {'coverage': 'partial', 'candidate': {'id': 'benign-candidate'}}
+    outcome = {'status': status, 'candidate': candidate if status == 'evaluated' else None,
+               'reason': 'benign-reconciled' if status == 'evaluated' else 'benign-deadline',
+               'reconciled': status == 'evaluated'}
+    coordinator = _cleanup_subject(tmp_path, {'concrete': concrete, 'resident': resident},
+                                   result=outcome)
+    with pytest.raises(ProcessOwnershipError) as caught:
+        coordinator.run()
+    assert caught.value is error and resident.stopped
+    result = json.loads((coordinator.output / 'result.json').read_text())
+    assert result['status'] == status and result['candidate'] == outcome['candidate']
+    assert result['reason'] == outcome['reason'] and result['coverage'] == 'partial'
+    assert result['cleanup_gaps'] == {'concrete': str(error)}
+    assert result['verified'] is False and result['verification'] == 'not_run'
+    with Journal(coordinator.output, coordinator._identity(), coordinator.limits) as journal:
+        terminal = journal.final_result
+        events = journal.events()
+        assert terminal['status'] == status and terminal['cleanup_gaps'] == {}
+        assert sum(event['event'] == 'completed' for event in events) == 1
+        coordinator.journal = journal
+        assert coordinator._finish({'status': 'infrastructure_error'}) == result
+        assert journal.final_result == terminal and journal.events() == events
+    resumed = Coordinator(coordinator.output, source=coordinator.source, system_only=True,
+                          limits=coordinator.limits).run()
+    assert resumed == result
+
+
+@pytest.mark.parametrize('fail_poll', [False, True])
+def test_primary_infrastructure_failure_remains_primary_when_cleanup_fails(tmp_path, fail_poll):
+    from taosc_llm.incremental.producers import ProcessOwnershipError
+    primary = ValueError('benign preparation unavailable')
+    cleanup = ProcessOwnershipError('benign owner identity unavailable')
+    concrete = _CleanupProcess(cleanup, fail_poll=fail_poll)
+    resident = _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'concrete': concrete, 'resident': resident},
+                                   primary=primary)
+    with pytest.raises(ValueError) as caught:
+        coordinator.run()
+    assert caught.value is primary and caught.value.__cause__ is cleanup
+    assert resident.stopped
+    result = json.loads((coordinator.output / 'result.json').read_text())
+    assert result['status'] == 'infrastructure_error' and result['candidate'] is None
+    assert result['reason'] == str(primary) and result['error_type'] == 'ValueError'
+    assert result['cleanup_gaps'] == {'concrete': str(cleanup)}
+    with Journal(coordinator.output, coordinator._identity(), coordinator.limits) as journal:
+        assert journal.final_result['reason'] == str(primary)
+        assert sum(event['event'] == 'completed' for event in journal.events()) == 1
+
+
+def test_unsettled_search_cleanup_failure_cannot_commit_a_terminal_result(tmp_path):
+    from taosc_llm.incremental.producers import ProcessOwnershipError
+    primary = ValueError('benign preparation unavailable')
+    ownership = ProcessOwnershipError('benign publisher ownership unresolved')
+    search = _CleanupProcess(ownership)
+    concrete = _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'search': search, 'concrete': concrete},
+                                   primary=primary)
+    with pytest.raises(ValueError) as caught:
+        coordinator.run()
+    assert caught.value is primary and caught.value.__cause__ is ownership
+    assert concrete.stopped
+    assert not (coordinator.output / 'result.json').exists()
+    with Journal(coordinator.output, coordinator._identity(), coordinator.limits) as journal:
+        assert not journal.completed and journal.final_result is None
+    assert coordinator.cleanup_gaps == {'search': str(ownership)}
+
+
+def test_late_search_timeout_cannot_hide_another_active_ownership_failure(tmp_path):
+    from taosc_llm.incremental.producers import ProcessOwnershipError
+    ownership = ProcessOwnershipError('benign concrete ownership lost')
+    timeout = TimeoutError('benign search still draining')
+    search = _CleanupProcess(timeout)
+    concrete = _CleanupProcess(ownership)
+    resident = _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'search': search, 'concrete': concrete,
+                                             'resident': resident})
+    with pytest.raises(TimeoutError) as caught:
+        coordinator.run()
+    assert caught.value is timeout and resident.stopped
+    assert any(str(ownership) in note for note in timeout.__notes__)
+    result = json.loads((coordinator.output / 'result.json').read_text())
+    assert result['status'] == 'no_candidate'
+    assert result['cleanup_gaps'] == {'search': 'benign search still draining',
+                                      'concrete': str(ownership)}
+    assert search.calls == concrete.calls == resident.calls
+
+
+def test_late_cleanup_interrupt_preserves_terminal_result_and_drains_other_owners(tmp_path):
+    concrete = _CleanupProcess(KeyboardInterrupt())
+    resident = _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'concrete': concrete, 'resident': resident})
+    with pytest.raises(KeyboardInterrupt):
+        coordinator.run()
+    assert resident.stopped
+    result = json.loads((coordinator.output / 'result.json').read_text())
+    assert result['status'] == 'no_candidate' and result['verified'] is False
+    assert result['cleanup_gaps'] == {'concrete': 'interrupted-during-cleanup',
+                                      'coordinator': 'interrupted-during-cleanup'}
+    with Journal(coordinator.output, coordinator._identity(), coordinator.limits) as journal:
+        assert journal.completed and not journal.get('interrupted', False)
+
+
+def test_late_cleanup_timeout_is_exposed_without_replacing_completed_status(tmp_path):
+    search = _CleanupProcess(TimeoutError('benign search still draining'))
+    concrete = _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'search': search, 'concrete': concrete})
+    result = coordinator.run()
+    assert result['status'] == 'no_candidate' and concrete.stopped
+    assert result['cleanup_gaps'] == {'search': 'benign search still draining'}
+    assert json.loads((coordinator.output / 'result.json').read_text()) == result
+    assert len(search.calls) == len(concrete.calls) == 1
+
+
+def test_initial_publisher_stop_and_final_sweep_share_one_deadline(world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        failure = TimeoutError('benign publisher still draining')
+
+        class ExpiringPublisher(_CleanupProcess):
+            def stop(self, deadline, cooperative=True):
+                clock.now = deadline
+                return super().stop(deadline, cooperative=cooperative)
+
+        search, concrete = ExpiringPublisher(failure), _CleanupProcess()
+        coordinator.processes.update(search=search, concrete=concrete)
+        with pytest.raises(TimeoutError) as caught:
+            coordinator._finish({'status': 'partial', 'candidate': None,
+                'reason': 'benign-deadline', 'reconciled': False})
+        assert caught.value is failure and not coordinator.journal.completed
+        with pytest.raises(TimeoutError) as caught:
+            coordinator._stop_all()
+        assert caught.value is failure and concrete.stopped
+        assert search.calls == [(1., True), (1., False)]
+        assert concrete.calls == [(1., False)]
+        assert coordinator.cleanup_gaps == {'search': str(failure)}
+
+
+def test_status_failure_still_forces_stop_and_keeps_first_error(tmp_path):
+    status_error = RuntimeError('benign guardian status unavailable')
+    stop_error = OSError('benign stop channel unavailable')
+
+    class FailedStatus(_CleanupProcess):
+        def poll(self):
+            raise status_error
+
+    concrete, resident = FailedStatus(stop_error), _CleanupProcess()
+    coordinator = _cleanup_subject(tmp_path, {'concrete': concrete, 'resident': resident})
+    with pytest.raises(RuntimeError) as caught:
+        coordinator.run()
+    assert caught.value is status_error and resident.stopped
+    assert len(concrete.calls) == 1 and concrete.calls[0][1] is False
+    assert any(str(stop_error) in note for note in status_error.__notes__)
+    result = json.loads((coordinator.output / 'result.json').read_text())
+    assert result['status'] == 'no_candidate'
+    assert result['cleanup_gaps'] == {'concrete': str(status_error)}
+
+
+def test_resume_recovers_other_owners_before_stale_publisher_cleanup_fails(world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        failure = TimeoutError('benign old publisher still draining')
+        search = _CleanupProcess(failure)
+        concrete, native_resident = _CleanupProcess(), _CleanupProcess()
+        owners = {'search': search, 'concrete': concrete, 'resident': native_resident}
+        coordinator.journal.set('processes', {name: {'name': name} for name in owners})
+        monkeypatch.setattr(OwnedProcess, 'completed_status', lambda record: None)
+        monkeypatch.setattr(OwnedProcess, 'attach', lambda record: owners[record['name']])
+        with pytest.raises(TimeoutError) as caught:
+            coordinator._restore_processes()
+        assert caught.value is failure and coordinator.processes == owners
+        clock.now = 1.
+        with pytest.raises(TimeoutError) as caught:
+            coordinator._stop_all()
+        assert caught.value is failure and concrete.stopped and native_resident.stopped
+        assert concrete.calls == native_resident.calls == [(2., True)]
+        assert coordinator.cleanup_gaps == {'search': str(failure)}

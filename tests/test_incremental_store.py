@@ -134,6 +134,25 @@ def test_claiming_is_bounded_representative_then_priority_then_order(pool, tmp_p
         pool.claim_pending(-1)
 
 
+def test_fair_queue_is_label_indexed_and_preserves_representative_priority(pool, tmp_path):
+    entries = [system_entry(pool, tmp_path, f'target-{i}', order=i,
+                            representative=i == 0) for i in range(6)]
+    for entry in entries:
+        entry['original']['classification'] = 'target_crash'
+    normal = system_entry(pool, tmp_path, 'normal', order=20)
+    normal['original']['classification'] = 'normal'
+    pool.admit_cases([*entries, normal])
+    claimed = pool.claim_pending(4, priority_ids=('system:target-5',), next_label='normal')
+    assert [entry.case_id for entry in claimed] == [
+        'system:target-0', 'system:target-5', 'system:normal', 'system:target-1']
+    plan = pool._connection.execute("EXPLAIN QUERY PLAN SELECT case_id FROM cases "
+        "WHERE domain='SYSTEM' AND state='pending' "
+        "AND json_extract(original_json,'$.classification')=? ORDER BY position,case_id LIMIT 1",
+        ('normal',)).fetchall()
+    assert any('case_pending_label' in row[3] for row in plan)
+    assert all('TEMP B-TREE' not in row[3] for row in plan)
+
+
 def test_returned_json_and_immutable_case_labels_are_detached(pool, tmp_path):
     entry = system_entry(pool, tmp_path, 'one', representative=True)
     original = json.loads(json.dumps(entry['original']))

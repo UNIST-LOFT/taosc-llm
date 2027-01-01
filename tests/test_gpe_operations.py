@@ -61,6 +61,39 @@ def test_frozen_procedures_are_deduplicated_bounded_and_scope_checked(tmp_path):
     assert call(tools, 'get_gpe_analysis', procedure_id=identity, view='decompilation')['error']['code'] == 'stale_context'
 
 
+def test_gpe_function_facets_and_exact_instruction_windows(tmp_path):
+    dataset = make_dataset(tmp_path / 'dataset')
+    session = Session()
+    session.generation = Generation(session.generation.generation_id, session.generation.artifact,
+        session.generation.plan, 4097, manifest={
+            'run': {'identity': {'original_sha256': dataset.manifest['artifacts']['fixture.orig']['sha256']}},
+            'site': {'address': 4096}})
+    context = FrozenContext(dataset.root, session.generation, dataset.manifest['analysis'])
+    procedure = context.procedures['procedure:0x1000']
+    procedure['views']['function'] = {'reason': None, 'complete': True, 'limitations': [],
+        'value': {'callers': [{'name': 'parent'}], 'callees': [{'name': 'cleanup'}],
+                  'referenced_strings': [{'text': 'invalid value'}],
+                  'basic_blocks': [{'start': '0x1000', 'end': '0x1010', 'successors': ['0x1010']},
+                                   {'start': '0x1010', 'end': '0x1020', 'successors': []}]}}
+    session._static_context = context
+    tools = ToolSession(session)
+    for facet, field, value in (('callers', 'name', 'parent'), ('callees', 'name', 'cleanup'),
+                                ('strings', 'text', 'invalid value')):
+        result = call(tools, 'get_gpe_analysis', procedure_id='procedure:0x1000', view='function', facet=facet)
+        assert result['ok'] and result['records'][0][field] == value
+        assert tools.validate_final(final(tools, None, [result['evidence_id']])) is None
+    cfg = call(tools, 'get_gpe_analysis', procedure_id='procedure:0x1000', view='function', facet='cfg', address='0x1002')
+    assert cfg['records'][0] == {'relation': 'block', 'start': '0x1000', 'end': '0x1010'}
+    window = call(tools, 'get_gpe_analysis', procedure_id='procedure:0x1000', view='instructions',
+                  window={'address': '0x1005', 'before': 2, 'after': 3})
+    assert [row['address'] for row in window['instructions']] == [hex(i) for i in range(4099, 4105)]
+    for extra in ({'window': {'address': '0x1005', 'before': 101}}, {'facet': 'cfg'},
+                  {'window': {'address': '/private/path'}}, {'address': '0x1000'}):
+        response = call(tools, 'get_gpe_analysis', procedure_id='procedure:0x1000', view='instructions', **extra)
+        assert response['error']['code'] == 'invalid_arguments'
+    assert session.calls == [] and session.reads == []
+
+
 def test_static_missing_and_oversized_views_do_not_invent_evidence(tmp_path):
     tools = ToolSession(Session())
     assert tools.projection['analysis']['availability'] == 'unavailable'
@@ -313,6 +346,57 @@ def test_cancelled_static_context_retries_without_partial_publication(
     assert len(calls) == 2
 
 
+def test_static_site_cache_reuses_patch_without_rebinding_destination(tmp_path, monkeypatch):
+    from dataclasses import replace
+    import shutil
+    from taosc_llm import gpe_context
+    datasets = {address: make_dataset(tmp_path / str(address), destination=address) for address in (4097, 4098)}
+    source = datasets[4097]
+    calls = []
+
+    def freeze(root, original, addresses, **kwargs):
+        calls.append((dict(addresses), kwargs['rea']))
+        dataset = datasets[addresses.get('destination', 4097)]
+        records = [record for record in dataset.manifest['analysis'] if record['function_id'] in addresses]
+        for record in records:
+            shutil.copyfile(dataset.root / record['path'], root / record['path'])
+        return records
+
+    monkeypatch.setattr(gpe_context, 'prepare_analysis', freeze)
+    def operation(destination):
+        session = Session()
+        session.output = tmp_path / ('action-' + str(destination))
+        session.static_source = source.root / 'workdir'
+        session._rea = '/host/rea'
+        session._static_cache_dir = tmp_path / 'shared-static'
+        session.generation = replace(session.generation, destination=destination, manifest={
+            'run': {'identity': {'binary': 'fixture',
+                'original_sha256': source.manifest['artifacts']['fixture.orig']['sha256']}},
+            'site': {'address': 4096}})
+        return gpe_context.prepare(session, deadline=time.monotonic() + 3)
+
+    first = operation(4097)
+    gpe_context._STATIC_VIEWS.clear()  # independent worker has no process-local index
+    second = operation(4098)
+    gpe_context._STATIC_VIEWS.clear()
+    terminated = operation(0)
+    assert calls == [({'patch': 4096, 'destination': 4097}, '/host/rea'),
+                     ({'destination': 4098}, '/host/rea')]
+    assert first.inventory()['sites']['destination']['address'] == '0x1001'
+    assert second.inventory()['sites']['destination']['address'] == '0x1002'
+    assert terminated.inventory()['sites']['destination']['procedure_id'] is None
+    assert 'termination sentinel' in terminated.inventory()['sites']['destination']['note']
+    assert first.view('procedure:0x1000', 'instructions', site='patch')['instructions'] == second.view(
+        'procedure:0x1000', 'instructions', site='patch')['instructions']
+    assert json.loads((second.root / 'context.json').read_bytes())['binding']['action'] == 4098
+    receipt = next((tmp_path / 'shared-static').glob('*/patch-0x1000/records.json'))
+    record = json.loads(receipt.read_bytes())['records'][0]
+    (receipt.parent / record['path']).write_text('changed immutable evidence')
+    gpe_context._STATIC_VIEWS.clear()
+    assert operation(4097) is None
+    assert len(calls) == 2  # corruption is a gap, never reanalysis or silently repaired evidence
+
+
 def test_completed_static_context_reopens_without_reanalysis(static_preparation):
     from taosc_llm import gpe_context
 
@@ -472,7 +556,7 @@ def test_fixed_and_no_llm_never_load_provider_or_wait_for_slot(worlds, monkeypat
     session.advance(world.pool.seal().epoch_id)
     offer(monkeypatch)
     no_llm = session.search(mode='no-llm', max_atoms=2, beam_width=1, max_evaluations=2, llm_slots=1)
-    assert no_llm['search_policy']['algorithm'] == 'gpe-beam-atoms-v1'
+    assert no_llm['reason'] == 'cumulative evaluation limit reached'
     assert no_llm['search_policy']['staged_control_algorithm'] == 'stratified-v2'
     assert no_llm['search_policy']['provider'] == {}
 

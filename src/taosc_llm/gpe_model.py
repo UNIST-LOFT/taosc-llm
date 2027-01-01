@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import operator
+import re
 import secrets
 import time
 from dataclasses import asdict
@@ -103,19 +104,28 @@ def tool_definitions():
     choice = lambda values: {'type': 'string', 'enum': list(values)}
     specs = (
         ('get_gpe_context', 'Frozen plan, grammar, counts and incumbent; no paths or execution.', {}, ()),
-        ('get_gpe_analysis', 'Read only host-frozen procedure instructions, references or decompilation. '
-         'No analysis launch or arbitrary path. Use the issued cursor with the same procedure/view/site.',
-         {'procedure_id': identifier, 'view': choice(('instructions', 'references', 'decompilation')),
-          'site': choice(('patch', 'destination')), 'cursor': cursor}, ('procedure_id', 'view')),
+        ('get_gpe_analysis', 'Read only host-frozen function facet inventory, CFG, callers, callees, strings, '
+         'references, instructions or decompilation. Only view=function accepts facet/address; '
+         'only instructions accepts window (at most 100 decoded instructions each side). '
+         'References requires site. No analysis launch or arbitrary path. Continue with unchanged selectors.',
+         {'procedure_id': identifier, 'view': choice(('instructions', 'references', 'decompilation', 'function')),
+          'site': choice(('patch', 'destination')), 'cursor': cursor,
+          'facet': choice(('cfg', 'callers', 'callees', 'strings', 'references', 'native_api', 'value_flow')),
+          'address': {'type': 'string', 'minLength': 1, 'maxLength': 20},
+          'window': obj({'address': {'type': 'string', 'minLength': 1, 'maxLength': 20},
+                         'before': integer(100), 'after': integer(100)}, ('address',))}, ('procedure_id', 'view')),
         ('list_gpe_cases', 'List at most 64 epoch cases. Continue with the issued cursor and unchanged filters.',
          {'domain': choice(('system', 'function')), 'scope': choice(('target', 'normal', 'other-crash')),
           'cursor': cursor}, ()),
         ('get_gpe_case', 'Authenticated neutral evidence only: at most three hits. Use an issued state_id for '
          'at most 256 stack bytes (only with a nonzero frozen raw extent) or 16 exact indexed projection '
          'slots, including zeros. These are not post-divergence candidate states. '
-         'State detail requires the same case_id.',
+         'State detail requires the same case_id. hit_index selects an existing zero-based hit; '
+         'tail=true returns the last at-most-three hits and excludes hit_index/state_id; '
+         'continue cursors with unchanged selectors.',
          {'case_id': identifier, 'cursor': cursor, 'state_id': identifier,
-          'stack_offset': integer(1048575), 'clamp_index': integer(255)}, ('case_id',)),
+          'stack_offset': integer(1048575), 'clamp_index': integer(255),
+          'hit_index': integer(2147483647), 'tail': {'type': 'boolean'}}, ('case_id',)),
         ('evaluate_gpe', 'Compile and evaluate the complete statement offline only. No target execution or '
          'resident access. Reports distinguish predictions, unknown outcomes and confirmed traps.',
          {'statement': {'type': 'string', 'minLength': 1, 'maxLength': 4096}}, ('statement',)),
@@ -353,11 +363,48 @@ class ToolSession:
                     if len(group['examples']) < 3:
                         group['examples'].append({'case_id': row.id, 'scope': row.scope,
                                                   'outcome': row.outcome, 'branch_count': row.hits,
-                                                  'has_error_edge': fired, 'confirmed_trap': row.trapped})
+                                                  'has_error_edge': fired if fired or row.hits is not None else None,
+                                                  'confirmed_trap': row.trapped,
+                                                  'regression': row.regression})
                         issued.setdefault('evidence', set()).add(row.id)
             if row.trapped:
                 self._rejected.add(descriptor)
+        predictions = {name: {domain: {'count': 0, 'examples': []} for domain in ('system', 'function')}
+                       for name in ('target_fire', 'normal_fire', 'target_not_fired', 'normal_not_fired',
+                                    'traps', 'divergence', 'unavailable')}
+        for row in report.rows:
+            predicted_fired = getattr(row, 'predicted_fired', None)
+            predicted_trapped = getattr(row, 'predicted_trapped', None)
+            divergence = getattr(row, 'divergence_index', None)
+            reason = getattr(row, 'prediction_reason', None)
+            # Reasons are public categories, never underlying paths or exception text.
+            reason = reason if reason in {'branch-divergence', 'evidence-unavailable',
+                'prediction-unavailable', 'complete-vector-equivalent', 'pre-divergence-trap'} else (
+                    'branch-divergence' if divergence is not None else
+                    'prediction-unavailable' if predicted_fired is None else None)
+            memberships = (row.scope == 'target' and predicted_fired is True,
+                           row.scope == 'normal' and predicted_fired is True,
+                           row.scope == 'target' and predicted_fired is False,
+                           row.scope == 'normal' and predicted_fired is False,
+                           predicted_trapped is True, divergence is not None,
+                           predicted_fired is None)
+            for name, member in zip(predictions, memberships):
+                if not member:
+                    continue
+                group = predictions[name][row.domain]
+                group['count'] += 1
+                if len(group['examples']) < 3:
+                    group['examples'].append({'case_id': row.id, 'scope': row.scope,
+                        'predicted_fired': predicted_fired, 'predicted_trapped': predicted_trapped,
+                        'predicted_hits': getattr(row, 'predicted_hits', None),
+                        'divergence_index': divergence, 'prediction_reason': reason,
+                        'actual_fired': row.fired if row.fired or row.hits is not None else None,
+                        'actual_hits': row.hits,
+                        'actual_trapped': row.trapped if row.trapped or row.hits is not None else None,
+                        'actual_outcome': row.outcome, 'actual_regression': row.regression})
+                    issued.setdefault('evidence', set()).add(row.id)
         result = {'result_id': result_id, 'summary': report.summary(), 'feedback': groups,
+                  'predictions': predictions,
                   'known_trap_rejected': descriptor in self._rejected,
                   'branch_evidence': 'Activity requires actual or complete-vector-equivalent evidence. A visited pre-divergence trap rejects; post-divergence predictions establish neither repair nor traps.'}
         issued.setdefault('results', {})[result_id] = (descriptor, result)
@@ -387,17 +434,24 @@ class ToolSession:
             raise ToolError('out_of_scope', 'case was not admitted to this epoch')
         state_id = args.get('state_id')
         detail = set(args) & {'stack_offset', 'clamp_index'}
-        if ((detail and state_id is None) or len(detail) > 1
-                or (state_id is not None and 'cursor' in args)):
-            raise ToolError('invalid_arguments', 'state detail requires one issued state and at most one detail selector')
+        selection = set(args) & {'hit_index'}
+        if args.get('tail'):
+            selection.add('tail')
+        if ((detail and state_id is None) or len(detail) > 1 or len(selection) > 1
+                or (state_id is not None and ('cursor' in args or selection))):
+            raise ToolError('invalid_arguments', 'use one hit selector or one issued state with at most one detail selector')
         if state_id is not None and self._states.get(state_id, (None,))[0] != case_id:
             raise ToolError('out_of_scope', 'state does not belong to this case and context')
-        query = ('case', case_id)
+        query = ('case', case_id, args.get('hit_index'), args.get('tail'))
         offset = self._offset(query, args.get('cursor'))
         issued.setdefault('evidence', set()).add(case_id)
         if case.gap is not None:
             return {'case_id': case_id, 'available': False, 'gap': 'neutral evidence unavailable'}
         frames = self.session.frames(case_id)
+        if 'hit_index' in args and args['hit_index'] >= len(frames):
+            raise ToolError('invalid_arguments', 'hit_index must identify an existing captured hit')
+        if 'cursor' not in args:
+            offset = args.get('hit_index', max(0, len(frames) - 3) if args.get('tail') else 0)
         if state_id is not None:
             index = self._states[state_id][1]
             frame = frames[index]
@@ -446,9 +500,23 @@ class ToolSession:
                     raise ToolError('not_available', 'host-frozen static analysis unavailable')
                 if arguments['procedure_id'] not in self.static.procedures:
                     raise ToolError('out_of_scope', 'procedure was not admitted by the host')
-                query = ('analysis', arguments['procedure_id'], arguments['view'], arguments.get('site'))
+                view, facet, address = arguments['view'], arguments.get('facet'), arguments.get('address')
+                window = arguments.get('window')
+                addresses = [value for value in (address, (window or {}).get('address')) if value is not None]
+                if any(re.fullmatch(r'(?:0x[0-9a-fA-F]+|[0-9]+)', value) is None for value in addresses):
+                    raise ToolError('invalid_arguments', 'address must be an exact hexadecimal or decimal instruction address')
+                if arguments.get('site') is not None and arguments['site'] not in self.static.procedures[arguments['procedure_id']]['roles']:
+                    raise ToolError('invalid_arguments', 'site does not belong to this frozen procedure')
+                if ((window is not None and view != 'instructions')
+                        or ((facet is not None or address is not None) and view != 'function')
+                        or (address is not None and facet in (None, 'native_api'))
+                        or (view == 'references' and arguments.get('site') is None)):
+                    raise ToolError('invalid_arguments', 'selectors do not belong to this frozen analysis view')
+                query = ('analysis', arguments['procedure_id'], view, arguments.get('site'),
+                         facet, address, json.dumps(window, sort_keys=True))
                 offset = self._offset(query, arguments.get('cursor'))
-                result = self.static.view(query[1], query[2], site=query[3], offset=offset)
+                result = self.static.view(query[1], view, site=query[3], offset=offset,
+                                          facet=facet, address=address, window=window)
                 next_offset = result.pop('next_offset', None)
                 result.pop('evidence_id', None)
                 if next_offset is not None:
@@ -545,6 +613,17 @@ class ModelOperationCancelled(ValueError):
     """The host cancelled this operation, without model abstention."""
 
 
+class ModelOperationFailed(bridge.AdapterError):
+    """A provider operation failed without invalidating the search worker."""
+
+    def __init__(self, code):
+        self.code = code
+        # The adapter already owns bounded 429 retries. Other terminal failures
+        # are operational evidence, not permission for a host retry loop.
+        self.retryable = False
+        super().__init__('GPE Pi operation failed: ' + code)
+
+
 def _account(session, **increments):
     stats = getattr(session, '_provider_stats', None)
     if stats is None:
@@ -588,7 +667,7 @@ class _RetainedOperation:
 
 
 def propose(session, provider_env: Path, directory: Path, *, deadline: float,
-            cancelled=None) -> str | None:
+            cancelled=None, rea=None) -> str | None:
     """Run only host-authorized provider work under a cancellable worker lease."""
     from contextlib import ExitStack
     from .llm_slots import LlmSlots, default_slot_dir
@@ -612,7 +691,7 @@ def propose(session, provider_env: Path, directory: Path, *, deadline: float,
         if hasattr(provider, key)}
     boundary()
     from .gpe_context import prepare
-    prepare(session, deadline=deadline, check=boundary)
+    prepare(session, deadline=deadline, check=boundary, rea=rea)
     boundary()
     tools = ToolSession(session, max_tool_calls=provider.max_tool_calls)
     retained = _RetainedOperation(stopped) if getattr(session, '_session_feedback_enabled', False) else None
@@ -686,6 +765,12 @@ def propose(session, provider_env: Path, directory: Path, *, deadline: float,
             code = terminal['error_code']
             if code == 'host_evaluation_timeout' or (code == 'timeout' and time.monotonic() >= deadline):
                 raise ModelOperationDeadline('model-operation-deadline')
+            if code in {'timeout', 'provider_rate_limited', 'provider_authentication_failed',
+                        'provider_capability_rejected', 'provider_redirect_rejected',
+                        'provider_transport_error', 'provider_error', 'context_limit',
+                        'output_limit', 'resource_limit', 'empty_response', 'compaction_failed',
+                        'adapter_error', 'cancelled'}:
+                raise ModelOperationFailed(code)
             raise bridge.AdapterError('GPE Pi operation failed: ' + code)
         boundary()
         try:
@@ -797,7 +882,7 @@ def propose(session, provider_env: Path, directory: Path, *, deadline: float,
         except TimeoutError as error:
             if time.monotonic() >= deadline:
                 raise ModelOperationDeadline('model-operation-deadline') from error
-            raise
+            raise ModelOperationFailed('transport_timeout') from error
         finally:
             # Including failures/cancellation: bridge has drained and killed its
             # descendant-owning process before this lease can be released.

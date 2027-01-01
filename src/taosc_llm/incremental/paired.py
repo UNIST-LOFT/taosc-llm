@@ -77,7 +77,7 @@ def run_paired(
     destination: int | None = None,
     observation_plan: Path | None = None,
     planner_timeout: float | None = None,
-    child_timeout: int = 60,
+    child_timeout: int | None = None,
     attempts: int = 0,
     entrypoint: int | None = None,
     progress_file: Path | None = None,
@@ -86,6 +86,7 @@ def run_paired(
     overwrite: bool = False,
     execution_policy=None, preparation=None, remaining_timeout=None,
     allow_k0_fallback=False, max_destinations=16, session_feedback=False, fixed_only=False,
+    rea=None, extend_budget=False,
 ) -> dict:
     """Execute matched no-LLM and LLM arms on one sealed final epoch and resident."""
     if not math.isfinite(llm_timeout) or llm_timeout <= 0:
@@ -116,6 +117,7 @@ def run_paired(
         'shortlist_size': shortlist_size,
         **({'session_feedback': True} if session_feedback else {}),
         **({'fixed_only': True} if fixed_only else {}),
+        **({'rea': str(rea)} if rea is not None else {}),
     }
     paired_state: dict = {}
     feedback_resources = ExitStack()
@@ -177,6 +179,10 @@ def run_paired(
             entries[key] = entry
             save_state()
         if entry['result'] is not None:
+            candidate = entry['result'].get('candidate')
+            coord.paired_candidate_eligible = (entry['result'].get('reconciled') is True
+                and candidate is not None and not candidate.get('report', {}).get('rejected', True))
+            coord.paired_stopped_guards = (entry['result'].get('search_policy') or {}).get('stopped_guards', ())
             if entry['result'].get('candidate') is None:
                 withdraw_arm(Path(entry['output']))
             return Coordinator._destination_succeeded(entry['result'])
@@ -210,13 +216,17 @@ def run_paired(
                         raise TimeoutError('paired-search-deadline')
                     _emit(progress, 'LLM' if llm_mode == 'llm' else 'NO_LLM', epoch_id=final_epoch)
                     session = resources.enter_context(Session(coord.pool, epoch_id=final_epoch,
-                        output=arm_dir / 'search', cache_dir=arm_dir / 'cache', shortlist_size=shortlist_size))
+                        output=arm_dir / 'search', cache_dir=arm_dir / 'cache', shortlist_size=shortlist_size,
+                        workers=workers))
                     spent = session.archive.state('spent_seconds', 0.0)
                     session.configure({'kind': 'search', 'deadline': time.monotonic() + remaining,
                                        'max_evaluations': allowance, 'llm_slots': llm_slots,
                                        'llm_slot_dir': None if slot_dir is None else str(slot_dir),
                                        'static_source': str(coord.preparation.source),
-                                       'execution_policy': coord.execution_policy}, lambda *args: None, lambda: False)
+                                       'static_cache_dir': str(coord.static_cache_dir),
+                                       'execution_policy': coord.execution_policy,
+                                       'rea': None if rea is None else str(rea), 'workers': workers},
+                                      lambda *args: None, lambda: False)
                     search_res = session.search(
                         mode=llm_mode, weakness=weakness, statement=llm_statement,
                         max_evaluations=allowance, timeout=spent + remaining,
@@ -272,6 +282,9 @@ def run_paired(
                 llm_record['error_type'] = error_type
             arm_dir.mkdir(parents=True, exist_ok=True)
             entry['result'] = llm_record
+            coord.paired_candidate_eligible = (reconciled and cand is not None
+                and not cand.get('report', {}).get('rejected', True))
+            coord.paired_stopped_guards = (llm_record.get('search_policy') or {}).get('stopped_guards', ())
             entry['llm_slot_wait_seconds'] = llm_record['provider_accounting'].get('queue_wait_seconds', 0.0)
             _atomic(arm_dir / 'result.json', _json(llm_record))
             save_state()
@@ -323,7 +336,17 @@ def run_paired(
             }
             paired_state['schedule'] = schedule
         elif schedule['requested_limits'] != requested_limits:
-            raise ValueError('paired budget configuration changed on resume; use overwrite for a new run')
+            previous = schedule['requested_limits']
+            if (not extend_budget or limits.end <= previous['end']
+                    or limits.max_evaluations < previous['max_evaluations']):
+                raise ValueError('paired budget configuration changed on resume; use --extend-budget for an explicit increase')
+            usable = max(0., limits.end - limits.cleanup)
+            reserve = min(llm_timeout + (min(300., .1 * usable) if llm_slots else 0.), usable / 2)
+            factor = (usable - reserve) / usable
+            schedule.update(requested_limits=requested_limits,
+                first_arm_limits=asdict(replace(limits, collect=limits.collect * factor, search=limits.search * factor)),
+                post_reconcile_reserve=reserve, first_arm_factor=factor,
+                first_arm_work_until=usable - reserve, second_arm_work_until=usable)
         first_arm_limits = Limits(**schedule['first_arm_limits'])
         save_state()
         no_llm_search = {
@@ -365,7 +388,7 @@ def run_paired(
             paired_schedule={**schedule, 'llm_timeout': llm_timeout, 'llm_slots': llm_slots},
             execution_policy=execution_policy, preparation=preparation,
             remaining_timeout=remaining_timeout, allow_k0_fallback=allow_k0_fallback,
-            max_destinations=max_destinations,
+            max_destinations=max_destinations, extend_budget=extend_budget,
         )
         no_llm_result = coord.run()
         for entry in paired_state.get('arms', {}).values():
@@ -556,13 +579,15 @@ def add_paired_arguments(commands) -> None:
     parser.add_argument('--destination', type=lambda value: int(value, 16))
     parser.add_argument('--observation-plan', type=Path)
     parser.add_argument('--planner-timeout', type=float)
-    parser.add_argument('--child-timeout', type=int, default=60)
+    parser.add_argument('--child-timeout', type=int)
     parser.add_argument('--attempts', type=int, default=0)
     parser.add_argument('--entrypoint', type=lambda value: int(value, 16))
     parser.add_argument('--progress-file', type=Path)
     parser.add_argument('--llm-slots', type=int)
     parser.add_argument('--llm-slot-dir', type=Path)
     parser.add_argument('--overwrite', action='store_true')
+    parser.add_argument('--extend-budget', action='store_true')
+    parser.add_argument('--rea', type=Path)
 
 
 def run_paired_arguments(args) -> dict:
@@ -617,4 +642,5 @@ def run_paired_arguments(args) -> dict:
         preparation=args.preparation, remaining_timeout=args.remaining_timeout,
         allow_k0_fallback=args.allow_k0_fallback, max_destinations=args.max_destinations,
         session_feedback=args.session_feedback, fixed_only=args.fixed_only,
+        rea=None if args.rea is None else args.rea.resolve(), extend_budget=args.extend_budget,
     )

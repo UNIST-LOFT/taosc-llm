@@ -247,6 +247,9 @@ class EvidencePool:
                 self._initialize(identity)
             elif previous != identity:
                 raise ValueError('incompatible evidence pool generation/context/semantics')
+            if not readonly:
+                connection.execute('CREATE INDEX IF NOT EXISTS case_pending_label ON cases('
+                    "domain,state,json_extract(original_json,'$.classification'),position,case_id)")
             # One metadata aggregate on open; ordinary updates maintain deltas.
             for domain, state, label, representative, number in connection.execute('''
                     SELECT domain,state,json_extract(original_json,'$.classification'),representative,COUNT(*)
@@ -578,10 +581,13 @@ class EvidencePool:
         for row in self._connection.execute(query, arguments):
             yield self._entry(row)
 
-    def claim_pending(self, limit: int, *, priority_ids: tuple[str, ...] = ()) -> tuple[CaseEntry, ...]:
+    def claim_pending(self, limit: int, *, priority_ids: tuple[str, ...] = (),
+                      next_label: str | None = None) -> tuple[CaseEntry, ...]:
         self.assert_valid()
         if type(limit) is not int or limit < 0:
             raise ValueError('claim limit must be a nonnegative integer')
+        if next_label not in (None, 'normal', 'target_crash'):
+            raise ValueError('unknown pending label priority')
         with self._transaction():
             selected = []
             # Each query is indexed and bounded; no whole pending inventory is sorted in Python.
@@ -598,16 +604,29 @@ class EvidencePool:
                         "SELECT 1 FROM cases WHERE case_id=? AND domain='SYSTEM' AND state='pending'",
                         (case_id,)).fetchone():
                     selected.append(case_id)
+            self._connection.executemany("UPDATE cases SET state='started' WHERE case_id=?",
+                                         ((case_id,) for case_id in selected))
+            while next_label is not None and len(selected) < limit:
+                other = 'target_crash' if next_label == 'normal' else 'normal'
+                found = None
+                for label in (next_label, other):
+                    found = self._connection.execute(
+                        "SELECT case_id FROM cases WHERE domain='SYSTEM' AND state='pending' "
+                        "AND json_extract(original_json,'$.classification')=? "
+                        'ORDER BY position,case_id LIMIT 1', (label,)).fetchone()
+                    if found is not None:
+                        next_label = 'target_crash' if label == 'normal' else 'normal'
+                        break
+                if found is None:
+                    break
+                selected.append(found[0])
+                self._connection.execute("UPDATE cases SET state='started' WHERE case_id=?", (found[0],))
             if len(selected) < limit:
-                # Selected rows are already claimed, so the final LIMIT needs no dynamic NOT IN.
-                self._connection.executemany("UPDATE cases SET state='started' WHERE case_id=?",
-                                             ((case_id,) for case_id in selected))
                 remaining = self._connection.execute(
                     "SELECT case_id FROM cases WHERE domain='SYSTEM' AND state='pending' "
                     'ORDER BY position,case_id LIMIT ?', (limit - len(selected),)).fetchall()
                 selected.extend(row[0] for row in remaining)
-            self._connection.executemany("UPDATE cases SET state='started' WHERE case_id=?",
-                                         ((case_id,) for case_id in selected))
+                self._connection.executemany("UPDATE cases SET state='started' WHERE case_id=?", remaining)
             result = tuple(self.case(case_id) for case_id in selected)
         return result
 

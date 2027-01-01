@@ -54,6 +54,7 @@ GPE_FIELDS = (
     "gpe_case_rows", "gpe_case_details", "gpe_case_details_available", "gpe_exclusions", "evidence_rows", "saved_file", "attempt_metadata",
     "identity_status", "recorded_verdict", "metadata_conflicts", "verification_id", "corpus_identity",
     "held_out_identity", "held_out_inputs", "synthesis_execution_policy", "deadline_monotonic",
+    "verification_contract", "required_domains", "disabled_domains",
 )
 COLUMNS = ROW_FIELDS + METRIC_FIELDS + GPE_FIELDS
 _COMPACT_COLUMNS = (
@@ -148,8 +149,7 @@ def discover_runs(exp_file: str | Path, *, workdir: str = "workdir",
                 attempt_root = base / 'attempts'
                 if attempt_root.is_dir():
                     attempts.extend(child for child in attempt_root.iterdir()
-                                    if child.is_dir() and not child.is_symlink()
-                                    and (child / 'attempt.json').is_file())
+                                    if child.is_dir() and (child / 'attempt.json').is_file())
             if (directory / 'attempt.json').is_file():
                 attempts.append(directory)
             if attempts:
@@ -235,9 +235,8 @@ def _payload_path(root: Path, reference: dict, dependencies: list[Path] | None =
     if not match or match[1] != digest:
         raise ValueError("invalid journal payload path or checksum")
     path = _consult(root / name, dependencies)
-    if (root.is_symlink() or (root / "payloads").is_symlink() or path.is_symlink()
-            or not stat.S_ISREG(path.stat().st_mode)):
-        raise ValueError(f"unsafe journal payload: {path}")
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"journal payload is not a regular file: {path}")
     return path
 
 
@@ -264,15 +263,11 @@ def _result_reference(root: Path, result_path: Path) -> dict:
 def _journal_result(root: Path, dependencies: list[Path] | None = None, *, relocate=None) -> tuple[dict, Path]:
     """Find the last saved result event without opening a live Journal."""
     segments = _consult(root / "segments", dependencies)
-    if segments.is_symlink():
-        raise ValueError("unsafe journal segments directory")
     paths = sorted((p for p in segments.iterdir()
                     if re.fullmatch(r"[0-9]{8}\.jsonl", p.name)), reverse=True)
     for path in paths:
         _consult(path, dependencies)
         selected = None
-        if path.is_symlink():
-            raise ValueError(f"unsafe journal segment: {path}")
         with path.open("rb") as stream:
             for line in stream:
                 if not line.endswith(b"\n"):
@@ -477,12 +472,9 @@ def _selected_reference(root: Path, reference: dict,
     relative = Path(reference["path"])
     if relative.is_absolute() or not relative.parts or any(part in (".", "..") for part in relative.parts):
         raise ValueError("unsafe selected artifact path")
-    _consult(root / relative, dependencies)
-    path = root
-    for part in relative.parts:
-        path = path / part
-        if path.is_symlink():
-            raise ValueError("selected artifact path must not contain symlinks")
+    # Local archives may preserve files through symlinks. The saved digest,
+    # not the spelling or storage layout of the path, authenticates the bytes.
+    path = _consult(root / relative, dependencies)
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):

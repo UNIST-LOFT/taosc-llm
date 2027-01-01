@@ -88,6 +88,7 @@ def host_pair(monkeypatch, tmp_path):
                     generation=SimpleNamespace(generation_id=gen_id), gaps={},
                     _refresh_preparation_gaps=lambda: None,
                     preparation=SimpleNamespace(source=tmp_path / 'source'),
+                    static_cache_dir=self.output / 'static-analysis-cache',
                     execution_policy=self.options.get('execution_policy'),
                     pinned_resident={'resident_id': f'resident-{index}', 'execution_sha256': f'exec-{index}'},
                     resident_client=None, search=action.get('search', {}),

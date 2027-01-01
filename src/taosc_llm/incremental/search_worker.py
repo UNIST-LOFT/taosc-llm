@@ -31,7 +31,11 @@ class CoordinatedSession(Session):
         self.evaluator.configure_policy(request.get('execution_policy'))
         self.evaluator.check_admission = self.boundary
         self.evaluator.replay_deadline = request['deadline']
+        self.evaluator.execution_deadline = lambda: self.request['deadline']
         self.evaluator.retain_assessment = True
+        self._rea = request.get('rea', getattr(self, '_rea', None))
+        if request.get('static_cache_dir') is not None:
+            self._static_cache_dir = Path(request['static_cache_dir'])
         self._model_cancelled = stopped
         self._llm_slots = request.get('llm_slots')
         slot_dir = request.get('llm_slot_dir')
@@ -264,7 +268,11 @@ def main(argv=None):
             if session is None:
                 session = stack.enter_context(CoordinatedSession(pool, epoch_id=request['epoch_id'],
                     output=Path(binding['output']), cache_dir=Path(binding['cache']),
-                    shortlist_size=binding['shortlist_size'], execution_policy=binding.get('execution_policy')))
+                    shortlist_size=binding['shortlist_size'], execution_policy=binding.get('execution_policy'),
+                    workers=binding.get('workers', request.get('workers', 4))))
+                session._rea = binding.get('rea', request.get('rea'))
+                if binding.get('static_cache_dir') is not None:
+                    session._static_cache_dir = Path(binding['static_cache_dir'])
                 if binding.get('static_source') is not None:
                     session.static_source = Path(binding['static_source'])
 
@@ -316,7 +324,10 @@ def main(argv=None):
                 if request['kind'] == 'feedback':
                     _atomic(root / 'feedback.json', _json({'id': handled, **result}))
                 if request['kind'] == 'search':
-                    result = {key: result[key] for key in ('status', 'epoch_id', 'reason', 'verified')}
+                    result = {key: result[key] for key in (
+                        'status', 'epoch_id', 'reason', 'verified', 'operation_status',
+                        'operation_settled', 'operation_error_code', 'retryable',
+                        'search_policy') if key in result}
                 _atomic(root / 'response.json', _json({'id': handled, 'result': result,
                     'elapsed_seconds': max(0.0, time.monotonic() - operation_started), 'verified': False}))
 

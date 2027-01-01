@@ -8,7 +8,7 @@ from an earlier epoch are never permanently excluded.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import groupby, zip_longest
+from itertools import groupby, tee
 from time import monotonic
 from typing import Callable, Iterable, Iterator
 
@@ -118,7 +118,7 @@ def _observation_widths(plan: Plan, observation_slots) -> tuple[int, ...]:
 
 
 def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
-    """Bounded internal inventory; labels describe hypotheses, not runtime facts."""
+    """Lazy inventory under the caller's atom cap; labels are hypotheses, not facts."""
     if observation_slots is None:
         return
     bounds = [slot for slot in observation_slots if slot['kind'] == 'heap_meta'
@@ -132,7 +132,7 @@ def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
     bounds.sort(key=lambda slot: (*bound_priority(slot), slot['id']))
 
     def scalar_count(slot):
-        if (slot['signed'] or slot['kind'] not in ('reg', 'global', 'deref_chain')
+        if (slot['kind'] not in ('reg', 'global', 'deref_chain')
                 or slot.get('semantic_kind') not in (None, 'scalar', 'size_or_index')):
             return False
         # A value also used as the pointer of an admitted bound is not a count.
@@ -166,8 +166,9 @@ def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
         # each bound tier, diagonals advance both counts and bounds instead of
         # exhausting the entire scaled budget on the first bound.
         for preferred in (True, False):
-            ordered_counts = distinct_paths_first(
-                count for direct, count in counts if direct == preferred)
+            ordered_counts = distinct_paths_first(sorted(
+                (count for direct, count in counts if direct == preferred),
+                key=lambda count: count['signed']))
             if not ordered_counts:
                 continue
             for _, tier in groupby(bounds, key=bound_priority):
@@ -181,6 +182,12 @@ def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
     seen = set()
     for count, bound in pairs():
         source, capacity = f"obs[{count['id']}]", f"obs[{bound['id']}]"
+        # Conversion preserves a count only after its declared signed value is
+        # known nonnegative. Invalid observations short-circuit before reads.
+        count_guard = f"valid({source})"
+        if count['signed']:
+            count_guard += f" && {source} >= 0"
+        quantity = f"u64({source})" if count['signed'] else source
         hypothesis = ('remaining-capacity' if bound['meta_op'] == 'obj_remaining'
                       else 'total-size-weaker')
         root = bound.get('root', {})
@@ -192,13 +199,13 @@ def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
                 continue
             for scale in (1, 2, 4, 8):
                 if projected:
-                    fits = f"none(c, fits(c, {pointer}, {source}))" if scale == 1 else (
-                        f"(mul_overflow({scale}, {source}) || "
-                        f"none(c, fits(c, {pointer}, {scale} * {source})))")
-                    expression = f"valid({source}) && {source} != 0 && {fits}"
+                    fits = f"none(c, fits(c, {pointer}, {quantity}))" if scale == 1 else (
+                        f"(mul_overflow({scale}, {quantity}) || "
+                        f"none(c, fits(c, {pointer}, {scale} * {quantity})))")
+                    expression = f"{count_guard} && {quantity} != 0 && {fits}"
                 else:
                     limit = capacity if scale == 1 else f"{capacity} / {scale}"
-                    expression = f"valid({source}) && valid({capacity}) && {source} > {limit}"
+                    expression = f"{count_guard} && valid({capacity}) && {quantity} > {limit}"
                 descriptor = compile_patch(_statement(expression), plan)
                 if descriptor in seen:
                     continue
@@ -206,8 +213,6 @@ def _scaled_atoms(plan: Plan, observation_slots) -> Iterator[_ScaledAtom]:
                 yield _ScaledAtom(expression, descriptor,
                                   'projected-range' if projected else hypothesis,
                                   count['id'], bound['id'], scale)
-                if len(seen) == 32:
-                    return
 
 
 def _scalars(plan: Plan, observation_widths: tuple[int, ...]) -> list[_Scalar]:
@@ -230,7 +235,7 @@ def _scalars(plan: Plan, observation_widths: tuple[int, ...]) -> list[_Scalar]:
 def _values(scalar: _Scalar, frames: tuple[Frame, ...]) -> Iterator[int]:
     # Constants are observations of a declared source, never labels or hit IDs.
     source = scalar.source
-    for frame in frames[:8]:
+    for frame in frames:
         if source in _REGISTERS:
             value = frame.regs[_REGISTERS.index(source)]
         elif source.startswith("op["):
@@ -261,9 +266,11 @@ def _scalar_atoms(scalar: _Scalar, frames: tuple[Frame, ...]) -> Iterator[str]:
     # layout address. The scalar itself remains eligible for relations.
     observed = tuple(dict.fromkeys(value for value in _values(scalar, frames)
                                    if not _address_literal(value & _MASK)))
-    boundary = next((value for value in observed if value != 0), None)
+    boundary = max((value for value in observed if value != 0), key=abs, default=None)
     if boundary is not None:
         yield f"{source} == {boundary}"
+        yield f"{source} > {boundary}"
+        yield f"{source} < {boundary}"
     if scalar.status:
         yield f"invalid({source})"
         yield f"valid({source})"
@@ -301,22 +308,27 @@ def _provider_atoms(plan: Plan) -> Iterator[str]:
 
 
 def _relations(scalars: list[_Scalar]) -> Iterator[str]:
-    # Compare declared sizes/results with ABI arguments even when many obs slots
-    # separate them in source order. Cast explicitly, never infer signedness.
     declared = [scalar for scalar in scalars
                 if scalar.status or scalar.source.startswith("stack(")]
-    for operator in (">", "<", "==", "!="):
-        for register in ("rdx", "rcx", "rax", "rdi", "rsi"):
-            for scalar in declared:
+
+    def abi():
+        for scalar in declared:
+            for register in ("rdx", "rcx", "rax", "rdi", "rsi"):
                 left = f"i64({register})" if scalar.signed else register
-                yield f"{left} {operator} {scalar.source}"
-    # Distance-first visits both early and late sources, not one quadratic row.
-    for distance in range(1, len(scalars)):
-        for operator in (">", "<", "==", "!=", ">=", "<="):
+                for operator in (">", "<", "==", "!="):
+                    yield _guard(f"{left} {operator} {scalar.source}", scalar)
+
+    def pairs():
+        # Distance-first reaches late sources without exhausting one row; each
+        # pair gets inequality/equality turns instead of one operator monopoly.
+        for distance in range(1, len(scalars)):
             for i in range(len(scalars) - distance):
                 left, right = scalars[i], scalars[i + distance]
                 if left.signed == right.signed:
-                    yield f"{left.source} {operator} {right.source}"
+                    for operator in (">", "<", "==", "!=", ">=", "<="):
+                        yield _guard(f"{left.source} {operator} {right.source}", left, right)
+
+    yield from _round_robin((abi(), pairs()))
 
 
 def _projection_atoms(plan: Plan) -> Iterator[str]:
@@ -335,30 +347,96 @@ def _projection_atoms(plan: Plan) -> Iterator[str]:
                    "rdx <= c.end - c.begin)")
 
 
+def _round_robin(streams):
+    active = [iter(stream) for stream in streams]
+    while active:
+        remaining = []
+        for stream in active:
+            value = next(stream, None)
+            if value is not None:
+                yield value
+                remaining.append(stream)
+        active = remaining
+
+
+def _guard(expression, *scalars):
+    sources = dict.fromkeys(scalar.source for scalar in scalars if scalar.status)
+    return ' && '.join([*(f'valid({source})' for source in sources), expression])
+
+
+def _arithmetic_atoms(scalars):
+    def unary(scalar):
+        source = scalar.source
+        for constant in (1, 2, 4, 8):
+            for operator in ('+', '-', '%', '&', '|', '^', '<<', '>>'):
+                yield _guard(f'({source} {operator} {constant}) == 0', scalar)
+            for name in ('add_overflow', 'sub_overflow', 'mul_overflow'):
+                yield _guard(f'{name}({source}, {constant})', scalar)
+
+    def pairs():
+        for distance in range(1, len(scalars)):
+            for index in range(len(scalars) - distance):
+                left, right = scalars[index], scalars[index + distance]
+                if left.signed != right.signed:
+                    continue
+                for operator in ('+', '-', '%', '&', '|', '^'):
+                    expression = f'({left.source} {operator} {right.source}) == 0'
+                    if operator == '%':
+                        # Signed MIN % -1 is also a trapping operation.
+                        divisor = f'{right.source} != 0'
+                        if left.signed:
+                            divisor += f' && {right.source} != -1'
+                        expression = f'{divisor} && {expression}'
+                    yield _guard(expression, left, right)
+                for name in ('add_overflow', 'sub_overflow', 'mul_overflow'):
+                    yield _guard(f'{name}({left.source}, {right.source})', left, right)
+    yield from _round_robin(((atom for scalar in scalars for atom in unary(scalar)), pairs()))
+
+
 def _atoms(plan: Plan, frames: tuple[Frame, ...], scalars: list[_Scalar]) -> Iterator[str]:
-    streams = [_scalar_atoms(scalar, frames) for scalar in scalars]
-    # Provider facts and relations get early turns without consuming every slot.
-    rounds = zip_longest(*streams)
-    providers = iter(_provider_atoms(plan))
-    relations = iter(_relations(scalars))
-    projection = iter(_projection_atoms(plan))
-    for row in rounds:
-        fact = next(providers, None)
-        if fact is not None:
-            yield fact
-        for expression in row:
-            if expression is not None:
-                yield expression
-        for _ in range(max(4, len(scalars) // 2)):
-            relation = next(relations, None)
-            if relation is not None:
-                yield relation
-        projected = next(projection, None)
-        if projected is not None:
-            yield projected
-    yield from providers
-    yield from relations
-    yield from projection
+    inventories = [(scalar, tee(_scalar_atoms(scalar, frames), 3 if scalar.status else 2))
+                   for scalar in scalars]
+
+    def family(index, operators):
+        streams = [iter(expression for expression in forks[index]
+                        if any(f' {operator} ' in expression for operator in operators))
+                   for _, forks in inventories]
+        while streams:
+            active = []
+            for stream in streams:
+                # A source gets its observed boundary alongside its NULL test,
+                # not only after every stack/register source consumed a turn.
+                for _ in range(2):
+                    expression = next(stream, None)
+                    if expression is None:
+                        break
+                    yield expression
+                else:
+                    active.append(stream)
+            streams = active
+
+    def guarded_source(scalar, stream):
+        for expression in stream:
+            if not expression.startswith(('invalid(', 'valid(')):
+                yield _guard(expression, scalar)
+
+    def guarded():
+        return _round_robin(guarded_source(scalar, forks[2])
+                            for scalar, forks in inventories if scalar.status)
+
+    def signs():
+        for scalar in scalars:
+            source = scalar.source if scalar.signed else f'sext({scalar.source},{scalar.bits})'
+            yield f'{source} < 0'
+            yield f'{source} >= 0'
+
+    # Each family gets a turn before another full source row. Raw stack source
+    # counts cannot exhaust the budget before relations, cutoffs or projection.
+    yield from _round_robin((_provider_atoms(plan), family(0, ('==',)), family(1, ('<', '>', '!=')),
+                            _relations(scalars), _projection_atoms(plan), guarded(),
+                            _arithmetic_atoms(scalars), signs(),
+                            _round_robin((f'invalid({s.source})', f'valid({s.source})')
+                                         for s in scalars if s.status)))
 
 
 def _interleaved_atoms(plan, frames, scalars, observation_slots, scaled_bounds):
@@ -381,10 +459,37 @@ def _interleaved_atoms(plan, frames, scalars, observation_slots, scaled_bounds):
 
 
 class ProposalPreparationTimeout(TimeoutError):
-    """Host-sliced proposal preparation hit its slice cutoff before completing."""
+    """Preparation paused; the same iterator resumes on the next host slice."""
+
+
+_PREPARATION_PAUSE = object()
+
+
+class _ProposalIterator:
+    def __init__(self, work):
+        self.work = work
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        value = next(self.work)
+        if value is _PREPARATION_PAUSE:
+            raise ProposalPreparationTimeout('proposal preparation deadline reached')
+        return value
 
 
 def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
+              observation_slots: tuple[dict, ...] | None = None,
+              _scaled_bounds: bool = True, max_atoms: int = 1024, beam_width: int = 12,
+              deadline: float | Callable[[], float | None] | None = None) -> Iterator[str]:
+    """Return a bounded search whose preparation survives host slice pauses."""
+    return _ProposalIterator(_proposals(plan, samples, observation_slots=observation_slots,
+        _scaled_bounds=_scaled_bounds, max_atoms=max_atoms, beam_width=beam_width,
+        deadline=deadline))
+
+
+def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
               observation_slots: tuple[dict, ...] | None = None,
               _scaled_bounds: bool = True,
               max_atoms: int = 1024, beam_width: int = 12,
@@ -396,18 +501,14 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     extension; unsigned scalar/bound recipes offer guarded scales 1, 2, 4 and 8.
     None retains metadata-free observations at their 64-bit codec width. The
     internal ``_scaled_bounds=False`` arm suppresses only the scaled stream.
-    Retain at most 64 priority hits and ``max_atoms`` distinct leaf/quantifier
-    descriptors. Ordered depth-three Boolean search uses a diverse beam, but
-    keeps *all* atoms as possible components, including trap-prone ones. Nothing
-    is cached across calls. The deadline is absolute monotonic time; preparation
-    stops at half the remaining interval, retaining a completely predicted atom
-    while sampling so a slow fetch cannot discard all proposal work. A numeric
-    deadline also bounds emission. With no deadline the work
-    bound, rather than wall-clock scheduling, determines the result. A callable
-    deadline bounds preparation by the initial host slice. The host then owns
-    admission between yields, so expiry never discards the buffered frontier;
-    if preparation itself was truncated by a short slice, ``ProposalPreparationTimeout``
-    is raised after yielding any ready candidates so the next slice can rebuild.
+    Retain at most 64 priority hits and ``max_atoms`` distinct descriptors.
+    Ordered depth-three Boolean search retains every atom as a component.
+    Numeric deadlines bound preparation and emission. Callable deadlines pause
+    preparation at half the remaining host slice; the iterator preserves fetched
+    samples, partial masks, atom cursors and composition cursors across
+    ``ProposalPreparationTimeout``. Advance the deadline and resume that same
+    iterator. A completed seed may be emitted before a preparation pause; ready
+    results remain available for the host's own execution admission boundary.
     """
     if max_atoms < 1 or beam_width < 1:
         raise ValueError("max_atoms and beam_width must be positive")
@@ -415,20 +516,34 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     current_deadline = deadline if host_sliced else lambda: deadline
     initial_deadline = current_deadline()
     now = monotonic()
-    if initial_deadline is not None and now >= initial_deadline:
-        if host_sliced:
-            raise ProposalPreparationTimeout("proposal preparation deadline reached")
-        return
+    while initial_deadline is not None and now >= initial_deadline:
+        if not host_sliced:
+            return
+        yield _PREPARATION_PAUSE
+        initial_deadline = current_deadline()
+        now = monotonic()
     scalars = _scalars(plan, _observation_widths(plan, observation_slots))
     preparation_end = None if initial_deadline is None else now + (initial_deadline - now) / 2
-    truncated = False
 
     def expired() -> bool:
-        nonlocal truncated
-        if preparation_end is not None and monotonic() >= preparation_end:
-            truncated = True
-            return True
-        return False
+        return not host_sliced and preparation_end is not None and monotonic() >= preparation_end
+
+    seed_emitted = False
+
+    def checkpoint():
+        nonlocal preparation_end, seed_emitted
+        if not host_sliced:
+            return
+        while preparation_end is not None and monotonic() >= preparation_end:
+            # A completed seed can be admitted before preparation resumes. Its
+            # prediction covers exactly the already retained sample prefix.
+            if seed_expression is not None and not seed_emitted:
+                seed_emitted = True
+                yield _statement(seed_expression)
+            yield _PREPARATION_PAUSE
+            now = monotonic()
+            limit = current_deadline()
+            preparation_end = None if limit is None else now + max(0., limit - now) / 2
 
     retained = []
     samples = iter(samples)
@@ -437,12 +552,14 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     seed_program = None
     seed_truth = seed_trap = 0
     for _ in range(_MAX_SAMPLES):
+        yield from checkpoint()
         if expired():
             break
         try:
             label, frame = next(samples)
         except StopIteration:
             break
+        yield from checkpoint()
         if expired():
             break
         if label not in ("target", "normal", "other-crash"):
@@ -466,8 +583,6 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
             seed_trap |= (branch == 2) << len(retained)
         retained.append((label, frame))
     if not retained:
-        if host_sliced and truncated:
-            raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
     frames = tuple(frame for _, frame in retained)
     atoms: list[_Candidate] = []
@@ -478,10 +593,8 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         # Sampling may overrun its cutoff. Do no new prediction or composition
         # work here; retain only the complete seed, subject to host admission.
         limit = current_deadline()
-        if atoms and (host_sliced or (limit is not None and monotonic() < limit)):
+        if atoms and limit is not None and monotonic() < limit:
             yield _statement(atoms[0].expression)
-        if host_sliced:
-            raise ProposalPreparationTimeout("proposal preparation deadline reached")
         return
     targets = sum(1 << i for i, (label, _) in enumerate(retained) if label == "target")
     normals = sum(1 << i for i, (label, _) in enumerate(retained) if label == "normal")
@@ -490,13 +603,14 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     def rank(candidate: _Candidate) -> tuple:
         prediction = candidate.prediction
         return (prediction.trap.bit_count(),
-                (prediction.truth & normals).bit_count(),
                 (targets & ~prediction.truth).bit_count(),
+                (prediction.truth & normals).bit_count(),
                 (prediction.truth & others).bit_count(),
                 candidate.nodes, len(candidate.descriptor), candidate.expression)
 
     descriptors: set[bytes] = {candidate.descriptor for candidate in atoms}
     for atom in _interleaved_atoms(plan, frames, scalars, observation_slots, _scaled_bounds):
+        yield from checkpoint()
         if expired() or len(atoms) >= max_atoms:
             break
         expression = atom.expression if isinstance(atom, _ScaledAtom) else atom
@@ -510,6 +624,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         truth = trap = 0
         complete = True
         for i, frame in enumerate(frames):
+            yield from checkpoint()
             if expired():
                 complete = False
                 break
@@ -558,6 +673,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
             if stop:
                 break
             for right in components:
+                yield from checkpoint()
                 if expired():
                     stop = True
                     break
@@ -597,7 +713,7 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         frontier = beam(composed)
         if stop or not frontier:
             break
-    emitted: set[bytes] = set()
+    emitted: set[bytes] = {seed_descriptor} if seed_emitted else set()
     for candidate in sorted(results, key=rank):
         limit = current_deadline()
         if not host_sliced and limit is not None and monotonic() >= limit:
@@ -605,5 +721,3 @@ def proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         if candidate.descriptor not in emitted:
             emitted.add(candidate.descriptor)
             yield _statement(candidate.expression)
-    if host_sliced and truncated:
-        raise ProposalPreparationTimeout("proposal preparation deadline reached")

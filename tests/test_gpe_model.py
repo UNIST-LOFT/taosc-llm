@@ -536,7 +536,7 @@ def test_expired_proposal_does_not_load_credentials_or_start_pi(tmp_path, monkey
     ('timeout', 110.0, ModelOperationDeadline), ('timeout', 109.0, bridge.AdapterError),
     ('host_evaluation_timeout', 110.0, ModelOperationDeadline),
     ('host_evaluation_timeout', 109.0, ModelOperationDeadline),
-    ('transport_timeout', 110.0, ModelOperationDeadline), ('transport_timeout', 109.0, TimeoutError),
+    ('transport_timeout', 110.0, ModelOperationDeadline), ('transport_timeout', 109.0, gpe_model.ModelOperationFailed),
     ('provider_error', 110.0, bridge.AdapterError), ('provider_error', 109.0, bridge.AdapterError),
     ('adapter_exception', 110.0, bridge.AdapterError),
     ('complete', 110.0, ModelOperationDeadline), ('complete', 109.0, None),
@@ -627,6 +627,85 @@ def test_host_cancellation_drains_model_before_returning(tmp_path, monkeypatch):
         propose(Session(), tmp_path / 'provider.env', tmp_path,
                 deadline=time.monotonic() + 3600, cancelled=lambda: state['cancel'])
     assert state['drained'] and contexts[0]._closed
+
+
+@pytest.mark.parametrize('code', ['provider_authentication_failed', 'provider_rate_limited',
+                                  'provider_capability_rejected', 'adapter_error'])
+def test_expected_provider_failure_preserves_code_without_host_retry(tmp_path, monkeypatch, code):
+    monkeypatch.setattr(gpe_model, 'load_provider', lambda path: SimpleNamespace(
+        max_tool_calls=8, max_turns=4, context_window=4096, max_tokens=256))
+    monkeypatch.setattr(bridge, 'adapter_command', lambda: ['offline'])
+    calls = []
+    async def adapter(*args, **kwargs):
+        calls.append(True)
+        return {'type': 'turn_failed', 'error_code': code, 'request_count': 1}
+    monkeypatch.setattr(bridge, 'run_adapter', adapter)
+    with pytest.raises(gpe_model.ModelOperationFailed) as raised:
+        propose(Session(), tmp_path / 'provider.env', tmp_path, deadline=time.monotonic() + 3)
+    assert raised.value.code == code and raised.value.retryable is False
+    assert len(calls) == 1
+
+
+def test_offline_divergence_exposes_prediction_not_actual_success():
+    session = Session()
+    session.rows = tuple(SimpleNamespace(id=case.id, domain=case.domain, scope=case.scope,
+        outcome=None, hits=None, fired=False, trapped=False, reason='offline-divergence', regression=None,
+        predicted_fired=True, predicted_trapped=True, predicted_hits=2, divergence_index=0,
+        prediction_reason='branch-divergence') for case in session.cases)
+    tools = ToolSession(session)
+    result = call(tools, 'evaluate_gpe', statement='if (true) goto error_handling;')
+    assert not result['known_trap_rejected']
+    assert result['feedback']['normal_fire']['function']['count'] == 0
+    assert result['feedback']['regressions']['function']['count'] == 0
+    assert result['predictions']['normal_fire']['function']['count'] == 1
+    assert result['predictions']['target_fire']['system']['count'] == 1
+    witness = result['predictions']['traps']['function']['examples'][0]
+    assert witness['predicted_trapped'] is True and witness['divergence_index'] == 0
+    assert witness['prediction_reason'] == 'branch-divergence'
+    assert all(witness[key] is None for key in ('actual_fired', 'actual_hits', 'actual_trapped',
+                                               'actual_outcome', 'actual_regression'))
+    assert call(tools, 'get_gpe_result', result_id=result['result_id'])['predictions'] == result['predictions']
+    assert session.calls == [('if (true) goto error_handling;', False)]
+
+
+def test_report_prediction_summary_preserves_unknown_actual_activity():
+    from dataclasses import replace
+    from taosc_llm.incremental.model import Candidate, Report, Row
+    row = Row('normal', 'system', 'normal', None, None, False, False, None, 'offline-divergence',
+              predicted_fired=True, predicted_trapped=True, predicted_hits=2, divergence_index=0,
+              prediction_reason='branch-divergence')
+    candidate = Candidate('candidate', 'if (true) goto error_handling;', b'guard', 'llm')
+    report = Report(candidate, 'generation', 'context', 'epoch', 'scope', 'evaluation', 'offline',
+                    (row,), (), False, None, {}, {})
+    system = report.summary()['domains']['system']
+    assert system['unknown_activity'] == 1 and system['known_activity'] == 0
+    assert system['unknown_outcomes'] == 1 and system['comparable'] == 0
+    assert system['normal_fires'] == 0 and system['traps'] == 0
+    assert system['predictions']['normal_fires'] == 1 and system['predictions']['traps'] == 1
+    assert system['predictions']['divergent'] == 1
+    legacy = replace(report, rows=(replace(row, predicted_fired=None, predicted_trapped=None),))
+    assert legacy.summary()['domains']['system']['predictions']['unknown_firing'] == 1
+
+
+def test_case_tail_and_hit_index_select_neutral_hits_with_bound_cursors():
+    session = Session()
+    session.states['system:target'] = tuple(Frame(session.generation.plan, regs=(i,) + (0,) * 15)
+                                           for i in range(10))
+    tools = ToolSession(session)
+    tail = call(tools, 'get_gpe_case', case_id='system:target', tail=True)
+    assert [state['hit_index'] for state in tail['states']] == [7, 8, 9]
+    first = call(tools, 'get_gpe_case', case_id='system:target', hit_index=4)
+    assert [state['registers']['rax'] for state in first['states']] == ['4', '5', '6']
+    explicit = call(tools, 'get_gpe_case', case_id='system:target', hit_index=4, tail=False)
+    assert [state['hit_index'] for state in explicit['states']] == [4, 5, 6]
+    next_page = call(tools, 'get_gpe_case', case_id='system:target', hit_index=4, cursor=first['next_cursor'])
+    assert [state['hit_index'] for state in next_page['states']] == [7, 8, 9]
+    assert call(tools, 'get_gpe_case', case_id='system:target', cursor=first['next_cursor'])['error']['code'] == 'invalid_cursor'
+    for selectors in ({'hit_index': 10}, {'hit_index': -1}, {'hit_index': True},
+                      {'hit_index': 0, 'tail': True}, {'tail': True, 'state_id': tail['states'][0]['state_id']}):
+        assert call(tools, 'get_gpe_case', case_id='system:target', **selectors)['error']['code'] == 'invalid_arguments'
+    session.scope_revision += 1
+    assert call(tools, 'get_gpe_case', case_id='system:target', tail=True)['error']['code'] == 'stale_context'
 
 
 _PRELOAD = r'''

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -103,8 +104,11 @@ int main(void) { encounter(); return 0; }
                                 assert capture.complete and hit.stack == b'' and hit.observation_status == (0,)
                                 assert hit.observations == ((1 << 64) - 2,)
                         epoch = pool.seal()
-                        with EpochEvaluator(pool, tmp_path / 'cache') as evaluator:
+                        deadline = [time.monotonic() + 10]
+                        with EpochEvaluator(pool, tmp_path / 'cache',
+                                            execution_deadline=lambda: deadline[0]) as evaluator:
                             neutral = evaluator.evaluate(epoch.epoch_id, 'if (false) goto error_handling;', execute=False)
+                            deadline[0] = time.monotonic() + 10
                             assert neutral['summary']['fail'] == len(entries)
                             condition = 'obs[0] == -2' if stack_slot else 'true'
                             executed = evaluator.evaluate(epoch.epoch_id, f'if ({condition}) goto error_handling;')

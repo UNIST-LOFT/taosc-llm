@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import signal
 import time
 
 from binradar.gpe_generation import load_generation
@@ -18,13 +17,18 @@ from .journal import Journal, _host_binding
 from .producers import OwnedProcess, Preparation, ProcessOwnershipError, _identity, _publish
 
 _POLICY_FIELDS = ('case_timeout', 'memory_mb', 'planner_timeout', 'warm_timeout',
-    'concrete_child_timeout', 'mount_namespace', 'capture_max_bytes', 'lifetime_source')
+    'concrete_child_timeout', 'mount_namespace', 'capture_max_bytes', 'lifetime_source',
+    'child_timeout', 'replay_child_timeout', 'replay_no_observation_limit', 'qemu_rand_seed', 'e9patch')
 
 
 def add_policy_arguments(parser):
     parser.add_argument('--execution-policy', type=Path, help='frozen full execution-policy receipt')
     parser.add_argument('--warm-timeout', type=float)
     parser.add_argument('--concrete-child-timeout', type=int)
+    parser.add_argument('--replay-child-timeout', type=int)
+    parser.add_argument('--replay-no-observation-limit', type=int)
+    parser.add_argument('--qemu-rand-seed')
+    parser.add_argument('--e9patch')
     parser.add_argument('--mount-namespace', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--capture-max-bytes', type=int)
     parser.add_argument('--lifetime-source', choices=('plt', 'qasan'))
@@ -82,7 +86,7 @@ def _prepared_policy(saved, options):
 
 
 def argument_policy(args):
-    options = {name: getattr(args, name) for name in _POLICY_FIELDS}
+    options = {name: getattr(args, name, None) for name in _POLICY_FIELDS}
     if args.execution_policy is not None:
         if any(value is not None for value in options.values()):
             raise ValueError('--execution-policy cannot be combined with policy overrides')
@@ -161,6 +165,8 @@ class SharedPreparation:
 
     def load(self):
         value = self._state()
+        from binradar.gpe_policy import validate_execution_policy
+        value['execution_policy'] = validate_execution_policy(value['execution_policy'])
         for key in ('workdir', 'concrete_run', 'plan'):
             self.path(key, value)
         plan = self.path('plan', value)
@@ -269,6 +275,7 @@ class SharedPreparation:
                 _publish(intent, state)
             save_intent()
             process = None
+            primary = None
             try:
                 process = preparation.start('build', preparation.generation_argv(destination,
                     observation_plan=self.path('plan', value), **preparation.generation_inputs(weakness)))
@@ -281,19 +288,56 @@ class SharedPreparation:
                 generation = load_generation(preparation.generation, preparation.concrete)
                 if generation.destination != destination:
                     raise ValueError('shared generation action differs from request')
+                fallback = preparation.generation_fallback_argv(generation,
+                    observation_plan=self.path('plan', value))
+                if fallback is not None:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('shared generation fallback admission deadline')
+                    state['allocator_fallback'] = json.loads(
+                        (attempt / 'generation-fallback.json').read_bytes())
+                    state['owner_file'] = str((preparation.logs / 'build-fallback.log.owner.json').relative_to(root))
+                    save_intent()
+                    process = preparation.start('build-fallback', fallback)
+                    while process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(min(.02, max(0., deadline - time.monotonic())))
+                    if process.poll() is None:
+                        raise TimeoutError('shared generation fallback build deadline')
+                    if process.poll() != 0:
+                        raise ValueError(f'shared generation fallback build exited {process.poll()}')
+                    generation = load_generation(preparation.generation, preparation.concrete)
+                    if generation.destination != destination:
+                        raise ValueError('shared generation fallback action differs from request')
                 _publish(receipt, {'generation_id': generation.generation_id, 'destination': destination,
                     'plan_sha256': value['plan_sha256'],
                     'artifact': str(preparation.generation.relative_to(root))})
                 state['status'] = 'complete'
                 return preparation.generation
             except BaseException as error:
+                primary = error
                 state.update(status='failed', reason=str(error))
                 raise
             finally:
                 try:
-                    if process is not None and process.poll() is None:
-                        now = time.monotonic()
-                        process.stop(max(deadline, now + 2.), cooperative=now < deadline)
+                    if process is not None:
+                        status_error = None
+                        try:
+                            pending = process.poll() is None
+                        except BaseException as error:
+                            pending = True
+                            status_error = error
+                        if pending:
+                            now = time.monotonic()
+                            try:
+                                process.stop(max(deadline, now + 2.), cooperative=now < deadline)
+                            except BaseException as error:
+                                original = primary or status_error
+                                if original is None:
+                                    raise
+                                from .producers import _add_note
+                                if error is not original:
+                                    _add_note(original, f'build cleanup failed: {error}')
+                        if primary is None and status_error is not None:
+                            raise status_error
                 finally:
                     save_intent()
 
@@ -305,7 +349,7 @@ def run_preparation(coord):
     root = coord.output
     manifest = root / 'preparation.json'
     with Journal(root, {**coord._identity(), 'role': 'shared-original-owner'}, coord.limits,
-            protected_paths=(coord.source,)) as coord.journal:
+            protected_paths=(coord.source,), extend_budget=coord.extend_budget) as coord.journal:
         coord.limits = coord.journal.tighten_remaining(coord.remaining_timeout)
         if coord.journal.completed:
             return coord.journal.final_result
@@ -368,13 +412,12 @@ def run_preparation(coord):
         finally:
             process = coord.processes.get('concrete')
             try:
-                if process is not None and process.poll() is None:
+                if process is not None:
                     from binradar.concrete_stream import WATERMARK
                     watermark = coord.preparation.concrete / WATERMARK
                     boundary = json.loads(watermark.read_bytes()) if watermark.is_file() else {}
                     if boundary.get('terminal_reason') is None:
                         coord.journal.set('concrete_stop_requested', True)
-                    process.send_signal(signal.SIGINT)
                     process.stop(min(coord.journal.deadline('end'),
                         time.monotonic() + coord.limits.drain))
             except (OSError, ValueError, RuntimeError) as error:

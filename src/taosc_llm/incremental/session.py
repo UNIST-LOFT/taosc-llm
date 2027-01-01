@@ -23,7 +23,7 @@ from .model import Candidate, Report, Row
 from .store import CaseEntry, EvidencePool
 
 
-_NO_LLM_ALGORITHM = 'gpe-beam-atoms-v3'
+_NO_LLM_ALGORITHM = 'gpe-beam-atoms-v4'
 
 
 class SearchLimit(EvaluationStopped):
@@ -66,7 +66,8 @@ class Session:
     warm writers retain their original, separate calling-thread ownership.
     """
     def __init__(self, pool: EvidencePool, *, epoch_id: str, output: Path,
-                 cache_dir: Path, shortlist_size=8, overwrite=False, execution_policy=None):
+                 cache_dir: Path, shortlist_size=8, overwrite=False, execution_policy=None,
+                 workers=4):
         self._mutex = RLock()
         self._closed = False
         self._resources = ExitStack()
@@ -90,6 +91,7 @@ class Session:
         self._provider_stats = {}
         self._search_accounting = {}
         self._sample_ids = []
+        self._sample_positions = {}
         try:
             pool.protect_output(self.output)
             pool.protect_output(cache_dir)
@@ -98,7 +100,8 @@ class Session:
             self.pool = self._resources.enter_context(EvidencePool(
                 pool.root, self.generation, readonly=True, threaded=True))
             self.evaluator = self._resources.enter_context(EpochEvaluator(
-                self.pool, cache_dir, threaded=True, execution_policy=execution_policy))
+                self.pool, cache_dir, threaded=True, execution_policy=execution_policy,
+                workers=workers, execution_deadline=lambda: self._deadline))
             if overwrite:
                 # Preserve unrelated files and reusable case caches. Lock before
                 # removing only owned search/publication records.
@@ -206,6 +209,7 @@ class Session:
         self._frames.clear()
         self._frame_bytes = 0
         self._neutral_counts.clear()
+        self._sample_positions.clear()
         saved_feedback = self.archive.state('model_feedback', {})
         self._model_feedback = (saved_feedback.get('items', [])
             if saved_feedback.get('epoch_id') == epoch_id else [])
@@ -298,8 +302,10 @@ class Session:
             self._search_accounting['host_admissions'] = self._search_accounting.get('host_admissions', 0) + 1
         self.evaluator.last_stats = {}
         try:
-            raw = (self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute) if capture else
-                   self.evaluator.evaluate(self.epoch_id, candidate.selection, execute=execute, capture=False))
+            options = {'execute': execute, 'stop_on_fixed_rejection': origin == 'fixed'}
+            if not capture:
+                options['capture'] = False
+            raw = self.evaluator.evaluate(self.epoch_id, candidate.selection, **options)
         finally:
             if execute:
                 stats = self.evaluator.last_stats
@@ -393,6 +399,10 @@ class Session:
                 {case.id: case.entry.evidence_id for case in self.cases}):
             raise ValueError('evaluation does not cover exact sealed membership')
         rows = []
+        offline_program = None
+        if evaluation['evaluation_mode'] == 'offline':
+            from binradar.gpe_capture import decode_program
+            offline_program = decode_program(candidate.descriptor, self.generation.plan)
         for raw, activity in self.evaluator._activities(raw_rows):
             case = self._cases[raw['case_id']]
             if raw['case_identity'] != case.entry.case.identity:
@@ -407,8 +417,30 @@ class Session:
             reason = case.gap or activity.get('reason')
             if outcome is None or hits is None:
                 reason = reason or raw.get('reason') or 'incomplete-case-evidence'
+            prediction = {}
+            if offline_program is not None:
+                from binradar.gpe_capture import evaluate_program
+                try:
+                    recorded = self.frames(case.id)
+                    predicted_fired = predicted_trapped = False
+                    for frame in recorded:
+                        branch = evaluate_program(offline_program, frame)
+                        predicted_fired |= branch == 1
+                        predicted_trapped |= branch == 2
+                    divergence = raw.get('first_divergence')
+                    prediction = {'predicted_fired': predicted_fired,
+                        'predicted_trapped': predicted_trapped, 'predicted_hits': len(recorded),
+                        'divergence_index': divergence,
+                        'prediction_reason': ('pre-divergence-trap' if raw['verdict'] == 'rejected'
+                            else 'branch-divergence' if divergence is not None
+                            else 'complete-vector-equivalent' if raw['verdict'] in ('pass', 'fail')
+                            else 'prediction-unavailable')}
+                except (OSError, ValueError):
+                    prediction = {'divergence_index': raw.get('first_divergence'),
+                                  'prediction_reason': 'evidence-unavailable'}
             rows.append(Row(case.id, case.domain, case.scope, outcome, hits, fired, trapped,
-                            regression, reason, case.entry.case.identity, case.entry.evidence_id))
+                            regression, reason, case.entry.case.identity, case.entry.evidence_id,
+                            **prediction))
         observations = (Observation(row.scope, row.outcome, row.hits, row.fired, row.trapped) for row in rows)
         trap = evaluation['candidate_admission']['trap_witness']
         report = Report(candidate, self.pool.generation_id, self.pool.context, self.epoch_id,
@@ -449,27 +481,63 @@ class Session:
     def samples(self):
         priority = (self.epoch.poc_case_id, *self.archive.counterexamples)
 
+        def case_hits(case, alternate=False):
+            try:
+                frames = self.frames(case.id)
+            except (OSError, ValueError):
+                return
+            if not frames:
+                return
+            # Visit every recorded hit when discovering distinct states: a long
+            # repeated prefix must not hide a late cutpoint. Retain only bounded
+            # distinct representatives, then evenly spaced fallback positions.
+            indices = self._sample_positions.get(case.id)
+            if indices is None:
+                seen, distinct = set(), []
+                for index, frame in enumerate(frames):
+                    signature = (frame.regs, frame.mem, frame.operands, frame.status,
+                                 frame.observations, frame.observation_status, frame.stack,
+                                 frame.heap, frame.denied, frame.life, frame.projection)
+                    if signature not in seen:
+                        seen.add(signature)
+                        distinct.append(index)
+                        if len(distinct) == 64:
+                            break
+                indices = tuple(dict.fromkeys([*distinct, len(frames) - 1,
+                    *(i * (len(frames) - 1) // 63 for i in range(64))]))[:64]
+                self._sample_positions[case.id] = indices
+            for position in range(len(indices)):
+                index = indices[position ^ 1 if alternate and len(indices) > 1 and position < 2 else position]
+                identity = {'case_id': case.id, 'hit_index': index, 'scope': case.scope}
+                if identity not in self._sample_ids:
+                    self._sample_ids.append(identity)
+                yield case.scope, frames[index]
+
         def samples_for(scope):
-            seen = set()
+            from ..no_llm.gpe import _round_robin
+            seen, streams = set(), []
             ordinary = (() if scope == 'other-crash' else
                         (case.id for case in self.cases if case.scope == scope))
             for identity in chain(priority, ordinary):
                 case = self._cases.get(identity)
                 if not case or case.scope != scope or case.gap or identity in seen:
                     continue
+                stream = case_hits(case, alternate=bool(len(seen) % 2))
+                # Give priority evidence two distinct-state opportunities even
+                # when a busy population would otherwise fill the hit cap.
+                if identity in priority:
+                    for _ in range(2):
+                        sample = next(stream, None)
+                        if sample is None:
+                            break
+                        yield sample
                 seen.add(identity)
-                try:
-                    frames = self.frames(identity)
-                except (OSError, ValueError):
-                    continue
-                for index, frame in enumerate(frames[:2]):
-                    identity = {'case_id': case.id, 'hit_index': index, 'scope': scope}
-                    if identity not in self._sample_ids:
-                        self._sample_ids.append(identity)
-                    yield scope, frame
+                streams.append(stream)
+                if len(streams) == 32:
+                    yield from _round_robin(streams)
+                    streams.clear()
+            yield from _round_robin(streams)
 
-        # Prioritize the representative and counterexamples within each label;
-        # even a full backlog of misses must leave room for normal controls.
         emitted = 0
         for group in zip_longest(samples_for('target'), samples_for('normal'), samples_for('other-crash')):
             for sample in group:
@@ -488,9 +556,22 @@ class Session:
                 'SELECT origin,candidate_id FROM proposal_traversal WHERE sweep=?', (key,)))
             self._proposal_frontier = self._fixed_frontier = None
             self._next_proposal = self._next_fixed = None
+            self._prediction_counterexamples = tuple(self.archive.counterexamples)
         self._active_sweep = True
 
     def _settle_proposal(self, candidate):
+        pending = tuple(item for item in self._pending
+                        if (item.id, item.origin) != (candidate.id, candidate.origin))
+        if pending != self._pending:
+            self._pending = pending
+            self._save_pending()
+        counterexamples = tuple(self.archive.counterexamples)
+        if counterexamples != getattr(self, '_prediction_counterexamples', counterexamples):
+            # Newly witnessed failures can distinguish prediction aliases even
+            # without an epoch transition. Settled admissions remain settled.
+            self._proposal_frontier = None
+            self._next_proposal = None
+        self._prediction_counterexamples = counterexamples
         if not self._active_sweep or candidate.origin not in ('fixed', 'no-llm'):
             return
         identity = (candidate.origin, candidate.id)
@@ -534,7 +615,7 @@ class Session:
                         reports.append(report)
             except SearchLimit:
                 break
-            self._pending = self._pending[1:]
+            self._pending = tuple(item for item in self._pending if item != candidate)
             self._save_pending()
         return tuple(reports)
 
@@ -556,7 +637,9 @@ class Session:
         policy = self.archive.state('search_policy', {})
         if policy:
             policy.update(epoch_id=self.epoch_id, scope_digest=self.scope_digest,
-                          sample_ids=self._sample_ids, accounting=dict(self._search_accounting),
+                          sample_ids=self._sample_ids,
+                          stopped_guards=sorted(self.archive.state('fixed_stops', {})),
+                          accounting=dict(self._search_accounting),
                           provider=dict(self._provider_stats),
                           model_configuration=dict(getattr(self, '_provider_configuration', {})))
             self.archive.set_state('search_policy', policy)
@@ -587,7 +670,9 @@ class Session:
                timeout=10800, max_atoms=1024, beam_width=12, rounds=4, provider_env=None,
                fixed_first=True, publish_result=True, operation_timeout=3600,
                stopped_guards=(), trap_vetoes=None, session_feedback=False,
-               llm_slots=None, llm_slot_dir=None, fixed_only=False):
+               llm_slots=None, llm_slot_dir=None, fixed_only=False, rea=None):
+        if rea is not None:
+            self._rea = rea
         if fixed_only and mode == 'manual':
             raise ValueError('fixed-only diagnostics cannot evaluate a manual statement')
         if fixed_only:
@@ -669,8 +754,7 @@ class Session:
                             try:
                                 self._next_proposal = next(self._proposal_frontier, None)
                             except ProposalPreparationTimeout:
-                                self._proposal_frontier = None
-                                raise SearchLimit('search admission deadline reached') from None
+                                raise SearchLimit('proposal-preparation-paused') from None
                         if self._next_proposal is None:
                             break
                         candidate = Candidate.create(self.pool, self._next_proposal, 'no-llm')
@@ -691,7 +775,8 @@ class Session:
                     if provider_env is None or not 1 <= rounds <= 16:
                         raise ValueError('LLM fallback requires a provider file and 1–16 rounds')
                     from ..gpe_model import (
-                        InvalidProposal, ModelOperationCancelled, ModelOperationDeadline, propose,
+                        InvalidProposal, ModelOperationCancelled, ModelOperationDeadline,
+                        ModelOperationFailed, propose,
                     )
                     seen_record = self.archive.state('model_seen', {})
                     seen = set(seen_record.get('ids', ())) if seen_record.get('epoch_id') == self.epoch_id else set()
@@ -708,6 +793,12 @@ class Session:
                             raise SearchLimit('model-operation-deadline') from error
                         except ModelOperationCancelled as error:
                             raise SearchLimit('coordinator-operation-boundary') from error
+                        except ModelOperationFailed as error:
+                            result['operation_error_code'] = error.code
+                            result['retryable'] = error.retryable
+                            self._feedback(status='model-operation-error:' + error.code)
+                            reason = 'model-operation-error'
+                            break
                         except InvalidProposal:
                             result.setdefault('invalid_proposal_rounds', []).append(operation)
                             self._feedback(status='invalid-output: use strict JSON and a current checked descriptor citation')
@@ -760,10 +851,17 @@ class Session:
                            'beam_width': beam_width, 'rounds': rounds, 'sample_hits': 64,
                            'timeout_seconds': timeout, 'operation_timeout_seconds': operation_timeout},
                   'epoch_id': self.epoch_id, 'scope_digest': self.scope_digest,
-                  'sample_ids': self._sample_ids, 'accounting': dict(self._search_accounting),
+                  'sample_ids': self._sample_ids,
+                  'stopped_guards': sorted(self.archive.state('fixed_stops', {})),
+                  'accounting': dict(self._search_accounting),
                   'provider': dict(self._provider_stats),
                   'model_configuration': dict(getattr(self, '_provider_configuration', {}))}
         self.archive.set_state('search_policy', policy)
+        result['operation_settled'] = reason in (
+            'exhausted', 'abstained', 'invalid-proposal', 'repeated-proposal',
+            'guard-independent-rejection', 'model-operation-error',
+            'fixed-only-diagnostic', 'fixed-qualified', 'observed-epoch-optimum')
+        result['operation_status'] = ('settled' if result['operation_settled'] else 'paused')
         result.update(reason=reason, evaluations=self.archive.evaluations,
                       spent_seconds=self.archive.state('spent_seconds'), search_policy=policy,
                       candidate=None, status='partial' if unassessed else 'no_candidate')

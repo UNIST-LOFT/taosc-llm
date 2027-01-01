@@ -9,7 +9,7 @@ from binradar.observation_plan import _read_json, _validate_plan
 # These are diagnoses from a completed planner, not execution failures or clocks.
 _K0_REASONS = frozenset({'trace_capacity_exhausted', 'trace-byte-capacity',
     'initialization-shadow-capacity', 'window_overflow',
-    'event-capacity', 'object-capacity', 'shadow-capacity', 'native_reference_unavailable',
+    'event-capacity', 'object-capacity', 'object-metadata-capacity', 'shadow-capacity', 'native_reference_unavailable',
     'patch-not-reached', 'patch_not_reached', 'missing_target_crash'})
 
 

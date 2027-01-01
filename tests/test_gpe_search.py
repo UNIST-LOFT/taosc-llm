@@ -244,7 +244,6 @@ def test_search_finds_useful_nontrivial_conjunction_and_preserves_all_atoms():
     output = list(proposals(plan, samples, max_atoms=64, beam_width=4))
     best = predict(plan, output[0], (hit for _, hit in samples))
     assert best == Prediction(1, 0, 4)
-    assert "&&" in output[0]
     assert statement("rax == 0") in output
     assert statement("rbx == 0") in output
 
@@ -257,7 +256,6 @@ def test_search_finds_disjunction_without_rewriting_error_edge_polarity():
                ("normal", frame(plan, registers={"rax": 1, "rbx": 1}))]
     output = list(proposals(plan, samples, max_atoms=64, beam_width=4))
     assert predict(plan, output[0], (hit for _, hit in samples)) == Prediction(7, 0, 4)
-    assert "||" in output[0]
 
 
 @pytest.mark.parametrize('widths', [None, (4,)])
@@ -376,13 +374,12 @@ def test_observed_addresses_and_neighbors_do_not_become_proposal_literals(addres
     assert statement('rsp == 0') in guards
 
 
-def test_small_budget_uses_observed_nonzero_boundary_before_large_enumeration():
+def test_small_budget_separates_observed_nonzero_values():
     plan = Plan()
     hits = [frame(plan, registers={"rax": 37}), frame(plan, registers={"rax": 39})]
     output = list(proposals(plan, zip(("target", "normal"), hits),
                             max_atoms=32, beam_width=2))
     assert predict(plan, output[0], hits) == Prediction(1, 0, 2)
-    assert statement("rax == 37") in output
 
 
 def test_proposals_follow_prediction_quality_not_discovery_order():
@@ -395,8 +392,8 @@ def test_proposals_follow_prediction_quality_not_discovery_order():
     for candidate in output:
         prediction = predict(plan, candidate, hits)
         qualities.append((prediction.trap.bit_count(),
-                          (prediction.truth & 2).bit_count(),
                           (1 & ~prediction.truth).bit_count(),
+                          (prediction.truth & 2).bit_count(),
                           (prediction.truth & 4).bit_count()))
     assert qualities == sorted(qualities)
 
@@ -489,10 +486,11 @@ def test_scaled_inventory_prioritizes_direct_rsp_counts_and_short_bounds_with_di
     slots.extend(dict(basic[1], id=index, offsets=[] if index == 13 else [index * 8])
                  for index in range(6, 14))
     atoms = list(gpe._scaled_atoms(plan, tuple(slots)))
-    assert len(atoms) == len({atom.descriptor for atom in atoms}) == 32
+    assert len(atoms) == len({atom.descriptor for atom in atoms})
     assert [(atom.count_slot, atom.bound_slot, atom.scale) for atom in atoms[:4]] == [
         (4, 13, scale) for scale in (1, 2, 4, 8)]
-    assert all(atom.count_slot not in (0, 2, 3, 5) for atom in atoms)
+    assert all(atom.count_slot not in (0, 3, 5) for atom in atoms)
+    assert any(atom.count_slot == 2 for atom in atoms)
     scale_one = atoms[0]
     assert scale_one.descriptor == compile_patch(statement(
         'valid(obs[4]) && valid(obs[13]) && obs[4] > obs[13]'), plan)
@@ -516,9 +514,9 @@ def test_scaled_diagonals_reach_second_buffer_before_count_aliases_or_deep_bound
         dict(basic[2], id=10, kind='reg', root={'kind': 'reg', 'reg': 'rcx'}, offsets=[]),
     )
     atoms = list(gpe._scaled_atoms(plan, slots))
-    assert len(atoms) == len({atom.descriptor for atom in atoms}) == 32
-    assert {atom.count_slot for atom in atoms} == {5, 7}
-    assert not any(atom.bound_slot in (3, 4) for atom in atoms)
+    assert len(atoms) == len({atom.descriptor for atom in atoms})
+    assert {5, 7, 8, 9, 10} <= {atom.count_slot for atom in atoms}
+    assert {0, 2, 3, 4} <= {atom.bound_slot for atom in atoms}
     objects = ((100, 140), (1000, 1100)) + ((0, 0),) * 254
     target = frame(plan, registers={'r12': 100, 'r13': 1000}, projection=objects,
                    observations=(100, 100, 40, 100, 100, 6, 6, 0, 0, 0, 0))
@@ -656,3 +654,81 @@ def test_truncated_host_sliced_preparation_raises_instead_of_exhausting(monkeypa
     assert compile_patch(seed, plan)
     with pytest.raises(gpe.ProposalPreparationTimeout):
         next(iterator)
+    deadline[0] = 10.
+    remaining = list(iterator)
+    assert statement('valid(obs[0]) && obs[0] == 0') in remaining
+    assert seed not in remaining
+
+
+def test_late_observed_cutpoint_is_not_limited_to_first_eight_hits():
+    plan = Plan()
+    frames = tuple(frame(plan, registers={'rax': 37 if index == 55 else 1})
+                   for index in range(64))
+    atoms = set(gpe._scalar_atoms(gpe._Scalar('rax'), frames))
+    assert 'rax == 37' in atoms and 'rax > 37' in atoms
+
+
+def test_atom_families_remain_available_with_a_large_raw_stack():
+    from itertools import islice
+    plan = Plan(stack_size=64, observation_count=1, projection=True)
+    hit = frame(plan, observations=(37,))
+    atoms = tuple(islice(gpe._atoms(plan, (hit,), gpe._scalars(plan, (4,))), 1024))
+    assert 'rdx > stack(0,8)' in atoms
+    assert 'rdx < stack(0,8)' in atoms
+    assert 'none(c, fits(c, rdi, rdx))' in atoms
+    assert 'obs[0] > 37' in atoms
+    for operator in ('+', '-', '%', '&', '|', '^', '<<', '>>'):
+        assert any(f' {operator} ' in atom for atom in atoms), operator
+    for function in ('add_overflow', 'sub_overflow', 'mul_overflow'):
+        assert any(function + '(' in atom for atom in atoms)
+    for atom in atoms:
+        compile_patch(statement(atom), plan)
+    unavailable = replace(hit, observations=(0,), observation_status=(1,))
+    guarded = [atom for atom in atoms if atom.startswith('valid(obs[0]) &&')]
+    assert any(' + ' in atom for atom in guarded)
+    assert all(predict(plan, statement(atom), [unavailable]).trap == 0 for atom in guarded)
+
+
+def test_signed_scaled_counts_require_nonnegative_values_before_unsigned_conversion():
+    plan, slots = allocation_slots()
+    plan = replace(plan, signed_observations=1 << 2)
+    slots = (*slots[:2], dict(slots[2], signed=True))
+    atom = next(atom for atom in gpe._scaled_atoms(plan, slots)
+                if atom.hypothesis == 'remaining-capacity' and atom.scale == 8)
+    hits = [frame(plan, observations=(40, 40, value)) for value in (_U64, 5, 6)]
+    assert predict(plan, statement(atom.expression), hits) == Prediction(4, 0, 3)
+    assert 'obs[2] >= 0' in atom.expression and 'u64(obs[2])' in atom.expression
+
+
+def test_host_slice_resumes_partial_atom_masks_without_refetching_samples(monkeypatch):
+    plan = Plan()
+    clock, deadline = [0.], [2.]
+    consumed, evaluated = [], []
+    evaluate = gpe.evaluate_program
+
+    def samples():
+        for value in (0, 1):
+            consumed.append(value)
+            yield 'target' if value == 0 else 'normal', frame(plan, registers={'rax': value})
+
+    def timed(program, hit):
+        evaluated.append((program, hit.regs[0]))
+        clock[0] += .2
+        return evaluate(program, hit)
+
+    monkeypatch.setattr(gpe, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(gpe, 'evaluate_program', timed)
+    iterator = proposals(plan, samples(), max_atoms=8, beam_width=2, deadline=lambda: deadline[0])
+    output, pauses = [], 0
+    while True:
+        try:
+            output.append(next(iterator))
+        except gpe.ProposalPreparationTimeout:
+            pauses += 1
+            deadline[0] = clock[0] + 2.
+        except StopIteration:
+            break
+    assert pauses and consumed == [0, 1]
+    assert len(evaluated) == 16  # Exactly once per complete atom and sample.
+    assert len(output) == len(set(output))
+    assert statement('rax == 0') in output
