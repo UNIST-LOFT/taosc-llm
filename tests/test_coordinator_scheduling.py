@@ -523,3 +523,317 @@ def test_adaptive_reserve_uses_shortened_end_and_cleanup(
             assert journal.deadline('end') == 600
             assert coordinator._reconcile_deadline() == 595
 
+
+@pytest.mark.parametrize('usable,elapsed,drained,closed,expected', [
+    (1, 0, False, True, False),
+    (31, 10000, False, True, False),
+    (32, 0, False, True, True),
+    (1, 0, True, True, True),
+    (1, 10000, True, False, False),
+])
+def test_frozen_first_epoch_waits_for_minimum_or_actual_closed_drain(
+        usable, elapsed, drained, closed, expected):
+    counts = {'system': usable, 'targets': 1}
+    assert EpochPolicy().first(counts, elapsed=elapsed, drained=drained,
+                               closed=closed, frozen=True) is expected
+    assert not EpochPolicy().first(dict(counts, targets=0), elapsed=elapsed,
+                                   drained=drained, closed=closed, frozen=True)
+
+
+def frozen_native(native_world, tmp_path):
+    """Bind the real harmless executable to an immutable finite input receipt."""
+    from binradar.frozen_corpus import create_view
+
+    generation, run, writer, _ = native_world
+    close_original(writer, run)
+    source = tmp_path / 'frozen-init'
+    (source / 'input').mkdir(parents=True)
+    (source / 'input' / 'seed').write_bytes(b'!')
+    (source / 'poc').write_bytes(b'!')
+    (source / 'benign.orig').write_bytes(b'controlled original evidence fixture')
+    (source / 'generate-concrete.env').write_text(
+        'BINARY=benign\nPOC_DIR=input\nPOC_INPUT=poc\nTEST_CMD=@@\nPATCH_LOC=0x1000\n')
+    (source / 'patch-location').write_text('0x1000\n')
+    (source / 'destinations').write_text('0\n1\n')
+    (source / 'args').write_text('@@\n')
+    (source / 'weakness').write_text('CWE-617\n')
+    (source / 'out').mkdir()
+    (source / 'out' / 'br-gen-con').symlink_to(run, target_is_directory=True)
+    view = create_view(source, tmp_path / 'view' / 'frozen-view.json', cutoff_ms=None)
+    manifest = json.loads((generation / 'generation.json').read_bytes())
+    manifest.pop('generation_id')
+    manifest.update(input_mode='frozen', frozen_view=view.reference(generation), frozen_inputs=view.binding)
+    manifest['generation_id'] = _digest(manifest)
+    (generation / 'generation.json').write_text(json.dumps(manifest))
+    return generation, view
+
+
+def test_frozen_fixed_success_closes_missing_resident_early_and_keeps_warm_gap(
+        native_world, tmp_path, monkeypatch):
+    _, run, _, commit = native_world
+    commit(0, b'!')
+    commit(1, b'A')
+    generation, view = frozen_native(native_world, tmp_path)
+    resident = tmp_path / 'resident-not-ready'
+    resident.mkdir()
+    execute = warm.WarmRunner._execute
+
+    def gap(runner, entry):
+        if entry.case_id == 'system:1':
+            return 'unavailable', 'controlled-neutral-timeout', None, None
+        return execute(runner, entry)
+
+    monkeypatch.setattr(warm.WarmRunner, '_execute', gap)
+    owner = Coordinator(tmp_path / 'frozen-fixed', frozen_view=view.path,
+        generation=generation, resident_run=resident,
+        limits=Limits(end=12, collect=9, search=10, drain=.1, cleanup=.2, max_evaluations=16),
+        policy=EpochPolicy(), workers=1, case_timeout=.5, normal_exit=17,
+        poll_interval=.005, slice_seconds=.5,
+        search={'mode': 'no-llm', 'weakness': 'CWE-617', 'max_atoms': 16, 'beam_width': 2})
+    result = owner.run()
+    assert result['reconciled'] and result['candidate'] is not None, result
+    assert result['elapsed_seconds'] < 6
+    assert result['closure']['collection_stop_reason'] == 'fixed-qualified'
+    assert result['closure']['warm']['states'] == {'usable': 1, 'unavailable': 1}
+    assert result['closure']['gaps']['resident'] == 'resident-unavailable-at-collection-cutoff'
+    candidate = result['candidate']
+    assert candidate['candidate']['origin'] == 'fixed'
+    assert candidate['report']['qualification']['accepted']
+    assert not candidate['report']['rejected']
+    assert any(gap['case_id'] == 'system:1' for gap in candidate['report']['exclusions'])
+    assert candidate['epoch_id'] == result['final_epoch'] == result['last_completed_epoch']
+    assert result['coverage'] == candidate['coverage'] == 'partial'
+    assert result['verified'] is False
+
+
+@pytest.mark.parametrize('condition,expected', [
+    ('qualified-with-gaps', True), ('live', False), ('in-flight-warm', False),
+    ('pending-warm', False), ('input-open', False), ('in-flight-search', False),
+    ('pending-assessment', False), ('pending-recheck', False), ('stale-epoch', False),
+    ('optimum-not-fixed', False), ('unqualified', False), ('unsettled', False),
+])
+def test_frozen_fixed_settlement_requires_drained_current_qualified_scope(
+        world, resident, monkeypatch, condition, expected):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, _):
+        coordinator.frozen_view = None if condition == 'live' else object()
+        coordinator.journal.transition_epoch('current')
+        coordinator.paused = condition != 'unsettled'
+        coordinator.status = {
+            'epoch_id': 'old' if condition == 'stale-epoch' else 'current',
+            'incumbent': 'fixed',
+            'incumbent_qualification': {'accepted': condition != 'unqualified', 'repairs': 1,
+                                      'required_gaps': 2},
+            'pending': {'candidate': 'fixed'} if condition == 'pending-assessment' else None,
+            'recheck': {'candidates': ['fixed']} if condition == 'pending-recheck' else None}
+        coordinator.journal.set('search_state', {'reason': (
+            'observed-epoch-optimum' if condition == 'optimum-not-fixed' else 'fixed-qualified')})
+        if condition == 'in-flight-search':
+            coordinator.request = {'kind': 'search'}
+        summary = {'input_supply_closed': condition != 'input-open', 'collection_closed': True,
+                   'in_flight': int(condition == 'in-flight-warm'),
+                   'states': {'usable': 1, 'unavailable': 1, 'pending': int(condition == 'pending-warm')}}
+        assert coordinator._frozen_fixed_settled(summary) is expected
+
+
+def test_resident_stop_acknowledgement_cannot_extend_remaining_drain(world, resident, monkeypatch):
+    with controlled_coordinator(world, resident, monkeypatch) as (coordinator, clock):
+        coordinator.collection_cutoff, coordinator.cutoff_at = True, 8.
+        coordinator.processes['resident'] = SimpleNamespace(poll=lambda: None)
+        clock.now = 8.9
+        timeouts = []
+        monkeypatch.setattr(module, 'stop_generation', lambda endpoint, timeout: timeouts.append(timeout))
+        coordinator._stop_collection()
+        assert timeouts == [pytest.approx(.1)]
+        coordinator.journal.set('resident_stop_accepted', False)
+        clock.now = 9.1
+        coordinator._stop_collection()
+        assert len(timeouts) == 1
+
+
+def test_frozen_ordinary_growth_coalesces_without_cancelling_inflight_search(world, monkeypatch):
+    from test_incremental_frozen import bound_generation, frozen_source
+    from test_incremental_warm import _settled
+
+    for index in range(3):
+        world.commit(index, normal=index > 0)
+    view = frozen_source(world)
+    generation = bound_generation(world, view)
+    resident = world.root / 'still-generating'
+    resident.mkdir()
+    requests, cancellations, seals = [], [], []
+
+    class Coalescing(Coordinator):
+        ticks = 0
+
+        def _search_progress(self):
+            # Keep the first provider operation alive through both late warm
+            # completions, then acknowledge it at an operation boundary.
+            if self.ticks == 4:
+                assert len(requests) == 1 and self.request is not None
+                assert self.pool.counts()['system'] == 3
+                self.request = None
+
+        def _resident(self):
+            self.ticks += 1
+            if self.ticks <= 3:
+                index = self.ticks - 1
+                world.control.entered(index)
+                world.control.allow(index)
+                _settled(self.warm, index)
+
+        def _request(self, kind):
+            requests.append((kind, self.journal.current_epoch))
+            if len(requests) == 2:
+                assert self.pool.epoch(requests[0][1]).system_ids == ('system:0',)
+                assert self.pool.epoch(requests[1][1]).system_ids == ('system:0', 'system:1', 'system:2')
+                raise KeyboardInterrupt
+            self.request = {'id': 'held-operation', 'kind': kind, 'epoch_id': self.journal.current_epoch}
+            return True
+
+        def _cancel_search(self):
+            cancellations.append(self.ticks)
+
+        def _seal(self, counts, *, final=False):
+            result = super()._seal(counts, final=final)
+            seals.append((counts['system'], self.concrete_closure_consumed))
+            return result
+
+    result = Coalescing(world.root / 'coalesced', frozen_view=view.path,
+        generation=generation.artifact.parent, resident_run=resident, workers=1,
+        policy=EpochPolicy(first_cases=1, growth_cases=1, growth_minimum=1, priority_cooldown=0),
+        limits=Limits(end=10, collect=8, search=9, drain=.1, cleanup=.1), poll_interval=.001).run()
+    assert result['interrupted']
+    assert [kind for kind, _ in requests] == ['search', 'search']
+    assert requests[0][1] != requests[1][1]
+    assert seals == [(1, False), (3, True)]
+    assert cancellations == []
+
+
+def test_frozen_unusable_drained_supply_does_not_wait_out_search_budget(world, monkeypatch):
+    from test_incremental_frozen import bound_generation, forbidden_reader, frozen_source
+
+    world.commit(0)
+    view = frozen_source(world)
+    generation = bound_generation(world, view)
+    monkeypatch.setattr(warm.WarmRunner, '_execute',
+        lambda *args: ('unavailable', 'controlled-neutral-timeout', None, None))
+    monkeypatch.setattr(Coordinator, '_launch', forbidden_reader)
+    result = Coordinator(world.root / 'unusable-drain', frozen_view=view.path,
+        generation=generation.artifact.parent, system_only=True, workers=1,
+        limits=Limits(end=10, collect=8, search=9, drain=.1, cleanup=.1), poll_interval=.001).run()
+    assert result['status'] == 'no_candidate'
+    assert result['reason'] == 'missing-usable-neutral-target'
+    assert result['reconciled'] and result['elapsed_seconds'] < 3
+    assert result['closure']['warm']['states'] == {'unavailable': 1}
+    assert result['coverage'] == 'partial' and result['verified'] is False
+
+
+def test_frozen_epoch_restore_does_not_consume_undrained_input_closure(world):
+    from taosc_llm.incremental.store import EvidencePool
+    from test_incremental_frozen import bound_generation, frozen_source
+    from test_incremental_warm import _settled
+
+    world.commit(0)
+    world.commit(1, normal=True)
+    view = frozen_source(world)
+    generation = bound_generation(world, view)
+    owner = Coordinator(world.root / 'closure-resume', frozen_view=view.path,
+        generation=generation.artifact.parent, system_only=True)
+    with Journal(owner.output, owner._identity(), owner.limits) as journal:
+        owner.journal = journal
+        with EvidencePool(world.root / 'closure-pool', generation, create=True) as pool:
+            owner.pool = pool
+            with warm.WarmRunner(pool, world.run, workers=1) as runner:
+                owner.warm = runner
+                try:
+                    runner.pump()
+                    world.control.entered(0)
+                    world.control.allow(0)
+                    _settled(runner, 0)
+                    runner.pump()
+                    world.control.entered(1)
+                    owner._seal(owner._counts_now())
+                    assert not owner.concrete_closure_consumed
+                    owner._restore_epochs()
+                    assert not owner.concrete_closure_consumed
+                    assert journal.get('concrete_closure_consumed') is False
+                    world.control.allow(1)
+                    _settled(runner, 1)
+                    runner.pump()
+                    owner._seal(owner._counts_now())
+                    assert journal.get('concrete_closure_consumed') is True
+                finally:
+                    world.control.allow_all()
+
+
+def test_collection_frozen_only_reconciles_after_search_settles(native_world, tmp_path):
+    generation, run, writer, commit = native_world
+    commit(0, b'!')
+    close_original(writer, run)
+    requests = []
+
+    class Observed(Coordinator):
+        def _request(self, kind):
+            requests.append((kind, self.collection_frozen))
+            return super()._request(kind)
+
+    result = Observed(tmp_path / 'final-only', generation=generation, concrete_run=run,
+        system_only=True, limits=LIMITS, policy=POLICY, workers=1, normal_exit=17,
+        case_timeout=.5, slice_seconds=.5,
+        search={'mode': 'manual', 'statement': 'if (true) goto error_handling;'}).run()
+    assert result['status'] == 'evaluated' and result['reconciled'], result
+    assert requests[0] == ('search', False)
+    assert requests[-1] == ('reconcile', True)
+    assert all(kind == 'reconcile' for kind, frozen in requests if frozen)
+
+
+def test_frozen_automatic_search_uses_one_priority_action_not_repeated_enumeration(
+        native_world, tmp_path, monkeypatch):
+    import shutil
+    from test_destination_live import controlled_proposals, UNREPAIRED
+    from test_incremental_frozen import frozen_plan
+
+    _, _, _, commit = native_world
+    commit(0, b'!')
+    commit(1, b'A')
+    generation, view = frozen_native(native_world, tmp_path)
+    plan = frozen_plan(tmp_path / 'plan.json', view)
+    metadata = json.loads(plan.read_bytes())
+    metadata['patch_location'] = 0x1000
+    plan.write_text(json.dumps(metadata))
+    owner = Coordinator(tmp_path / 'one-frozen-action', frozen_view=view.path,
+        observation_plan=plan, system_only=True, limits=LIMITS, policy=POLICY,
+        workers=1, normal_exit=17, case_timeout=.5, poll_interval=.005, slice_seconds=.5,
+        search={'mode': 'no-llm', 'fixed_first': False})
+    builds = []
+
+    def build(name, argv, timeout):
+        assert '--generate-gpe' in argv
+        destination = int(argv[argv.index('--destination') + 1], 16)
+        assert destination == 0, 'an unrepaired frozen search must not restart the expensive arm'
+        path = Path(argv[argv.index('--output') + 1])
+        shutil.copytree(generation, path)
+        manifest = json.loads((path / 'generation.json').read_bytes())
+        manifest.pop('generation_id')
+        manifest['frozen_view'] = view.reference(path)
+        manifest['generation_id'] = _digest(manifest)
+        (path / 'generation.json').write_text(json.dumps(manifest))
+        builds.append(destination)
+        return True
+
+    monkeypatch.setattr(owner, '_stage', build)
+    launches = controlled_proposals(monkeypatch, UNREPAIRED)
+    result = owner.run()
+    assert result['reconciled'] and result['status'] == 'evaluated', result
+    assert not result['candidate']['report']['qualification']['accepted']
+    assert [name for name, _ in launches] == ['search']
+    assert builds == [0]
+    assert result['destination_search']['synthesis_limit'] == 1
+    assert [trial['index'] for trial in result['destination_search']['trials']] == [0]
+    assert result['destination_search']['not_tried'] == [
+        {'index': 1, 'destination': 1, 'reason': 'frozen-synthesis-priority'}]
+    assert result['budget']['evaluations'] == sum(
+        trial['result']['budget']['evaluations'] for trial in result['destination_search']['trials'])
+    assert result['verified'] is False
+
+

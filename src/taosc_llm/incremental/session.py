@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import wraps
 from itertools import chain, zip_longest
 import math
@@ -23,7 +23,7 @@ from .model import Candidate, Report, Row
 from .store import CaseEntry, EvidencePool
 
 
-_NO_LLM_ALGORITHM = 'gpe-beam-atoms-v4'
+_NO_LLM_ALGORITHM = 'gpe-beam-atoms-v5'
 
 
 class SearchLimit(EvaluationStopped):
@@ -322,7 +322,11 @@ class Session:
         if execute:
             self._settle_proposal(candidate)
             self.archive.set_state('pending', None)
-        return report.with_veto(self.archive.trap_witness(candidate.id), self.archive.fixed_reason(candidate.id))
+        report = report.with_veto(self.archive.trap_witness(candidate.id), self.archive.fixed_reason(candidate.id))
+        if self._fixed_qualified(report):
+            self.archive.set_state('qualified_fixed', {'epoch_id': self.epoch_id,
+                'evaluation_id': report.evaluation_id, 'candidate': candidate.to_dict()})
+        return report
 
     def _try_fixed(self, statement):
         try:
@@ -497,7 +501,8 @@ class Session:
                 for index, frame in enumerate(frames):
                     signature = (frame.regs, frame.mem, frame.operands, frame.status,
                                  frame.observations, frame.observation_status, frame.stack,
-                                 frame.heap, frame.denied, frame.life, frame.projection)
+                                 frame.heap, frame.denied, frame.life,
+                                 getattr(frame.projection, 'data', frame.projection))
                     if signature not in seen:
                         seen.add(signature)
                         distinct.append(index)
@@ -725,13 +730,12 @@ class Session:
             elif not self.has_target:
                 reason = 'missing-usable-neutral-target'
             else:
-                if fixed_only:
-                    incumbent = self.incumbent
-                    if (incumbent is not None and incumbent.candidate.origin == 'fixed'
-                            and incumbent.qualification['accepted'] and not incumbent.rejected
-                            and any(Candidate.create(self.pool, guard, 'fixed').id == incumbent.candidate.id
-                                    for guard in fixed_templates(weakness, self.generation))):
-                        selected, reason = incumbent, 'fixed-qualified'
+                incumbent = self._qualified_fixed()
+                if (incumbent is not None
+                        and (not fixed_only or any(
+                            Candidate.create(self.pool, guard, 'fixed').id == incumbent.candidate.id
+                            for guard in fixed_templates(weakness, self.generation)))):
+                    selected, reason = incumbent, 'fixed-qualified'
                 if fixed_first and selected is None:
                     _, selected, result['trials'] = fixed_trials((self,), weakness)
                     if selected is not None:
@@ -895,6 +899,31 @@ class Session:
                     result['session_feedback'] = {'status': 'failed', 'reason': 'feedback-persistence-error'}
         return result
 
+    def _qualified_fixed(self):
+        incumbent = self.incumbent
+        if self._fixed_qualified(incumbent):
+            return incumbent
+        saved = self.archive.state('qualified_fixed')
+        if saved is not None and saved['epoch_id'] == self.epoch_id:
+            row = self.archive._db.execute('SELECT value FROM reports WHERE id=?',
+                                          (saved['evaluation_id'],)).fetchone()
+            if row is not None:
+                report = replace(self.archive._restore(row[0]),
+                                 candidate=Candidate.from_dict(saved['candidate']))
+                if self._fixed_qualified(report):
+                    return report
+        return None
+
+    def _fixed_qualified(self, report):
+        # Qualification admits gaps, unlike an observed objective minimum.
+        # Consult current vetoes even when reusing an already settled trial.
+        return (report is not None and report.epoch_id == self.epoch_id and report.mode == 'host'
+                and report.candidate.origin == 'fixed' and report.qualification['accepted']
+                and not report.rejected and report.trap_witness is None
+                and not self.archive.rejected(report.candidate.id)
+                and not self.archive.fixed_rejected(report.candidate.id)
+                and self.evaluator.trap(report.descriptor) is None)
+
     @staticmethod
     def _objective_floor(report):
         # Exclusions describe the producer backlog, not admitted obligations.
@@ -935,9 +964,8 @@ def fixed_trials(sessions, weakness, *, deadline=None, max_evaluations=None):
             if fixed_reason or session.archive.rejected(candidate.id):
                 trials.append({**record, 'status': 'skipped', 'reason': 'previously-rejected'})
                 continue
-            incumbent = session.incumbent
-            if (incumbent is not None and incumbent.candidate.id == candidate.id
-                    and incumbent.candidate.origin == 'fixed' and incumbent.qualification['accepted']):
+            incumbent = session._qualified_fixed()
+            if incumbent is not None and incumbent.candidate.id == candidate.id:
                 trials.append({**record, 'status': 'evaluated', 'evaluation_id': incumbent.evaluation_id,
                                'decision': incumbent.qualification, 'reused': True})
                 return session, incumbent, trials

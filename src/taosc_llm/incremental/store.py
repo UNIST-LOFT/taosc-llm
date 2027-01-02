@@ -203,10 +203,16 @@ class EvidencePool:
         if reference is not None or selection is not None:
             if reference is None or selection is None:
                 raise ValueError('generation lacks its exact frozen view binding')
+            selected_view, base = frozen_view, generation.artifact.parent
+            database = self.root / 'pool.sqlite3'
+            if selected_view is None and not overwrite and database.is_file():
+                with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as saved:
+                    row = saved.execute(
+                        "SELECT value_json FROM metadata WHERE name='frozen_view'").fetchone()
+                if row is not None:
+                    selected_view, base = json.loads(row[0]), self.root
             self.frozen_view = _load_frozen_view(
-                reference if frozen_view is None else frozen_view, generation.artifact.parent)
-            if self.frozen_view.reference(generation.artifact.parent) != reference:
-                raise ValueError('generation frozen view reference mismatch')
+                reference if selected_view is None else selected_view, base)
             if self.frozen_view.binding != selection:
                 raise ValueError('generation frozen view binding mismatch')
             if self.frozen_view.run_binding != generation.manifest['run']:
@@ -214,6 +220,7 @@ class EvidencePool:
             if concrete_run is not None and Path(concrete_run).resolve() != self.frozen_view.run:
                 raise ValueError('pool concrete source differs from frozen view')
             self._protect(self.frozen_view.source)
+            self._protect(self.frozen_view.run)
             self._protect(self.frozen_view.path)
             self._protect(self.frozen_view.inventory_path)
         elif frozen_view is not None:
@@ -242,17 +249,6 @@ class EvidencePool:
             if overwrite and self.root.exists():
                 if not self.root.is_dir():
                     raise ValueError('pool output is not a directory')
-                if database.exists():
-                    with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as old:
-                        for (path,) in old.execute('SELECT path FROM protected_paths'):
-                            self._protect(Path(path))
-                        saved_view = old.execute(
-                            "SELECT value_json FROM metadata WHERE name='frozen_view'").fetchone()
-                        if saved_view is not None:
-                            reference = json.loads(saved_view[0])
-                            self._protect((self.root / reference['path']).resolve())
-                            view = _load_frozen_view(reference, self.root)
-                            self._protect(view.inventory_path)
                 shutil.rmtree(self.root)
             if not database.exists():
                 if readonly or not (create or overwrite):
@@ -300,8 +296,10 @@ class EvidencePool:
                 raise ValueError('incompatible evidence pool generation/context/semantics')
             if not readonly:
                 if self.frozen_view is not None:
-                    connection.executemany('INSERT OR IGNORE INTO protected_paths VALUES(?)',
-                        ((str(path),) for path in (self.frozen_view.path, self.frozen_view.inventory_path)))
+                    with self._transaction():
+                        self._write_metadata([('frozen_view', _json(self.frozen_view.reference(self.root)))])
+                        connection.executemany('INSERT OR IGNORE INTO protected_paths VALUES(?)',
+                            ((str(path),) for path in (self.frozen_view.path, self.frozen_view.inventory_path)))
                 connection.execute('CREATE INDEX IF NOT EXISTS case_pending_label ON cases('
                     "domain,state,json_extract(original_json,'$.classification'),position,case_id)")
             # One metadata aggregate on open; ordinary updates maintain deltas.

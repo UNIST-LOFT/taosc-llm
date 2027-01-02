@@ -63,6 +63,79 @@ def frozen_diagnostic(tmp_path):
     return source, run, view, path, plan
 
 
+@pytest.mark.parametrize('reason', [
+    'initialization-shadow-capacity', 'window_overflow', 'event-capacity',
+    'object-capacity', 'object-metadata-capacity', 'shadow-capacity', 'trace-byte-capacity',
+])
+@pytest.mark.parametrize('probe_only', [False, True])
+def test_completed_capacity_diagnosis_preserves_nested_receipt(frozen_diagnostic, tmp_path, reason, probe_only):
+    _, _, view, path, plan = frozen_diagnostic
+    attempt = {'status': 'unavailable', 'reason': reason.replace('-', '_'),
+               'capture_status': reason, 'returncode': 139,
+               'telemetry': {'status': 'complete', 'records': [
+                   {'kind': 'finish', 'status': reason}, {'kind': 'published', 'status': reason}]}}
+    plan['analysis_status'] = reason
+    plan['collection'].update(status='native_reference_unavailable' if probe_only else 'complete',
+        representative_probe=attempt if probe_only else {'status': 'complete'},
+        cases=[{'case_id': 'corpus:0', 'status': 'pending', 'attempts': []} if probe_only else
+               {'case_id': 'corpus:0', 'status': 'excluded', 'reason': attempt['reason'], 'attempts': [attempt]}])
+    path.write_text(json.dumps(plan))
+    output = tmp_path / 'admitted/plan.json'
+    receipt = admit_generated_plan(path, output, allow_k0=True, original_target=True, frozen_view=view)
+    assert receipt['scope'] == 'SYSTEM' and receipt['reason'] == reason
+    assert json.loads(output.read_bytes())['collection'] == plan['collection']
+    assert json.loads(path.read_bytes()) == plan
+
+
+@pytest.mark.parametrize('defect', ['mixed-timeout', 'partial-telemetry', 'missing-returncode',
+    'unavailable-attempt', 'paired-seed-timeout', 'fallback-budget', 'alignment-budget',
+    'unstarted-case', 'missing-cases', 'probe-timeout', 'missing-probe-execution'])
+def test_capacity_summary_never_hides_failed_or_unfinished_execution(frozen_diagnostic, tmp_path, defect):
+    _, _, view, path, plan = frozen_diagnostic
+    reason = 'initialization_shadow_capacity'
+    attempt = {'status': 'unavailable', 'reason': reason, 'capture_status': 'initialization-shadow-capacity',
+               'returncode': 139, 'telemetry': {'status': 'complete', 'records': []}}
+    case = {'case_id': 'corpus:0', 'status': 'excluded', 'reason': reason, 'attempts': [attempt]}
+    plan['analysis_status'] = 'initialization-shadow-capacity'
+    plan['collection'].update(status='complete', representative_probe={'status': 'complete'}, cases=[case])
+    timeout = {'status': 'timeout', 'reason': 'timeout', 'telemetry': {'status': 'partial',
+        'records': [{'kind': 'refusal', 'reason': 'window_overflow'}]}}
+    if defect == 'mixed-timeout':
+        plan['collection']['cases'].append({'case_id': 'corpus:1', 'status': 'excluded',
+                                            'reason': 'timeout', 'attempts': [timeout]})
+    elif defect == 'partial-telemetry':
+        attempt['telemetry']['status'] = 'partial'
+    elif defect == 'missing-returncode':
+        attempt.pop('returncode')
+    elif defect == 'missing-probe-execution':
+        plan['collection'].update(status='native_reference_unavailable',
+            representative_probe={'status': 'unavailable', 'reason': reason})
+        case.update(status='pending', attempts=[])
+    elif defect == 'unavailable-attempt':
+        case['status'] = 'unavailable'
+        case['attempts'].append(timeout)
+    elif defect == 'paired-seed-timeout':
+        case.update(status='complete', attempts=[{'status': 'complete', 'perturb': 85},
+                                               {**timeout, 'perturb': 170}])
+    elif defect in ('fallback-budget', 'alignment-budget'):
+        field = 'stability_fallback' if defect == 'fallback-budget' else 'stability_alignment'
+        case[field] = {'status': 'unavailable' if defect == 'fallback-budget' else 'partial',
+                       'reason': 'budget_exhausted'}
+    elif defect == 'unstarted-case':
+        case.update(status='pending', attempts=[])
+    elif defect == 'missing-cases':
+        plan['collection']['cases'] = []
+    else:
+        plan['collection'].update(status='native_reference_unavailable', representative_probe=timeout)
+        case.update(status='pending', attempts=[])
+    path.write_text(json.dumps(plan))
+    output = tmp_path / 'admitted/plan.json'
+    with pytest.raises(ValueError, match='diagnostic-only'):
+        admit_generated_plan(path, output, allow_k0=True, original_target=True, frozen_view=view)
+    assert not output.exists()
+    assert json.loads(path.read_bytes()) == plan
+
+
 @pytest.mark.parametrize('suffix_state', ['changed', 'missing'])
 def test_frozen_k0_preserves_selected_scope_without_suffix_payload_access(
         frozen_diagnostic, tmp_path, monkeypatch, suffix_state):

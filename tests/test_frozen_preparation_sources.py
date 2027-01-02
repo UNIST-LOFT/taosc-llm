@@ -57,7 +57,7 @@ def test_frozen_private_staging_never_copies_payloads_and_all_commands_use_sourc
 @pytest.mark.parametrize('receipt_settings', [None, {
     'BINRADAR_OBS_MAX_OBJECTS': '321', 'BRCACHE_MAX_CAPTURE_BYTES': '8192',
     'TAOSC_LLM_MOUNT_NAMESPACE': '0'}])
-def test_frozen_saved_consumer_settings_reach_real_children_without_ambient_drift(
+def test_frozen_fresh_observation_overrides_are_saved_without_resumed_ambient_drift(
         world, monkeypatch, receipt_settings):
     world.commit(0)
     initial = frozen_source(world)
@@ -79,7 +79,8 @@ def test_frozen_saved_consumer_settings_reach_real_children_without_ambient_drif
     monkeypatch.setenv('TAOSC_LLM_MOUNT_NAMESPACE', '1')
     preparation = Preparation(view.source, world.root / 'settings', frozen_view=view)
     preparation.stage_source()
-    expected = {'BINRADAR_OBS_MAX_OBJECTS': '123'} if receipt_settings is None else receipt_settings
+    expected = {**(receipt_settings or {}), 'BINRADAR_OBS_MAX_OBJECTS': '999',
+                'BINRADAR_OBS_MAX_EVENTS': '888'}
     config = load_env(preparation.workdir / 'config.env')
     assert {key: value for key, value in config.items() if key.startswith('BINRADAR_OBS_')} == {
         key: value for key, value in expected.items() if key.startswith('BINRADAR_OBS_')}
@@ -133,6 +134,11 @@ def test_direct_frozen_consumers_share_recorded_policy_and_only_explicit_overrid
     assert policy['effective']['memory_mb'] == 512 and policy['origins']['memory_mb'] == 'option'
     assert policy['effective']['qemu_rand_seed'] == ('13' if with_receipt else '7')
     assert policy['effective']['case_timeout'] == (12 if with_receipt else 91)
+    preparation = Preparation(view.source, world.root / 'planned-policy',
+                              frozen_view=view, execution_policy=policy)
+    preparation.stage_source()
+    command = preparation.plan_argv(1800)
+    assert float(command[command.index('--case-timeout') + 1]) == (12 if with_receipt else 91)
     assert policy['effective']['mount_namespace'] is with_receipt
     assert policy['effective']['capture_max_bytes'] == (4096 if with_receipt else 8 * 1024 * 1024)
 

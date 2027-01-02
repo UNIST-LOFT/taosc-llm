@@ -2398,17 +2398,22 @@ def test_collection_receipt_collector_never_parses_candidates(tmp_path, monkeypa
 
 def test_frozen_collector_keeps_pre_receipt_failure_and_missing_subject(tmp_path):
     root = tmp_path / 'campaign'
+    summary = {'offered_count': 3, 'cutoff_ms': 900}
     save(root / 'manifest.json', {'subjects': ['failed', 'missing'], 'workflow': 'gpe',
-                                 'input_mode': 'frozen'})
+                                 'input_mode': 'frozen', 'budget_scope': 'frozen-consumer',
+                                 'frozen_inputs': {'failed': summary, 'missing': summary}})
     save(root / 'state.json', {'subjects': {'failed': {'gpe-llm': {
         'status': 'failed', 'attempt_id': 'retry-B', 'error': 'failed before receipt',
-        'input_mode': 'frozen', 'frozen_inputs': {'offered_count': 3}}}}})
+        'input_mode': 'frozen'}}}})
     row = collect_report(RunSpec('campaign', root))
     assert row['collection_error'] is None
     saved = {item['subject']: item for item in row['evidence_rows']}
     assert saved['failed']['collection_error'] == 'failed before receipt'
     assert saved['failed']['attempt_id'] == 'retry-B'
+    assert saved['failed']['frozen_inputs'] == summary
+    assert saved['failed']['budget_scope'] == 'frozen-consumer'
     assert saved['missing']['collection_error'] == 'No pinned frozen attempt evidence for declared subject'
+    assert saved['missing']['frozen_inputs'] == summary
     assert all(not item['verified'] and not item['matched'] for item in saved.values())
 
 

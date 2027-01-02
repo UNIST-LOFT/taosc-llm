@@ -38,7 +38,8 @@ def test_timeout_assessment_resumes_across_slices_and_process_reopen_without_rec
         return execute(engine, case, candidate)
 
     monkeypatch.setattr(Evaluator, '_execute_system', timed_case)
-    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search', cache_dir=world.root / 'cache')
+    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search',
+                   cache_dir=world.root / 'cache', workers=1)
     for _ in range(3):
         with CoordinatedSession(world.pool, **options) as session:
             request = request_for(epoch, deadline=clock[0] + 1.0)
@@ -79,7 +80,8 @@ def test_reconciliation_cost_counts_uncached_work_not_cache_hits_and_survives_re
         clock[0] += 2
         return execute(engine, case, candidate)
     monkeypatch.setattr(Evaluator, '_execute_system', timed)
-    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search', cache_dir=world.root / 'cache')
+    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search',
+                   cache_dir=world.root / 'cache', workers=1)
     with CoordinatedSession(world.pool, **options) as session:
         session.configure(request_for(epoch, evaluations=4, deadline=30), lambda *_: None, lambda: False)
         session.evaluate(statement('true'), origin='no-llm')
@@ -116,7 +118,8 @@ def test_gap_survives_failure_after_raw_execution_before_host_assessment_commit(
         return execute(engine, case, candidate)
 
     monkeypatch.setattr(Evaluator, '_execute_system', timeout)
-    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search', cache_dir=world.root / 'cache')
+    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search',
+                   cache_dir=world.root / 'cache', workers=1)
     request = request_for(epoch)
     with CoordinatedSession(world.pool, **options) as session:
         session.configure(request, lambda *_: None, lambda: False)
@@ -144,7 +147,7 @@ def test_zero_budget_final_reconciliation_stays_partial_without_pending_proposal
     world.admit(1, target=True)
     epoch = world.pool.seal()
     with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
-            output=world.root / 'search', cache_dir=world.root / 'cache') as session:
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
         request = request_for(epoch, evaluations=0, mode=mode, statement=statement('true'), fixed_first=False)
         searched = operate(session, request, lambda *_: None, lambda: False)
         assert searched['status'] == 'partial' and world.executions == []
@@ -166,7 +169,7 @@ def test_real_abstention_without_proposal_is_not_incomplete_search(worlds, monke
     epoch = world.pool.seal()
     monkeypatch.setattr('taosc_llm.gpe_model.propose', lambda *args, **kwargs: None)
     with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
-            output=world.root / 'search', cache_dir=world.root / 'cache') as session:
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
         request = request_for(epoch, mode='llm', fixed_first=False, provider_env=str(world.root / 'unused.env'))
         searched = operate(session, request, lambda *_: None, lambda: False)
         assert searched['status'] == 'no_candidate' and searched['reason'] == 'abstained'
@@ -207,8 +210,11 @@ def test_worker_search_response_is_compact_while_checkpoint_retains_evidence(wor
     with pytest.raises(ResponseWritten):
         search_worker.main(['--control', str(control)])
     response = json.loads((control / 'response.json').read_bytes())
-    assert set(response['result']) == {'status', 'epoch_id', 'reason', 'verified'}
-    assert response['result']['status'] == 'evaluated' and len((control / 'response.json').read_bytes()) < 512
+    assert {'status', 'epoch_id', 'reason', 'verified'} <= set(response['result'])
+    assert set(response['result']) <= {'status', 'epoch_id', 'reason', 'verified',
+                                       'operation_status', 'operation_settled', 'search_policy'}
+    assert 'candidate' not in response['result'] and 'rows' not in response['result']
+    assert response['result']['status'] == 'evaluated' and len((control / 'response.json').read_bytes()) < 2048
     checkpoint = json.loads((control / 'checkpoint.json').read_bytes())
     assert len(checkpoint['report']['rows']) == 8 and not checkpoint['final_pool_winner']
     state = json.loads((control / 'state.json').read_bytes())
@@ -238,7 +244,8 @@ def test_live_and_reopened_slices_advance_after_completed_timeout_proposal(world
 
     monkeypatch.setattr('taosc_llm.no_llm.gpe.proposals', proposals)
     monkeypatch.setattr(Evaluator, '_execute_system', execute)
-    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search', cache_dir=world.root / 'cache')
+    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search',
+                   cache_dir=world.root / 'cache', workers=1)
     with CoordinatedSession(world.pool, **options) as session:
         for count in range(1, 3):
             result = operate(session, request_for(epoch, evaluations=8, deadline=clock[0] + 1,
@@ -288,7 +295,8 @@ def test_fixed_partial_assessment_advances_to_later_fixed_and_synthesis(worlds, 
     monkeypatch.setattr('taosc_llm.incremental.session.fixed_templates', templates)
     monkeypatch.setattr('taosc_llm.no_llm.gpe.proposals', lambda *a, **kw: iter(guards[2:]))
     monkeypatch.setattr(Evaluator, '_execute_system', execute)
-    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search', cache_dir=world.root / 'cache')
+    options = dict(epoch_id=epoch.epoch_id, output=world.root / 'search',
+                   cache_dir=world.root / 'cache', workers=1)
     with ExitStack() as stack:
         session = stack.enter_context(CoordinatedSession(world.pool, **options))
         for count in range(1, 4):
@@ -319,7 +327,7 @@ def test_denied_different_candidate_preserves_admitted_assessment(worlds, monkey
 
     monkeypatch.setattr(Evaluator, '_execute_system', execute)
     with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
-            output=world.root / 'search', cache_dir=world.root / 'cache') as session:
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
         request = request_for(epoch, deadline=1.0)
         session.configure(request, lambda *_: None, lambda: False)
         with pytest.raises(SearchLimit, match='boundary'):
@@ -347,7 +355,7 @@ def test_boundary_denied_draft_cannot_block_at_cap_incumbent_reconciliation(worl
     world.admit(1, target=True)
     epoch = world.pool.seal()
     with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
-            output=world.root / 'search', cache_dir=world.root / 'cache') as session:
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
         request = request_for(epoch, evaluations=allowance)
         session.configure(request, lambda *_: None, lambda: False)
         for index in range(allowance):
@@ -383,7 +391,7 @@ def test_at_cap_reconciliation_keeps_completed_partial_incumbent(worlds, monkeyp
 
     monkeypatch.setattr(Evaluator, '_execute_system', timeout)
     with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
-            output=world.root / 'search', cache_dir=world.root / 'cache') as session:
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
         request = request_for(epoch, evaluations=allowance)
         session.configure(request, lambda *_: None, lambda: False)
         for index in range(allowance):
@@ -399,6 +407,49 @@ def test_at_cap_reconciliation_keeps_completed_partial_incumbent(worlds, monkeyp
         assert [row['outcome'] for row in final['candidate']['report']['rows']] == ['normal', None]
         assert len(gaps) == session.archive.state('coordinator_admissions') == allowance
         assert final['candidate']['verified'] is False
+
+
+@pytest.mark.parametrize('mode', ['no-llm', 'llm'])
+def test_separate_fixed_gap_trial_stops_worker_search_and_reconciles_at_cap(worlds, monkeypatch, mode):
+    from taosc_llm.incremental.session import fixed_trials
+    world = worlds()
+    world.admit(1, target=True)
+    missing = world.admit(1, target=True)
+    missing_identity = world.pool.case(missing).case.identity
+    epoch = world.pool.seal()
+    execute = Evaluator._execute_system
+
+    def timeout(engine, case, candidate):
+        if case.identity == missing_identity:
+            return Evaluation('unavailable', 'executed', 'timeout')
+        return execute(engine, case, candidate)
+
+    monkeypatch.setattr(Evaluator, '_execute_system', timeout)
+    monkeypatch.setattr('taosc_llm.incremental.session.fixed_templates',
+                        lambda *a: (statement('rax == 1'),))
+    with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
+        request = request_for(epoch, mode=mode, fixed_first=False)
+        session.configure(request, lambda *_: None, lambda: False)
+        winner, report, _ = fixed_trials([session], 'synthetic')
+        assert winner is session and report.qualification['accepted']
+        assert not session._objective_floor(report)
+        monkeypatch.setattr(session, 'samples', lambda: pytest.fail('beam fallback after fixed success'))
+        monkeypatch.setattr('taosc_llm.gpe_model.propose',
+                            lambda *a, **kw: pytest.fail('model fallback after fixed success'))
+
+        result = operate(session, request, lambda *_: None, lambda: False)
+        assert result['reason'] == 'fixed-qualified' and result['operation_settled']
+        assert result['status'] == 'evaluated'
+        request['kind'] = 'reconcile'
+        final = operate(session, request, lambda *_: None, lambda: False)
+
+        assert final['status'] == 'evaluated' and final['reconciled']
+        assert final['candidate']['coverage'] == 'partial'
+        assert final['candidate']['report']['qualification']['accepted']
+        assert [row['outcome'] for row in final['candidate']['report']['rows']] == ['normal', None]
+        assert session.archive.state('coordinator_admissions') == 1
+        assert final['verified'] is False
 
 
 def test_closing_reuse_does_not_supersede_newer_admitted_recheck(worlds, monkeypatch):
@@ -419,7 +470,7 @@ def test_closing_reuse_does_not_supersede_newer_admitted_recheck(worlds, monkeyp
 
     monkeypatch.setattr(Evaluator, '_execute_system', timeout_once)
     with CoordinatedSession(world.pool, epoch_id=epoch.epoch_id,
-            output=world.root / 'search', cache_dir=world.root / 'cache') as session:
+            output=world.root / 'search', cache_dir=world.root / 'cache', workers=1) as session:
         request = request_for(epoch, evaluations=2)
         session.configure(request, lambda *_: None, lambda: False)
         partial = session.evaluate(statement('true'))

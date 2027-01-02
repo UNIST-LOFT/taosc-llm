@@ -604,6 +604,80 @@ def test_recorded_shape_fixtures_reach_scale_eight_without_claiming_normal_separ
                    for proposal in guards)
 
 
+@pytest.mark.parametrize('operand', [Operand('reg', width=8, index=0),
+                                  Operand('imm', width=8, value=0)])
+def test_zero_normal_scope_does_not_emit_availability_or_typed_alias_tautologies(operand):
+    plan = Plan(operands=(operand,))
+    hit = frame(plan)
+    output = list(proposals(plan, [('target', hit)], max_atoms=128, beam_width=2))
+    assert statement('valid(op[0])') not in output
+    if operand.kind == 'reg':
+        assert statement('rax == op[0]') not in output
+    else:
+        assert statement('op[0] == 0') not in output
+    # A zero-divisor hypothesis remains legal without normal controls.
+    if operand.kind == 'reg':
+        assert statement('op[0] == 0') in output
+
+
+@pytest.mark.parametrize('first,second', [('rsp', 'rbp'), ('r12', 'r13')])
+def test_zero_normal_scope_does_not_propose_accidental_address_overflow(first, second, monkeypatch):
+    plan = Plan()
+    hit = frame(plan, registers={first: 0x7FFFFFFFDE00, second: 0x7FFFFFFFE000})
+    expression = f'mul_overflow({first}, {second})'
+    guard = statement(expression)
+    assert expression in gpe._arithmetic_atoms(gpe._scalars(plan, ()))
+    assert predict(plan, guard, [hit]) == Prediction(1, 0, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(gpe, '_interleaved_atoms',
+                      lambda *a: iter((expression, f'{first} == 0')))
+        output = list(proposals(plan, [('target', hit)], max_atoms=8, beam_width=2))
+    assert guard not in output
+    # Pointer comparisons and genuine scalar overflow are still hypotheses.
+    assert statement(f'{first} == 0') in output
+    scalar = frame(plan, registers={'rax': _U64, 'rbx': 2})
+    scalar_guards = list(proposals(plan, [('target', scalar)], max_atoms=512, beam_width=2))
+    assert statement('mul_overflow(rax, rbx)') in scalar_guards
+
+
+def test_normal_discrimination_and_explicit_scalar_recipes_keep_overflow_proposals():
+    plan = Plan(operands=(Operand('reg', width=8, index=6),
+                          Operand('reg', width=8, index=7)), observation_count=2)
+    slots = tuple(dict(slot, semantic_kind='size_or_index')
+                  for slot in observation_slots(plan, (8, 8)))
+    target = frame(plan, registers={'rsp': 0x7FFFFFFFDE00, 'rbp': 0x7FFFFFFFE000},
+                   operands=(0x7FFFFFFFDE00, 0x7FFFFFFFE000),
+                   observations=(0x7FFFFFFFDE00, 0x7FFFFFFFE000))
+    normal = replace(target, regs=(0,) * 16, operands=(0, 0), observations=(0, 0))
+    output = list(proposals(plan, [('target', target), ('normal', normal)],
+                            observation_slots=slots, max_atoms=512, beam_width=2))
+    assert statement('valid(op[0])') in output
+    typed = list(proposals(plan, [('target', target)], observation_slots=slots,
+                           max_atoms=512, beam_width=2))
+    assert statement('valid(obs[0]) && valid(obs[1]) && mul_overflow(obs[0], obs[1])') in typed
+
+
+def test_zero_normal_availability_remains_a_safe_composition_component(monkeypatch):
+    plan = Plan(observation_count=1)
+    hit = frame(plan, observations=(0,))
+    monkeypatch.setattr(gpe, '_interleaved_atoms',
+        lambda *a: iter(('valid(obs[0])', 'obs[0] == 0')))
+    output = list(proposals(plan, [('target', hit)], max_atoms=8, beam_width=3))
+    assert statement('valid(obs[0])') not in output
+    guarded = statement('(valid(obs[0])) && (obs[0] == 0)')
+    assert guarded in output
+    unavailable = replace(hit, observation_status=(1,))
+    assert predict(plan, guarded, [hit, unavailable]) == Prediction(1, 0, 2)
+
+
+def test_zero_normal_unsupported_atoms_do_not_escape_through_boolean_composition(monkeypatch):
+    plan = Plan(operands=(Operand('reg', width=8, index=0),))
+    hit = frame(plan, registers={'rsp': 0x7FFFFFFFDE00, 'rbp': 0x7FFFFFFFE000})
+    monkeypatch.setattr(gpe, '_interleaved_atoms',
+        lambda *a: iter(('valid(op[0])', 'mul_overflow(rsp, rbp)')))
+    assert list(proposals(plan, [('target', hit)], max_atoms=8, beam_width=3)) == []
+
+
 def test_invalid_label_or_foreign_plan_is_not_a_negative_sample():
     plan = Plan()
     with pytest.raises(ValueError, match="label"):

@@ -566,6 +566,119 @@ def test_observed_optimum_stops_on_pinned_members_and_keeps_partial_coverage(wor
     assert not session._objective_floor(replace(known, rows=(known.rows[0], replace(known.rows[1], outcome=None))))
 
 
+@pytest.mark.parametrize('mode', ['no-llm', 'llm'])
+@pytest.mark.parametrize('separate_trials', [False, True])
+@pytest.mark.parametrize('normal_controls', [0, 1])
+def test_qualified_fixed_gap_settles_without_fallback_or_optimum_claim(
+        worlds, monkeypatch, mode, separate_trials, normal_controls):
+    guard = statement('rax == 1' if normal_controls else 'true')
+    offer(monkeypatch, guard)
+    world = worlds()
+    world.admit(1, target=True, representative=True)
+    missing = world.admit(1, target=True)
+    if normal_controls:
+        world.admit(2)
+    world.native = lambda spec, candidate: ({'completed': False, 'outcome': None,
+        'capture': False, 'log_complete': False} if spec['id'] == missing else {})
+    session = world.session()
+    if separate_trials:
+        winner, report, _ = fixed_trials([session], 'synthetic')
+        assert winner is session and report.qualification['accepted']
+        assert not session._objective_floor(report)
+        session.close()
+        session = world.session()
+    monkeypatch.setattr(session, 'samples', lambda: pytest.fail('qualified fixed trial started beam search'))
+    monkeypatch.setattr('taosc_llm.gpe_model.propose',
+                        lambda *a, **kw: pytest.fail('qualified fixed trial called provider'))
+
+    result = session.search(mode=mode, weakness='synthetic', fixed_first=not separate_trials)
+
+    assert result['reason'] == 'fixed-qualified' and result['operation_settled']
+    assert result['status'] == 'evaluated' and result['verified'] is False
+    assert result['evaluations'] == 1
+    assert result['candidate']['coverage'] == 'partial'
+    assert result['candidate']['candidate']['origin'] == 'fixed'
+    retained = session.incumbent
+    assert retained.qualification['accepted'] and not session._objective_floor(retained)
+    gap = next(row for row in retained.rows if row.id == missing)
+    assert gap.outcome is None and gap.hits is None
+    validate_publication(session, result['candidate'])
+
+
+@pytest.mark.parametrize('mode', ['no-llm', 'llm'])
+def test_fixed_gap_without_observed_repair_declines_and_runs_fallback(worlds, monkeypatch, mode):
+    offer(monkeypatch, statement('rax == 1'))
+    world = worlds()
+    world.admit(1, target=True)
+    world.native = lambda *_: {'completed': False, 'outcome': None,
+                              'capture': False, 'log_complete': False}
+    session = world.session()
+    calls = []
+
+    def fallback(*args, **kwargs):
+        calls.append(mode)
+        return iter(()) if mode == 'no-llm' else None
+
+    monkeypatch.setattr('taosc_llm.no_llm.gpe.proposals', fallback)
+    monkeypatch.setattr('taosc_llm.gpe_model.propose', fallback)
+
+    result = session.search(mode=mode, weakness='synthetic', provider_env=world.root / 'unused.env')
+
+    assert calls == [mode]
+    assert not result['trials'][0]['decision']['accepted']
+    assert result['reason'] == ('exhausted' if mode == 'no-llm' else 'abstained')
+    assert result['candidate'] is None and result['verified'] is False
+
+
+def test_separate_qualified_fixed_trial_settles_despite_tied_nonfixed_incumbent(worlds, monkeypatch):
+    guard = statement('rax == 1 && rbx == 0')
+    offer(monkeypatch, guard)
+    world = worlds()
+    world.admit(1, target=True)
+    missing = world.admit(1, target=True)
+    world.native = lambda spec, candidate: ({'completed': False, 'outcome': None,
+        'capture': False, 'log_complete': False} if spec['id'] == missing else {})
+    session = world.session()
+    manual = session.evaluate(statement('rax == 1'))
+    winner, fixed, _ = fixed_trials([session], 'synthetic')
+    assert winner is session and fixed.qualification['accepted']
+    assert session.incumbent.candidate.id == manual.candidate.id
+    session.close()
+    session = world.session()
+
+    result = session.search(mode='llm', fixed_first=False)
+
+    assert result['reason'] == 'fixed-qualified' and result['evaluations'] == 2
+    assert result['candidate']['candidate']['origin'] == 'fixed'
+    assert result['candidate']['candidate']['id'] == fixed.candidate.id
+    assert result['candidate']['coverage'] == 'partial'
+
+
+@pytest.mark.parametrize('failure', ['target-crash', 'trap'])
+def test_resolved_fixed_gap_revokes_early_settlement(worlds, monkeypatch, failure):
+    guard = statement('rax == 1 || 1 / 0 == 0')
+    offer(monkeypatch, guard)
+    world = worlds()
+    world.admit(1, target=True)
+    missing = world.admit(1, target=True)
+    world.native = lambda spec, candidate: ({'completed': False, 'outcome': None,
+        'capture': False, 'log_complete': False} if spec['id'] == missing else {})
+    session = world.session()
+    accepted = session.search(weakness='synthetic')
+    assert accepted['reason'] == 'fixed-qualified'
+    world.native = lambda spec, candidate: (({'value': 0} if failure == 'trap'
+        else {'outcome': Outcome('signal', 11)}) if spec['id'] == missing else {})
+
+    rechecked = session.evaluate(guard, origin='fixed')
+    monkeypatch.setattr('taosc_llm.no_llm.gpe.proposals', lambda *a, **kw: iter(()))
+    result = session.search(weakness='synthetic', fixed_first=False)
+
+    assert not rechecked.qualification['accepted']
+    assert rechecked.rejected is (failure == 'trap')
+    assert result['reason'] != 'fixed-qualified' and result['candidate'] is None
+    assert_unpublished(session)
+
+
 @pytest.mark.parametrize('attempt', ['trap', 'unknown', 'limit'])
 def test_failed_manual_search_leaves_unrelated_current_publication(worlds, attempt):
     world = worlds()

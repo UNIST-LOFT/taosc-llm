@@ -41,7 +41,12 @@ class EpochPolicy:
         if self.first_cases < 1 or self.growth_cases < 1 or self.growth_minimum < 1:
             raise ValueError('epoch count thresholds must be positive')
 
-    def first(self, counts, *, elapsed, drained, closed):
+    def first(self, counts, *, elapsed, drained, closed, frozen=False):
+        if frozen:
+            # Finite membership is known before workers execute it. Neither its
+            # receipt nor the wait trigger may turn one fast target into the
+            # entire first scope while the offered backlog is still warming.
+            return counts['targets'] > 0 and (counts['system'] >= self.first_cases or drained and closed)
         return (counts['targets'] > 0 and
                 (counts['system'] >= self.first_cases or elapsed >= self.first_wait
                  or drained and elapsed >= self.drained_wait or closed))
@@ -998,13 +1003,24 @@ class Coordinator:
                      'limited': len(order) + 1 < len(prepared['destinations']),
                      'trials': [], 'selected': None}
             self.journal.set('destination_search', state)
+        # Frozen arms first run the bounded ordered fixed preflight above, then
+        # spend their synthesis allowance on one priority action. Starting a
+        # fresh warm/resident/model search for every failed action just repeats
+        # the expensive arm without adding shared evidence. Keep the full order
+        # in the journal (including on resume), but make the synthesis cap and
+        # the unsearched actions explicit.
+        search_order = state['order']
+        if self.frozen_view is not None:
+            search_order = search_order[:1]
+            state['synthesis_limit'] = 1
+            self.journal.set('destination_search', state)
         prepared_by_index = {trial['index']: trial for trial in prepared['trials']}
         pending_pair = self.journal.get('paired_active')
         if pending_pair is not None:
             self.journal.checkpoint({'paired_seconds': self.journal.get('paired_seconds', 0.)
                 + max(0., self.journal.elapsed() - pending_pair['elapsed']), 'paired_active': None},
                 event='paired-time-recovered')
-        for index in state['order']:
+        for index in search_order:
             if state.get('fixed_exhausted'):
                 break
             trial = next((item for item in state['trials'] if item['index'] == index), None)
@@ -1119,7 +1135,7 @@ class Coordinator:
                     and not any(item['index'] == other and item.get('result') is not None
                                 for item in state['trials'])
                     and prepared_by_index.get(other, {}).get('status') != 'gap'
-                    for other in state['order']))
+                    for other in search_order))
             result = child.run()
             if result.get('interrupted'):
                 return result
@@ -1158,6 +1174,7 @@ class Coordinator:
                        'earlier-action-recovered' if state['selected'] is not None else
                        'fixed-guards-exhausted' if state.get('fixed_exhausted') else
                        'build-gap' if prepared_by_index.get(index, {}).get('status') == 'gap' else
+                       'frozen-synthesis-priority' if self.frozen_view is not None and index not in search_order else
                        'subject-budget-exhausted')}
             for index, destination in enumerate(prepared['destinations']) if index not in tried]
         self.journal.set('destination_search', state)
@@ -1234,7 +1251,9 @@ class Coordinator:
             saved = {'epoch_id': epoch.epoch_id, 'counts': counts, 'elapsed': elapsed}
         self.last_counts, self.last_seal = saved['counts'], saved['elapsed']
         boundary = epoch.as_dict()['concrete_watermark'] or {}
-        self.concrete_closure_consumed |= self.frozen_view is not None or boundary.get('terminal_reason') is not None
+        intent = self.journal.get('seal_intent') or {}
+        self.concrete_closure_consumed |= (bool(intent.get('closure_consumed')) or
+            self.frozen_view is None and boundary.get('terminal_reason') is not None)
         self.journal.checkpoint({'seal_counts': saved, 'seal_intent': None,
             'concrete_closure_consumed': self.concrete_closure_consumed}, event='seal-checkpoint-restored')
 
@@ -1336,6 +1355,28 @@ class Coordinator:
             if qualification.get('accepted') and qualification.get('repairs', 0) > 0:
                 return False
         return True
+
+    @staticmethod
+    def _warm_drained(summary):
+        return not summary['in_flight'] and not summary['states'].get('pending', 0)
+
+    def _closure_ready(self, summary):
+        return (summary.get('input_supply_closed', summary['collection_closed']) and
+                (self.frozen_view is None or self._warm_drained(summary)))
+
+    def _frozen_fixed_settled(self, summary):
+        # The search owns guard admission and persistent vetoes. Its explicit
+        # reason certifies fixed qualification, not a gap-free optimum. Wait
+        # for every offered SYSTEM worker, but not for resident exhaustion.
+        qualification = self.status.get('incumbent_qualification') or {}
+        return (self.frozen_view is not None and self._closure_ready(summary)
+                and self.paused and self.search_phase == 'search' and self.request is None
+                and self.status.get('epoch_id') == self.journal.current_epoch
+                and self.status.get('incumbent') is not None
+                and not self.status.get('pending')
+                and not (self.status.get('recheck') or {}).get('candidates')
+                and self.journal.get('search_state', {}).get('reason') == 'fixed-qualified'
+                and qualification.get('accepted') is True and qualification.get('repairs', 0) > 0)
 
     def _paired_reserve_remaining(self):
         return max(0., self.post_reconcile_reserve - self.journal.get('paired_seconds', 0.0))
@@ -1502,8 +1543,12 @@ class Coordinator:
                 **({'resident_id': resident.get('resident_id'), 'mutation_ids': missing}
                    if name == 'resident' else {})} for name, reason in sorted(self.gaps.items()))
         elapsed = self.journal.elapsed()
+        boundary = self.pool.metadata('concrete_boundary') or {}
+        closure_consumed = self.concrete_closure_consumed or (
+            final or self.warm is not None and self._closure_ready(self.warm.summary())
+            if self.frozen_view is not None else boundary.get('terminal_reason') is not None)
         self.journal.set('seal_intent', {'parent_epoch': self.journal.current_epoch,
-                                        'counts': counts, 'elapsed': elapsed})
+            'counts': counts, 'elapsed': elapsed, 'closure_consumed': closure_consumed})
         epoch = self.pool.seal(unavailable_domains=gaps)
         if epoch.epoch_id != self.journal.current_epoch:
             self.journal.transition_epoch(epoch.epoch_id, parent=epoch.as_dict()['parent_epoch'],
@@ -1514,8 +1559,7 @@ class Coordinator:
         if changed:
             self.paused, self.search_phase = False, 'search'
         self.last_counts, self.last_seal = dict(counts), elapsed
-        boundary = self.pool.metadata('concrete_boundary') or {}
-        self.concrete_closure_consumed |= self.frozen_view is not None or boundary.get('terminal_reason') is not None
+        self.concrete_closure_consumed = closure_consumed
         self.journal.checkpoint({'seal_counts': {'epoch_id': epoch.epoch_id,
             'counts': self.last_counts, 'elapsed': elapsed}, 'seal_intent': None,
             'search_state': self._search_state(), 'reconcile_result': None,
@@ -1716,9 +1760,10 @@ class Coordinator:
         if (resident is not None and resident.poll() is None and not self.imported
                 and not self.journal.get('resident_stop_accepted', False)):
             endpoint = self.resident_run / 'replay.sock'
-            if endpoint.exists():
+            remaining = self._drain_deadline() - time.monotonic()
+            if endpoint.exists() and remaining > 0:
                 try:
-                    stop_generation(endpoint, timeout=min(1, self.limits.drain))
+                    stop_generation(endpoint, timeout=min(1, remaining))
                 except (OSError, ValueError, RuntimeError) as error:
                     self.gaps['resident'] = 'stop-generation-unavailable: ' + str(error)
                 else:
@@ -1837,6 +1882,7 @@ class Coordinator:
         self.journal.checkpoint({'collection_frozen': True, 'final_epoch': epoch.epoch_id,
                                 'closure': {'warm': summary, 'gaps': dict(self.gaps),
                                             'action_stop_reason': action_stop,
+                                            'collection_stop_reason': self.journal.get('collection_stop_reason'),
                                             'exclusions': len(epoch.exclusions)}},
                                 event='final-pool-sealed')
 
@@ -2213,6 +2259,10 @@ class Coordinator:
                             summary = self._pump_warm()
                             self._record_concrete_gap(summary)
                             self._resident()
+                            if not self.collection_cutoff and self._frozen_fixed_settled(summary):
+                                self.journal.set('collection_stop_reason', 'fixed-qualified')
+                                self._pause(True, phase='reconcile', reason='fixed-qualified')
+                                self._stop_collection()
                             resident = self.processes.get('resident')
                             resident_done = (self.system_only or self.imported or self.function_import_failed or
                                 resident is not None and resident.poll() is not None or
@@ -2226,37 +2276,46 @@ class Coordinator:
                             if self.collection_cutoff:
                                 producer = self.processes.get('concrete')
                                 concrete_done = producer is None or producer.poll() is not None
-                                if ((concrete_done and resident_done and not summary['in_flight']) or
+                                # A naturally drained corpus may close before
+                                # the very first proposal. Finish search on that
+                                # stable scope before freezing; frozen pools
+                                # admit reconciliation only, never new proposals.
+                                searching_closed_scope = (naturally_closed and not self.paused
+                                    and self.journal.remaining('search') > 0 and self._counts_now()['targets'] > 0)
+                                if not searching_closed_scope and (
+                                        concrete_done and resident_done and not summary['in_flight'] or
                                         time.monotonic() >= self._drain_deadline()):
                                     self._freeze()
                         counts = self._counts_now()
                         self._reserve_reconciliation(counts)
                         eligible = counts['targets'] > 0
+                        closure_ready = self._closure_ready(summary)
                         if self.journal.current_epoch is None:
-                            drained = not summary['in_flight'] and not summary['states'].get('pending', 0)
                             if self.policy.first(counts, elapsed=self.journal.elapsed() - warm_started,
-                                                 drained=drained, closed=summary.get('input_supply_closed', summary['collection_closed'])):
+                                    drained=self._warm_drained(summary),
+                                    closed=summary.get('input_supply_closed', summary['collection_closed']),
+                                    frozen=self.frozen_view is not None):
                                 self._seal(counts)
                         elif not self.collection_frozen and self.last_counts is not None:
                             unchanged = all(counts[domain] == self.last_counts[domain]
                                             for domain in ('system', 'function'))
-                            if unchanged and summary['collection_closed'] and not self.concrete_closure_consumed:
+                            if unchanged and closure_ready and not self.concrete_closure_consumed:
                                 self.concrete_closure_consumed = True
                                 self.journal.set('concrete_closure_consumed', True)
-                            if self.policy.due(self.last_counts, counts,
+                            # Ordinary growth coalesces while an operation owns
+                            # its epoch. Only the hard search/cutoff boundaries
+                            # below can cancel it; warm completions cannot starve
+                            # a provider turn by repeatedly invalidating handles.
+                            if self.request is None and self.policy.due(self.last_counts, counts,
                                     elapsed=self.journal.elapsed() - self.last_seal,
-                                    closed=summary.get('input_supply_closed', summary['collection_closed']) and not self.concrete_closure_consumed):
-                                if self.request is None:
-                                    self._seal(counts)
-                                else:
-                                    self._cancel_search()
+                                    closed=closure_ready and not self.concrete_closure_consumed):
+                                self._seal(counts)
                         if self.collection_frozen:
                             if self.request is not None and self.request['epoch_id'] != self.journal.current_epoch:
                                 self._cancel_search()
                             if final_requested and self.request is None:
                                 return self._finish(self.response)
-                            if self.request is None and (self.search_phase == 'reconcile' or self.paused
-                                    or self.journal.remaining('search') <= 0 or not eligible):
+                            if self.request is None:
                                 if not eligible:
                                     return self._finish({'status': 'no_candidate', 'candidate': None,
                                         'reason': 'missing-usable-neutral-target', 'reconciled': True})
@@ -2264,7 +2323,7 @@ class Coordinator:
                         if self.journal.remaining('search') <= 0:
                             if self.request is not None and self.request['kind'] == 'search':
                                 self._cancel_search()
-                        elif (self.request is None and not final_requested and not self.paused
+                        elif (not self.collection_frozen and self.request is None and not final_requested and not self.paused
                               and self.search_phase == 'search' and self.journal.current_epoch is not None and eligible):
                             self._request('search')
                         if self.function_batches is None:

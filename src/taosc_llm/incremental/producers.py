@@ -428,9 +428,10 @@ class Preparation:
             receipt = collection_receipt(self.source)
             if receipt is not None:
                 config.update(receipt.get('consumer_settings', {}))
-        else:
-            config.update((key, value) for key, value in os.environ.items()
-                          if key.startswith('BINRADAR_OBS_'))
+        # Observation discovery is consumer-owned. Capture fresh overrides once;
+        # resumed/lazy commands subsequently read the private saved config.
+        config.update((key, value) for key, value in os.environ.items()
+                      if key.startswith('BINRADAR_OBS_'))
         # The captured invocation owns input identity, not stale subject paths.
         for key in ('BINARY', 'POC_DIR', 'POC_INPUT', 'TEST_CMD', 'PATCH_LOC'):
             if key in environment:
@@ -539,6 +540,14 @@ class Preparation:
             position = argv.index('--wait-timeout')
             del argv[position:position + 2]
             argv += ['--frozen-view', str(self.frozen_view.path)]
+        config_path = self.workdir / 'config.env'
+        config = (load_env(config_path) if config_path.is_file() else
+                  self._configuration(environment))
+        key = ('BINRADAR_OBS_CASE_TIMEOUT' if 'BINRADAR_OBS_CASE_TIMEOUT' in config
+               else 'BINRADAR_QEMU_EXEC_TIMEOUT')
+        if key in config:
+            from binradar.binradar_utils import parse_positive_timeout
+            argv += ['--case-timeout', str(parse_positive_timeout(key, config[key]))]
         if subject_timeout is not None:
             argv += ['--subject-timeout', str(_positive(subject_timeout, 'subject timeout'))]
         return argv
@@ -640,12 +649,13 @@ class Preparation:
         cwd = self.scratch / name
         cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
         environment = dict(os.environ)
-        if self.frozen_view is not None:
+        config_path = self.workdir / 'config.env'
+        if config_path.is_file() or self.frozen_view is not None:
             from binradar.binradar_setup import load_env
-            config_path = self.workdir / 'config.env'
             config = (load_env(config_path) if config_path.is_file() else
                       self._configuration(load_env(self.input_source / 'generate-concrete.env')))
-            settings = ('BRCACHE_MAX_CAPTURE_BYTES', 'TAOSC_LLM_MOUNT_NAMESPACE')
+            settings = (('BRCACHE_MAX_CAPTURE_BYTES', 'TAOSC_LLM_MOUNT_NAMESPACE')
+                        if self.frozen_view is not None else ())
             for key in tuple(environment):
                 if key.startswith('BINRADAR_OBS_') or key in settings:
                     environment.pop(key)

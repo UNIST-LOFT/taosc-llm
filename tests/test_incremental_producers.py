@@ -146,6 +146,46 @@ def test_commands_bind_private_outputs_and_frozen_plan(source, tmp_path):
     assert resident[resident.index('--entrypoint') + 1] == '0x1000'
 
 
+@pytest.mark.parametrize('observation_timeout', [None, '240'])
+@pytest.mark.parametrize('policy_timeout', [None, 210])
+def test_planner_uses_effective_case_timeout_and_resumes_saved_controls(
+        source, tmp_path, monkeypatch, observation_timeout, policy_timeout):
+    from binradar.binradar_setup import load_env
+    from binradar.gpe_policy import resolve_execution_policy
+
+    (source / 'config.env').write_text('BINRADAR_QEMU_EXEC_TIMEOUT=180\n')
+    monkeypatch.setenv('BINRADAR_OBS_MAX_OBJECTS', '321')
+    if observation_timeout is None:
+        monkeypatch.delenv('BINRADAR_OBS_CASE_TIMEOUT', raising=False)
+    else:
+        monkeypatch.setenv('BINRADAR_OBS_CASE_TIMEOUT', observation_timeout)
+    policy = (None if policy_timeout is None else resolve_execution_policy(
+        source, environ={}, options={'case_timeout': policy_timeout}))
+    output = tmp_path / 'planner-controls'
+    preparation = Preparation(source, output, execution_policy=policy)
+    preparation.stage_source()
+    command = preparation.plan_argv(1800)
+    expected = float(observation_timeout or policy_timeout or 180)
+    assert float(command[command.index('--case-timeout') + 1]) == expected
+    config = load_env(preparation.workdir / 'config.env')
+    assert config['BINRADAR_OBS_MAX_OBJECTS'] == '321'
+    monkeypatch.setenv('BINRADAR_OBS_CASE_TIMEOUT', '7')
+    monkeypatch.setenv('BINRADAR_OBS_MAX_OBJECTS', '999')
+    resumed = Preparation(source, output, execution_policy=policy)
+    resumed.stage_source()
+    assert resumed.plan_argv(1800) == command
+    assert load_env(resumed.workdir / 'config.env') == config
+
+
+@pytest.mark.parametrize('value', ['', '0', '-1', 'nan', 'inf', 'invalid'])
+def test_invalid_planner_case_timeout_does_not_launch(source, tmp_path, monkeypatch, value):
+    monkeypatch.setenv('BINRADAR_OBS_CASE_TIMEOUT', value)
+    preparation = Preparation(source, tmp_path / 'invalid-planning')
+    preparation.stage_source()
+    with pytest.raises(ValueError, match='BINRADAR_OBS_CASE_TIMEOUT'):
+        preparation.plan_argv(1800)
+
+
 def _resolved_generation_plan(preparation, weakness=None):
     import argparse
     from dataclasses import fields

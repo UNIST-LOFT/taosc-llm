@@ -88,6 +88,7 @@ class _Candidate:
     descriptor: bytes
     prediction: Prediction
     nodes: int = 1
+    substantive: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +258,99 @@ def _values(scalar: _Scalar, frames: tuple[Frame, ...]) -> Iterator[int]:
         if scalar.signed and value & (1 << 63):
             value -= 1 << 64
         yield value
+
+
+def _pointer_sources(plan, scalars, frames, observation_slots):
+    """Search hints only; explicit scalar recipes override address-shaped values."""
+    pointers = set()
+    for scalar in scalars:
+        source = scalar.source
+        if source.startswith('mem['):
+            if source.endswith('.addr'):
+                pointers.add(source)
+            continue
+        if source.startswith('obs[') and observation_slots is not None:
+            slot = observation_slots[int(source[4:-1])]
+            hint = str(slot.get('semantic_kind', '')).lower().removeprefix('kind_')
+            if hint in ('pointer', 'ptr', 'address'):
+                pointers.add(source)
+                continue
+            if slot['kind'] == 'heap_meta' or hint in (
+                    'scalar', 'size_or_index', 'enum_or_flags', 'enum', 'flags'):
+                continue
+        if source.startswith('op['):
+            operand = plan.operands[int(source[3:-1])]
+            if operand.width < 8:
+                continue
+            if operand.kind == 'reg' and _REGISTERS[operand.index] in ('rsp', 'rbp'):
+                pointers.add(source)
+                continue
+        if source in ('rsp', 'rbp'):
+            pointers.add(source)
+            continue
+        observed = False
+        for value in _values(scalar, frames):
+            if not value:
+                continue
+            observed = True
+            if not _address_literal(value & _MASK):
+                break
+        else:
+            if observed:
+                pointers.add(source)
+    return pointers
+
+
+def _substantive_guard(node, plan, pointers):
+    """Availability and address arithmetic need a diagnostic conjunct.
+
+    These atoms remain composition components. They cannot alone justify an
+    all-true proposal in a scope without normal samples. This is proposal
+    policy, not a compiler restriction or a veto on typed fixed templates.
+    """
+    def source(value):
+        if value.op == 'reg':
+            return _REGISTERS[value.value]
+        if value.op in ('op', 'obs'):
+            return f'{value.op}[{value.value}]'
+        if value.op in ('addr', 'size', 'access'):
+            return f'mem[{value.value}].{value.op}'
+        if value.op == 'stack':
+            return f'stack({value.value},{value.width})'
+        return None
+
+    def identity(value):
+        if value.op == 'op':
+            operand = plan.operands[value.value]
+            if operand.kind == 'imm':
+                return ('literal', operand.value)
+            if operand.kind == 'reg' and operand.width == 8:
+                return ('reg', operand.index)
+        if value.op in ('reg', 'obs', 'literal', 'signed'):
+            return (value.op, value.value)
+        return None
+
+    def pointer(value):
+        return source(value) in pointers or any(pointer(arg) for arg in value.args)
+
+    def address_arithmetic(value):
+        if value.op in ('*', 'mul_overflow') and any(pointer(arg) for arg in value.args):
+            return True
+        if value.op in ('add_overflow', 'sub_overflow') and all(pointer(arg) for arg in value.args):
+            return True
+        return any(address_arithmetic(arg) for arg in value.args)
+
+    if node.op in ('&&', '||'):
+        left = _substantive_guard(node.args[0], plan, pointers)
+        right = _substantive_guard(node.args[1], plan, pointers)
+        return left or right if node.op == '&&' else left and right
+    if node.op == 'valid':
+        return False
+    if node.op in ('==', '<=', '>='):
+        left, right = map(identity, node.args)
+        if left is not None and left == right:
+            return False
+    return not address_arithmetic(node)
 
 
 def _scalar_atoms(scalar: _Scalar, frames: tuple[Frame, ...]) -> Iterator[str]:
@@ -503,6 +597,9 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     internal ``_scaled_bounds=False`` arm suppresses only the scaled stream.
     Retain at most 64 priority hits and ``max_atoms`` distinct descriptors.
     Ordered depth-three Boolean search retains every atom as a component.
+    Without normal samples, all-true availability, typed tautologies and
+    address-arithmetic guards need a substantive diagnostic conjunct before
+    standalone admission. Explicit scalar recipes retain arithmetic hypotheses.
     Numeric deadlines bound preparation and emission. Callable deadlines pause
     preparation at half the remaining host slice; the iterator preserves fetched
     samples, partial masks, atom cursors and composition cursors across
@@ -537,7 +634,10 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         while preparation_end is not None and monotonic() >= preparation_end:
             # A completed seed can be admitted before preparation resumes. Its
             # prediction covers exactly the already retained sample prefix.
-            if seed_expression is not None and not seed_emitted:
+            if seed_expression is not None and not seed_emitted and (
+                    any(label == 'normal' for label, _ in retained)
+                    or seed_truth != (1 << len(retained)) - 1
+                    or _substantive_guard(seed_program.root, plan, ())):
                 seed_emitted = True
                 yield _statement(seed_expression)
             yield _PREPARATION_PAUSE
@@ -585,20 +685,27 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     if not retained:
         return
     frames = tuple(frame for _, frame in retained)
+    normals = sum(1 << i for i, (label, _) in enumerate(retained) if label == 'normal')
     atoms: list[_Candidate] = []
     if seed_expression is not None:
         atoms.append(_Candidate(seed_expression, seed_descriptor,
-                                Prediction(seed_truth, seed_trap, len(frames))))
+                                Prediction(seed_truth, seed_trap, len(frames)),
+                                substantive=bool(normals) or _substantive_guard(seed_program.root, plan, ())))
+    universe = (1 << len(frames)) - 1
+
+    def standalone(candidate):
+        return bool(normals or candidate.prediction.truth != universe or candidate.substantive)
+
     if expired():
         # Sampling may overrun its cutoff. Do no new prediction or composition
         # work here; retain only the complete seed, subject to host admission.
         limit = current_deadline()
-        if atoms and limit is not None and monotonic() < limit:
+        if atoms and standalone(atoms[0]) and limit is not None and monotonic() < limit:
             yield _statement(atoms[0].expression)
         return
     targets = sum(1 << i for i, (label, _) in enumerate(retained) if label == "target")
-    normals = sum(1 << i for i, (label, _) in enumerate(retained) if label == "normal")
-    others = ((1 << len(frames)) - 1) & ~(targets | normals)
+    others = universe & ~(targets | normals)
+    pointers = _pointer_sources(plan, scalars, frames, observation_slots) if not normals else ()
 
     def rank(candidate: _Candidate) -> tuple:
         prediction = candidate.prediction
@@ -634,7 +741,8 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         if not complete:
             break
         descriptors.add(descriptor)
-        atoms.append(_Candidate(expression, descriptor, Prediction(truth, trap, len(frames))))
+        atoms.append(_Candidate(expression, descriptor, Prediction(truth, trap, len(frames)),
+                                substantive=bool(normals) or _substantive_guard(program.root, plan, pointers)))
     if not atoms:
         return
 
@@ -645,7 +753,7 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         # Reserve a component that can benefit from a short-circuit trap guard.
         trapped = next((candidate for candidate in ordered if candidate.prediction.trap), None)
         for candidate in ordered:
-            signature = (candidate.prediction.truth, candidate.prediction.trap)
+            signature = (candidate.prediction.truth, candidate.prediction.trap, candidate.substantive)
             if signature not in signatures:
                 signatures.add(signature)
                 selected.append(candidate)
@@ -666,7 +774,7 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
     # Bounded retention per prediction preserves alternate ordered descriptors;
     # the complete atom inventory remains available at every expansion depth.
     for _ in range(2):
-        buckets: dict[tuple[int, int], list[_Candidate]] = {}
+        buckets: dict[tuple[int, int, bool], list[_Candidate]] = {}
         stop = False
         components = atoms + [candidate for candidate in frontier if candidate.nodes > 1]
         for left in frontier:
@@ -686,7 +794,9 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
                         size = len(first.descriptor) + len(second.descriptor) - 3
                         if size > 4096:
                             continue
-                        signature = (prediction.truth, prediction.trap)
+                        substantive = (first.substantive or second.substantive if operator == '&&'
+                                       else first.substantive and second.substantive)
+                        signature = (prediction.truth, prediction.trap, substantive)
                         bucket = buckets.get(signature, [])
                         if len(bucket) == 2 and (nodes, size) > (
                                 bucket[-1].nodes, len(bucket[-1].descriptor)):
@@ -700,7 +810,7 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
                         descriptor = b"GPE\x01" + tag + first.descriptor[4:] + second.descriptor[4:]
                         if any(item.descriptor == descriptor for item in bucket):
                             continue
-                        bucket.append(_Candidate(expression, descriptor, prediction, nodes))
+                        bucket.append(_Candidate(expression, descriptor, prediction, nodes, substantive))
                         buckets[signature] = bucket
                         bucket.sort(key=rank)
                         del bucket[2:]
@@ -718,6 +828,6 @@ def _proposals(plan: Plan, samples: Iterable[tuple[str, Frame]], *,
         limit = current_deadline()
         if not host_sliced and limit is not None and monotonic() >= limit:
             return
-        if candidate.descriptor not in emitted:
+        if candidate.descriptor not in emitted and standalone(candidate):
             emitted.add(candidate.descriptor)
             yield _statement(candidate.expression)

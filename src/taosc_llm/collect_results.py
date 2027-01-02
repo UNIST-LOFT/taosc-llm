@@ -608,7 +608,7 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, re
                     if (cell.get('status') in ('failed', 'cancelled', 'interrupted', 'error')
                             and not cell.get('attempt_receipt')
                             and not verification_summary_expected(cell)):
-                        evidence_rows.append({'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
+                        gap_row = {'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
                             'attempt_id': cell.get('attempt_id'), 'stage': stage,
                             'arm': {'gpe-no-llm': 'no-llm', 'gpe-llm': 'llm'}.get(stage),
                             'evidence_stage': 'final' if stage == 'gpe-verify' else
@@ -617,7 +617,14 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, re
                             'collection_error': cell.get('error') or cell.get('reason') or f"{stage} {cell['status']}",
                             'coverage': 'unavailable', 'verified': False, 'final_observed': False,
                             'matched': False, 'pairing_key': None,
-                            **{key: cell[key] for key in ('input_mode', 'frozen_inputs', 'budget_scope') if key in cell}})
+                            **{key: cell[key] for key in ('input_mode', 'frozen_inputs', 'budget_scope') if key in cell}}
+                        if 'frozen_inputs' not in gap_row:
+                            manifest_frozen = (manifest.get('frozen_inputs') or {}).get(subject)
+                            if isinstance(manifest_frozen, dict):
+                                gap_row['frozen_inputs'] = manifest_frozen
+                        if 'budget_scope' not in gap_row and manifest.get('budget_scope'):
+                            gap_row['budget_scope'] = manifest['budget_scope']
+                        evidence_rows.append(gap_row)
                     for key in ('attempt_receipt', 'verification_summary'):
                         if key == 'verification_summary' and not verification_summary_expected(cell):
                             continue
@@ -651,12 +658,20 @@ def _collect_run(spec: RunSpec, *, report: bool = False, cases: bool = False, re
                 raise ValueError('campaign has no pinned GPE attempts')
             if manifest.get('input_mode') == 'frozen':
                 present = {item['subject'] for item in evidence_rows}
-                evidence_rows.extend({'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
-                    'input_mode': 'frozen', 'evidence_stage': 'synthesis',
-                    'collection_error': 'No pinned frozen attempt evidence for declared subject',
-                    'candidate_role': 'none', 'coverage': 'unavailable', 'verified': False,
-                    'final_observed': False, 'matched': False, 'pairing_key': None}
-                    for subject in manifest.get('subjects', []) if subject not in present)
+                for subject in manifest.get('subjects', []):
+                    if subject in present:
+                        continue
+                    missing_row = {'subject': subject, 'mode': 'gpe', 'campaign_id': root.name,
+                        'input_mode': 'frozen', 'evidence_stage': 'synthesis',
+                        'collection_error': 'No pinned frozen attempt evidence for declared subject',
+                        'candidate_role': 'none', 'coverage': 'unavailable', 'verified': False,
+                        'final_observed': False, 'matched': False, 'pairing_key': None}
+                    manifest_frozen = (manifest.get('frozen_inputs') or {}).get(subject)
+                    if isinstance(manifest_frozen, dict):
+                        missing_row['frozen_inputs'] = manifest_frozen
+                    if manifest.get('budget_scope'):
+                        missing_row['budget_scope'] = manifest['budget_scope']
+                    evidence_rows.append(missing_row)
             row.update(mode='gpe', workflow='gpe-campaign', evidence_rows=merge_saved_rows(evidence_rows))
             return row
         if record_path.is_file() and not any((root / name).is_file() for name in
